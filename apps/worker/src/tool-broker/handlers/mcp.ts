@@ -7,7 +7,11 @@ import {
   requestManagedMcpLogin,
   RuntimePolicyError,
 } from '@allrice/database';
-import { McpError, McpManagedActionSchema } from '@allrice/contracts';
+import {
+  McpError,
+  McpManagedActionSchema,
+  mcpConnectionUnavailableReceipt,
+} from '@allrice/contracts';
 import { setTimeout } from 'node:timers/promises';
 import { HandlerError } from '../../errors.js';
 import { validateMcpEndpoint } from '../../mcp/egress.js';
@@ -83,6 +87,7 @@ export const executeMcpTool: RiceToolHandler = async ({
           );
     const deadline = Date.now() + 45_000;
     while (
+      connection.enabled &&
       !connection.disconnected &&
       ['queued', 'running'].includes(connection.discoveryState) &&
       Date.now() < deadline
@@ -95,15 +100,24 @@ export const executeMcpTool: RiceToolHandler = async ({
         connection.id,
       );
     }
-    const needsLogin =
-      !connection.disconnected &&
-      connection.discoveryCode === 'MCP_AUTH_REQUIRED';
+    const unavailable = mcpConnectionUnavailableReceipt(
+      connection.disconnected
+        ? 'disconnected'
+        : connection.enabled
+          ? undefined
+          : 'disabled',
+    );
+    if (unavailable)
+      return {
+        modelContent: JSON.stringify(unavailable),
+        summary: '应用连接不可用',
+        itemCount: 0,
+      };
+    const needsLogin = connection.discoveryCode === 'MCP_AUTH_REQUIRED';
     const requestId = needsLogin
       ? await requestManagedMcpLogin(input.context, connection.id)
       : undefined;
     const tools =
-      connection.enabled &&
-      !connection.disconnected &&
       connection.discoveryState === 'ready'
         ? await readMcpModelConnectionTools({
             context: input.context,
@@ -135,15 +149,13 @@ export const executeMcpTool: RiceToolHandler = async ({
               loginPath: `/workspace/mcp?workspaceId=${workspaceId}&connectionId=${connection.id}`,
             }
           : {}),
-        instruction: connection.disconnected
-          ? '用户已断开此应用，不得自动重新连接；仅用户在已连接应用中可以恢复。'
-          : needsLogin
-            ? '请在连接表单中登录或填写凭据，不得在聊天中索取或传递密钥。'
-            : connection.discoveryState === 'ready'
-              ? tools.length
-                ? '使用返回的工具名称和参数 schema 调用 cloud.mcp.call；当前任务立即可用，无需重新发布员工。'
-                : '应用已连通。当前任务没有获准使用的工具，请检查员工与应用授权。'
-              : '连接尚未就绪，请依据 discoveryState 和 discoveryCode 说明当前进度或故障；可以使用 status 再检查，不得声称已连接。',
+        instruction: needsLogin
+          ? '请在连接表单中登录或填写凭据，不得在聊天中索取或传递密钥。'
+          : connection.discoveryState === 'ready'
+            ? tools.length
+              ? '使用返回的工具名称和参数 schema 调用 cloud.mcp.call；当前任务立即可用，无需重新发布员工。'
+              : '应用已连通。当前任务没有获准使用的工具，请检查员工与应用授权。'
+            : '连接尚未就绪，请依据 discoveryState 和 discoveryCode 说明当前进度或故障；可以使用 status 再检查，不得声称已连接。',
       }),
       summary: needsLogin ? '请完成应用登录' : `应用连接 · ${connection.name}`,
       itemCount: 1,

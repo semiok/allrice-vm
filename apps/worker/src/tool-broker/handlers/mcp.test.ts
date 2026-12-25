@@ -6,6 +6,11 @@ import type { RiceToolExecutionInput } from '../types.js';
 const ports = vi.hoisted(() => ({
   create: vi.fn(),
   describe: vi.fn(),
+  managedContext: vi.fn(),
+  connect: vi.fn(),
+  memberConnection: vi.fn(),
+  requestLogin: vi.fn(),
+  connectionTools: vi.fn(),
   execute: vi.fn(),
   audit: vi.fn(),
 }));
@@ -13,6 +18,13 @@ vi.mock('@allrice/database', async (original) => ({
   ...(await original<typeof Database>()),
   createMcpRuntimeOperation: ports.create,
   describeMcpRuntimeTool: ports.describe,
+  managedMcpRunContext: ports.managedContext,
+  createMcpStore: () => ({
+    create: ports.connect,
+    memberConnection: ports.memberConnection,
+  }),
+  requestManagedMcpLogin: ports.requestLogin,
+  readMcpModelConnectionTools: ports.connectionTools,
   recordToolBrokerAudit: ports.audit,
 }));
 vi.mock('../../mcp/executor.js', () => ({
@@ -58,6 +70,50 @@ it.each([
       arguments: { tool },
       callId: input.call.id,
     });
+    expect(ports.execute).not.toHaveBeenCalled();
+  },
+);
+
+it.each([
+  ['connect', true, true, 'disconnected'],
+  ['status', true, true, 'disconnected'],
+  ['connect', false, false, 'disabled'],
+  ['status', false, false, 'disabled'],
+] as const)(
+  'returns a corrective %s receipt when the connection is %s/%s',
+  async (action, enabled, disconnected, reason) => {
+    const id = '00000000-0000-4000-8000-000000000001';
+    const workspaceId = '00000000-0000-4000-8000-000000000002';
+    const endpoint = 'https://fixture.example/mcp';
+    ports.managedContext.mockResolvedValue({ workspaceId });
+    const connection = {
+      id,
+      name: 'Private connector',
+      endpoint,
+      enabled,
+      disconnected,
+      discoveryState: 'queued',
+      discoveryCode: 'MCP_AUTH_REQUIRED',
+    };
+    ports.connect.mockResolvedValueOnce(connection);
+    ports.memberConnection.mockResolvedValueOnce(connection);
+    const arguments_ =
+      action === 'connect'
+        ? { action, name: connection.name, endpoint }
+        : { action, connectionId: id };
+    const result = await executeMcpTool({ input, arguments: arguments_ });
+    expect(JSON.parse(result.modelContent)).toEqual({
+      connectionUnavailable: reason,
+      instruction: expect.stringContaining('不得自动重新连接'),
+    });
+    expect(result.itemCount).toBe(0);
+    expect(ports.managedContext).toHaveBeenCalledOnce();
+    expect(ports.connect).toHaveBeenCalledTimes(action === 'connect' ? 1 : 0);
+    expect(ports.memberConnection).toHaveBeenCalledTimes(
+      action === 'status' ? 1 : 0,
+    );
+    expect(ports.requestLogin).not.toHaveBeenCalled();
+    expect(ports.connectionTools).not.toHaveBeenCalled();
     expect(ports.execute).not.toHaveBeenCalled();
   },
 );

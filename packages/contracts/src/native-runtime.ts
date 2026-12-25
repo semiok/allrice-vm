@@ -35,6 +35,8 @@ export {
 } from './native-subagent-snapshot.ts';
 export { BrandContentToolReadSchema } from './brand-content-workflow.ts';
 export { readDshToolResult } from './dsh-tool-results.ts';
+export { mcpConnectionUnavailableReceipt } from './mcp-failure.ts';
+export { canonicalRuntimeBridgeJson } from './runtime-v2/bridge-canonical-json.ts';
 export {
   shortText,
   toolActivityDetail,

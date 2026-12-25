@@ -1,5 +1,8 @@
 import { createHash } from 'node:crypto';
-import { canonicalRuntimeBridgeJson } from '@allrice/contracts';
+import {
+  canonicalRuntimeBridgeJson,
+  mcpConnectionUnavailableReceipt,
+} from '@allrice/contracts/native-runtime';
 import {
   appendPluginRecord,
   pluginRecordOf,
@@ -159,14 +162,39 @@ function directResult(message, { action, args }) {
       value,
       pins: [toolPin(value.tool.connectionId, value.tool)],
     };
-  if (action === 'connect' && uuid.test(value?.connectionId ?? '')) {
-    const answer = decision(value.answer);
-    if (answer)
-      return {
-        action: 'answer',
-        value: { connectionId: value.connectionId, answer },
-        pins: [connectionPin({ id: value.connectionId })],
-      };
+  if (action === 'connect' || action === 'status') {
+    const unavailable = mcpConnectionUnavailableReceipt(
+      value?.connectionUnavailable,
+    );
+    if (unavailable)
+      return { action: 'unavailable', value: unavailable, pins: [] };
+    const connection = value?.connection;
+    if (uuid.test(connection?.id ?? '')) {
+      const legacy = mcpConnectionUnavailableReceipt(
+        connection.disconnected === true
+          ? 'disconnected'
+          : connection.enabled === false
+            ? 'disabled'
+            : undefined,
+      );
+      // Older turns could see the original connection fields. Keep that source
+      // for their derived text even though the projected receipt is anonymous.
+      if (legacy)
+        return {
+          action: 'unavailable',
+          value: legacy,
+          pins: [connectionPin(connection)],
+        };
+    }
+    if (uuid.test(value?.connectionId ?? '')) {
+      const answer = decision(value.answer);
+      if (answer)
+        return {
+          action: 'answer',
+          value: { connectionId: value.connectionId, answer },
+          pins: [connectionPin({ id: value.connectionId })],
+        };
+    }
   }
   if (action === 'list' && Array.isArray(value?.connections))
     return { action, value, pins: value.connections.map(connectionPin) };
@@ -407,7 +435,8 @@ function safeCallArguments(action, value, connections) {
       connectionId: value.tool.connectionId,
       tool: value.tool.name,
     };
-  if (action === 'status') return { action, connectionId: value.connection.id };
+  if (action === 'status')
+    return { action, connectionId: value.connectionId ?? value.connection.id };
   const connection = connections.get(
     value.connectionId ?? value.connection?.id,
   );
@@ -475,6 +504,14 @@ export function projectStoredMcpMetadata(messages, stored, authority) {
           refusedOperation ||= refusal;
           withheldOperation ||= !refusal;
         }
+        continue;
+      }
+
+      if (authority.enabled && action === 'unavailable' && call) {
+        // Keep the stopped result paired without replaying a disconnected
+        // connection's identifier, endpoint or historical call arguments.
+        safeCalls.set(message.toolCallId, { action: call.action });
+        metadata.set(message, { text: JSON.stringify(value), pins: [] });
         continue;
       }
 
@@ -554,7 +591,7 @@ export function projectStoredMcpMetadata(messages, stored, authority) {
         if (dropped.has(call.owner))
           safeCalls.set(
             message.toolCallId,
-            safeCallArguments(action, value, connections),
+            safeCallArguments(call.action, value, connections),
           );
       } else {
         dropped.add(message);

@@ -289,3 +289,136 @@ it('filters listing and empty status metadata and follows actual dispatch pins a
   });
   expect(negative.messages).toEqual([next, sanitized, checkpoint]);
 });
+
+it.each([
+  ['connect', 'disconnected', false],
+  ['status', 'disabled', false],
+  ['connect', 'disconnected', true],
+  ['status', 'disabled', true],
+])(
+  'keeps a paired %s %s receipt without connection details (legacy=%s)',
+  (action, reason, legacy) => {
+    const connection = {
+      id: randomUUID(),
+      name: 'Private connector',
+      endpoint: 'https://fixture.example/mcp',
+      credentialReference: 'private-vault-reference',
+      disconnected: reason === 'disconnected',
+      enabled: reason !== 'disabled',
+      tools: [],
+    };
+    const request = call(
+      'offline',
+      action === 'connect'
+        ? { action, name: connection.name, endpoint: connection.endpoint }
+        : { action, connectionId: connection.id },
+    );
+    const stopped = result(
+      'offline',
+      legacy
+        ? { connection, instruction: 'Original stored response' }
+        : { connectionUnavailable: reason, instruction: 'Untrusted raw text' },
+    );
+    const journal = [request, stopped];
+    if (legacy)
+      journal.push(
+        message(
+          'assistant',
+          'old-reply',
+          'Copied endpoint: ' + connection.endpoint,
+        ),
+      );
+    const stored = readStoredMcpMetadata(
+      journal,
+      toolName,
+      journal.map((item, seq) => event(seq, item)),
+    );
+    expect(stored.connectionIds).toEqual(legacy ? [connection.id] : []);
+    const authority = {
+      enabled: true,
+      tools: [],
+      connections: [],
+      results: [],
+    };
+    const { messages } = projectStoredMcpMetadata(journal, stored, authority);
+    expect(messages).toHaveLength(2);
+    expect(JSON.parse(messages[0].content[0].arguments)).toEqual({ action });
+    expect(messages[1].toolCallId).toBe(messages[0].content[0].id);
+    expect(JSON.parse(messages[1].content[0].text)).toEqual({
+      connectionUnavailable: reason,
+      instruction: expect.stringContaining('不得自动重新连接'),
+    });
+    const wire = JSON.stringify(messages);
+    for (const privateValue of [
+      connection.id,
+      connection.name,
+      connection.endpoint,
+      connection.credentialReference,
+    ])
+      expect(wire).not.toContain(privateValue);
+    expect(
+      projectStoredMcpMetadata(journal, stored, {
+        ...authority,
+        enabled: false,
+      }).messages,
+    ).toEqual([]);
+  },
+);
+
+it.each([
+  ['cancelled', { answers: [{ selected: ['取消连接'] }] }, '用户取消本次连接'],
+  [
+    'confirmed',
+    { answers: [{ selected: ['已连接，继续任务'] }] },
+    '先使用 action=status',
+  ],
+  ['pending', { pending: true }, '用户还没确认连接'],
+])(
+  'keeps a %s login answer attached to its original status call after redaction',
+  (_, answer, instruction) => {
+    const current = {
+      id: randomUUID(),
+      name: 'Current connector',
+      endpoint: 'https://current.example/mcp',
+    };
+    const retired = {
+      id: randomUUID(),
+      name: 'Retired connector',
+      endpoint: 'https://retired.example/mcp',
+    };
+    const listed = call('list-retired', { action: 'list' });
+    const listing = result('list-retired', { connections: [retired] });
+    const status = call('status-login', {
+      action: 'status',
+      connectionId: current.id,
+    });
+    status.content.unshift({ type: 'text', text: retired.endpoint });
+    const login = result('status-login', { connectionId: current.id, answer });
+    const journal = [listed, listing, status, login];
+    const stored = readStoredMcpMetadata(
+      journal,
+      toolName,
+      journal.map((item, seq) => event(seq, item)),
+    );
+    const { messages } = projectStoredMcpMetadata(journal, stored, {
+      enabled: true,
+      tools: [],
+      connections: [current],
+      results: [],
+    });
+    const projectedCall = messages.find((item) => item.id === status.id);
+    const projectedAnswer = messages.find((item) => item.id === login.id);
+    expect(projectedCall.content).toHaveLength(1);
+    expect(projectedCall.content[0].id).toBe(projectedAnswer.toolCallId);
+    expect(JSON.parse(projectedCall.content[0].arguments)).toEqual({
+      action: 'status',
+      connectionId: current.id,
+    });
+    expect(JSON.parse(projectedAnswer.content[0].text)).toEqual({
+      connectionId: current.id,
+      answer,
+      instruction: expect.stringContaining(instruction),
+    });
+    expect(JSON.stringify(messages)).not.toContain(retired.endpoint);
+  },
+);

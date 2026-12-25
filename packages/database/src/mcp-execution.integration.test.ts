@@ -610,6 +610,32 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     });
     expect(again.id).toBe(connection.id);
     expect(again.disconnected).toBe(true);
+    const remoteCalls = f.service.state.calls;
+    for (const args of [
+      { action: 'status', connectionId: connection.id },
+      {
+        action: 'connect',
+        name: connection.name,
+        endpoint: connection.endpoint,
+      },
+    ]) {
+      const feedback = await executeRiceTool({
+        context: f.execution,
+        storageRoot: `/tmp/${schema}`,
+        call: { id: randomUUID(), name: 'cloud.mcp.call', arguments: args },
+        capabilities: f.snapshot.capabilitySnapshot.grantedCapabilities,
+        frozenMcpTools: f.mcpTools,
+      });
+      expect(JSON.parse(feedback.modelContent)).toEqual({
+        connectionUnavailable: 'disconnected',
+        instruction: expect.stringContaining('不得自动重新连接'),
+      });
+    }
+    expect(f.service.state.calls).toBe(remoteCalls);
+    expect(
+      (await store.memberConnection(context, f.workspace, connection.id))
+        .disconnected,
+    ).toBe(true);
     await expect(
       f.create('after-disconnect', {
         connectionId: connection.id,
