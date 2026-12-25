@@ -4,6 +4,7 @@ export type LoginGesture =
 type LoginTarget = {
   pageUrl: string;
   formUrl: string | null;
+  allowSpa: boolean;
   values: string[];
   overflow: boolean;
 };
@@ -21,7 +22,7 @@ export function inspectLoginPage(
     'form,[role="form"],dialog,[role="dialog"],[aria-modal="true"],' +
     ':is(div,main,section,aside):is([class*="login" i],[id*="login" i],[class*="sign-in" i],[data-testid*="login" i])';
   const privateField =
-    'input[type="password"],input[autocomplete="one-time-code"]';
+    'input[type="password"]:not([autocomplete="new-password"]),input[autocomplete="one-time-code"]';
   const actionSelector =
     'button,input[type="submit"],input[type="button"],[role="button"]';
   const loginAction =
@@ -93,16 +94,38 @@ export function inspectLoginPage(
       )
     );
   }
-  function controls(scope: Element) {
-    return Array.from(scope.querySelectorAll(actionSelector)).filter(
-      (el) => !el.matches(':disabled,[aria-disabled="true"]') && visible(el),
-    );
-  }
-
   const inputs = Array.from(
     document.querySelectorAll<HTMLInputElement>('input'),
   ).filter((field) => !field.disabled && visible(field));
   const privateFields = inputs.filter((field) => field.matches(privateField));
+  const localScopes = new Set<Element>();
+  for (const field of inputs) {
+    if (!account(field) || field.form) continue;
+    // Bind unlabeled markup to a nearby group of related controls. Keep
+    // dedicated forms and dialogs independent of surrounding page content.
+    let scope = field.parentElement;
+    for (
+      let depth = 0;
+      scope && depth < 4;
+      depth++, scope = scope.parentElement
+    ) {
+      if (scope === document.documentElement) break;
+      if (scope.querySelectorAll('input,button,[role="button"]').length <= 12)
+        localScopes.add(scope);
+    }
+  }
+
+  function ownedField(
+    scope: Element,
+    field: HTMLInputElement | HTMLTextAreaElement,
+  ) {
+    return scope instanceof HTMLFormElement
+      ? field.form === scope
+      : !field.form && scope.contains(field);
+  }
+  function explicitQr(el: Element) {
+    return visible(el) && scanHeading.test(el.getAttribute('alt') ?? label(el));
+  }
   const regions = new Map<Element, boolean>();
   function loginRegion(scope: Element) {
     const cached = regions.get(scope);
@@ -118,15 +141,36 @@ export function inspectLoginPage(
         .filter(visible)
         .map(label),
     ];
-    // A general QR code (share, payment, app download) does not signal login.
+    const buttons = Array.from(scope.querySelectorAll(actionSelector))
+      .filter(
+        (el) => !el.matches(':disabled,[aria-disabled="true"]') && visible(el),
+      )
+      .filter((el) => {
+        const owner =
+          el instanceof HTMLButtonElement || el instanceof HTMLInputElement
+            ? el.form
+            : el.closest('form');
+        return scope instanceof HTMLFormElement ? owner === scope : !owner;
+      });
+    const loginContext =
+      headings.some((heading) => loginHeading.test(heading)) ||
+      /(?:^|[\s_-])(?:login|sign-?in)(?:[\s_-]|$)/i.test(
+        [
+          scope.id,
+          scope.getAttribute('class'),
+          scope.getAttribute('data-testid'),
+        ].join(' '),
+      ) ||
+      buttons.some((button) => loginAction.test(label(button)));
+    const fields = inputs.filter((field) => ownedField(scope, field));
+    const sms =
+      loginContext &&
+      fields.some(account) &&
+      (fields.some(verification) ||
+        buttons.some((button) => smsAction.test(label(button))));
     const qr =
       (scanHeading.test(label(scope)) ||
-        headings.some((caption) => scanHeading.test(caption)) ||
-        Array.from(scope.querySelectorAll('img[alt],[role="img"][aria-label]'))
-          .filter(visible)
-          .some((el) =>
-            scanHeading.test(el.getAttribute('alt') ?? label(el)),
-          )) &&
+        headings.some((caption) => scanHeading.test(caption))) &&
       Array.from(
         scope.querySelectorAll(
           'img,canvas,svg,[role="img"],[class*="qrcode" i],[class*="qr-code" i]',
@@ -141,25 +185,8 @@ export function inspectLoginPage(
           height / width < 1.35
         );
       });
-    const buttons = controls(scope);
-    const loginContext =
-      headings.some((heading) => loginHeading.test(heading)) ||
-      /(?:^|[\s_-])(?:login|sign-?in)(?:[\s_-]|$)/i.test(
-        [
-          scope.id,
-          scope.getAttribute('class'),
-          scope.getAttribute('data-testid'),
-        ].join(' '),
-      ) ||
-      buttons.some((button) => loginAction.test(label(button)));
-    const fields = inputs.filter((field) => scope.contains(field));
-    const sms =
-      loginContext &&
-      fields.some(account) &&
-      (fields.some(verification) ||
-        buttons.some((button) => smsAction.test(label(button))));
     const result =
-      qr || sms || privateFields.some((field) => scope.contains(field));
+      sms || qr || fields.some((field) => field.matches(privateField));
     regions.set(scope, result);
     return result;
   }
@@ -168,7 +195,10 @@ export function inspectLoginPage(
     return {
       required:
         privateFields.length > 0 ||
-        Array.from(document.querySelectorAll(scopeSelector)).some(
+        Array.from(
+          document.querySelectorAll('img[alt],[role="img"][aria-label]'),
+        ).some(explicitQr) ||
+        [...document.querySelectorAll(scopeSelector), ...localScopes].some(
           (scope) => visible(scope) && loginRegion(scope),
         ),
     };
@@ -180,7 +210,12 @@ export function inspectLoginPage(
       : document.activeElement;
   const button = active?.closest(actionSelector);
   const input =
-    gesture.type === 'enter' && active instanceof HTMLInputElement && !button
+    gesture.type === 'enter' &&
+    active instanceof HTMLInputElement &&
+    !button &&
+    ['text', 'tel', 'email', 'number', 'password', 'search', 'url'].includes(
+      active.type,
+    )
       ? active
       : null;
   if (
@@ -190,46 +225,91 @@ export function inspectLoginPage(
     (button ?? active).matches(':disabled,[aria-disabled="true"]')
   )
     return { required: false };
+
   const form =
     button instanceof HTMLButtonElement || button instanceof HTMLInputElement
       ? button.form
-      : input?.form;
-  const formSubmit =
-    !!form &&
-    (button instanceof HTMLButtonElement || button instanceof HTMLInputElement
-      ? button.type === 'submit'
-      : Boolean(input));
-  let scope: Element | null = active.closest(scopeSelector);
-  while (scope && !loginRegion(scope))
-    scope = scope.parentElement?.closest(scopeSelector) ?? null;
-  if (!scope && form && loginRegion(form)) scope = form;
-  if (!scope) return { required: false };
+      : (input?.form ?? active.closest('form'));
+  let scope: Element | null = form;
+  if (!scope) {
+    for (
+      let parent = active.parentElement;
+      parent;
+      parent = parent.parentElement
+    ) {
+      if (
+        (localScopes.has(parent) || parent.matches(scopeSelector)) &&
+        loginRegion(parent)
+      ) {
+        scope = parent;
+        break;
+      }
+    }
+  }
+  if (!scope || !loginRegion(scope)) return { required: false };
 
+  function submitControl(
+    el: Element | null | undefined,
+  ): el is HTMLButtonElement | HTMLInputElement {
+    return (
+      (el instanceof HTMLButtonElement || el instanceof HTMLInputElement) &&
+      el.type === 'submit'
+    );
+  }
+  const submitter = submitControl(button)
+    ? button
+    : input && form
+      ? Array.from(form.elements).find(submitControl)
+      : undefined;
   const explicitAction =
     button &&
     (loginAction.test(label(button)) || smsAction.test(label(button)));
   const implicitLogin =
     input &&
     (input.matches(privateField) || account(input) || verification(input));
-  if (!explicitAction && !implicitLogin) return { required: false };
-
+  const allowSpa = Boolean(explicitAction || implicitLogin);
+  const nativeCredential =
+    form && privateFields.some((field) => field.form === form);
+  const legacySubmit =
+    nativeCredential &&
+    /^(?:continue|next|submit|ok|继续|下一步|提交|确认)?$/i.test(
+      submitter ? label(submitter) : '',
+    );
   let formUrl: string | null = null;
-  if (formSubmit && form) {
-    const action = button?.getAttribute('formaction') ?? form.action;
+  if (
+    form &&
+    (submitControl(button) || input) &&
+    (!submitter || !submitter.matches(':disabled,[aria-disabled="true"]')) &&
+    (explicitAction || implicitLogin || legacySubmit) &&
+    (submitter?.getAttribute('formmethod') ?? form.method).toLowerCase() ===
+      'post'
+  ) {
+    const action = submitter?.getAttribute('formaction') ?? form.action;
     if (URL.canParse(action, location.href)) {
       const address = new URL(action, location.href);
+      address.hash = '';
       if (address.origin === location.origin && address.protocol === 'https:')
         formUrl = address.href;
     }
   }
-  const fields = inputs.filter(
-    (field) => scope.contains(field) || (form && field.form === form),
+  if (!allowSpa && !formUrl) return { required: false };
+
+  // Use the form's actual fields, including collapsed steps and textarea
+  // values. Their visibility matters for login detection, not for redaction.
+  const fields = Array.from(
+    form?.elements ?? scope.querySelectorAll('input,textarea'),
+  ).filter(
+    (field): field is HTMLInputElement | HTMLTextAreaElement =>
+      ((field instanceof HTMLInputElement && field.type !== 'hidden') ||
+        field instanceof HTMLTextAreaElement) &&
+      ownedField(scope, field),
   );
   const state = {
     required: true,
     target: {
       pageUrl: location.href,
       formUrl,
+      allowSpa,
       values: fields.slice(0, 128).map((field) => field.value.slice(0, 4097)),
       overflow: fields.length > 128,
     },

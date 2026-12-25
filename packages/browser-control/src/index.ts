@@ -53,6 +53,7 @@ type LoginSubmission = {
   triggered: boolean;
   pageUrl: string;
   formUrl: string | null;
+  allowSpa: boolean;
   expiresAt: number;
   reserved: boolean;
   expiry: ReturnType<typeof setTimeout>;
@@ -181,6 +182,7 @@ export async function createControlledBrowserRenderer(
   let loginResponseGuard: CDPSession | undefined;
   let loginSubmission: LoginSubmission | undefined;
   let submissionRequest: Request | undefined;
+  let loginRedirectNetworkId: string | undefined;
   const transientRedactions: string[] = [];
   let privateDraft = '';
   let privateDraftLongest = '';
@@ -236,19 +238,15 @@ export async function createControlledBrowserRenderer(
   >();
   const completedRequests = new WeakSet<Request>();
   context.on('requestfinished', (request) => {
-    if (submissionRequest === request) {
-      submissionRequest = undefined;
-      stopLoginResponseGuard();
-    }
+    if (submissionRequest === request && !loginRedirectNetworkId)
+      finishLoginRequest();
     completedRequests.add(request);
     void networkSettlers.get(request)?.(true);
     networkSettlers.delete(request);
   });
   context.on('requestfailed', (request) => {
-    if (submissionRequest === request) {
-      submissionRequest = undefined;
-      stopLoginResponseGuard();
-    }
+    if (submissionRequest === request && !loginRedirectNetworkId)
+      finishLoginRequest();
     completedRequests.add(request);
     void networkSettlers.get(request)?.(false);
     networkSettlers.delete(request);
@@ -305,14 +303,18 @@ export async function createControlledBrowserRenderer(
     const session = loginResponseGuard;
     loginResponseGuard = undefined;
     void session.send('Fetch.disable').catch(() => undefined);
+    void session.send('Network.disable').catch(() => undefined);
   }
-  async function loginRequestPermit(request: Request) {
-    const grant = loginSubmission;
+  function finishLoginRequest() {
+    submissionRequest = undefined;
+    loginRedirectNetworkId = undefined;
+    stopLoginResponseGuard();
+  }
+  async function loginRequestPermit(request: Request, grant: LoginSubmission) {
     const assertHuman = options.assertHuman;
     if (
       !assertHuman ||
       !options.profile.allowHumanCredentials ||
-      !grant?.triggered ||
       grant.reserved ||
       submissionRequest ||
       !currentLoginSubmission(grant) ||
@@ -325,19 +327,21 @@ export async function createControlledBrowserRenderer(
     const isForm =
       request.resourceType() === 'document' && url.href === grant.formUrl;
     const isSpa =
+      grant.allowSpa &&
       ['fetch', 'xhr'].includes(request.resourceType()) &&
       spaLoginEndpoint(new URL(grant.pageUrl).origin, url);
     const headers = request.headers();
     const declared = headers['content-length'];
-    const bytes = request.postDataBuffer()?.byteLength;
+    const body =
+      request.postDataBuffer() ?? (declared === '0' ? Buffer.alloc(0) : null);
     if (
       (!isForm && !isSpa) ||
       // Binary form parts and uncaptured streams cannot prove a byte ceiling.
       /^multipart\//i.test(headers['content-type'] ?? '') ||
-      (bytes === undefined && declared !== '0') ||
+      !body ||
       (declared !== undefined &&
-        (!/^\d+$/.test(declared) || Number(declared) > 65536)) ||
-      (bytes ?? 0) > 65536
+        (!/^\d+$/.test(declared) || Number(declared) !== body.byteLength)) ||
+      body.byteLength > 65536
     )
       return false;
 
@@ -345,10 +349,14 @@ export async function createControlledBrowserRenderer(
     await assertHuman();
     if (!currentLoginSubmission(grant) || completedRequests.has(request))
       throw Error('BROWSER_LOGIN_SUBMISSION_REVOKED');
-    return grant;
+    return { grant, body };
   }
   await context.route('**/*', async (route) => {
     const request = route.request();
+    // A suspended request cannot acquire authority from a later human gesture.
+    const observedGrant = loginSubmission?.triggered
+      ? loginSubmission
+      : undefined;
     const release = !['GET', 'HEAD', 'OPTIONS'].includes(request.method())
       ? options.requestStarted()
       : () => {};
@@ -399,16 +407,18 @@ export async function createControlledBrowserRenderer(
         )
           throw Error();
         const loginPermit =
-          loginSubmission && (await loginRequestPermit(request));
+          observedGrant && (await loginRequestPermit(request, observedGrant));
         if (loginPermit) {
           if (
-            !currentLoginSubmission(loginPermit) ||
+            !currentLoginSubmission(loginPermit.grant) ||
             completedRequests.has(request)
           )
             throw Error('BROWSER_LOGIN_SUBMISSION_REVOKED');
           submissionRequest = request;
           clearLoginSubmission();
-          await route.fallback();
+          // Send the measured bytes even when Chromium has a separate body
+          // source. Playwright owns the cached buffer, so leave it intact.
+          await route.fallback({ postData: loginPermit.body });
           return;
         }
         const declared = request.headers()['content-length'];
@@ -443,6 +453,8 @@ export async function createControlledBrowserRenderer(
           bytes.fill(0);
         }
         await options.assertCurrent();
+        if (closed || completedRequests.has(request))
+          throw Error('BROWSER_REQUEST_ALREADY_STOPPED');
         authorized.add(request);
         options.requestSent();
       }
@@ -473,34 +485,6 @@ export async function createControlledBrowserRenderer(
       release();
     }
   });
-  async function pageSummary() {
-    return page.evaluate((padding) => {
-      const body = document.body;
-      let text = '';
-      if (body) {
-        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-        let node: Node | null;
-        let visited = 0;
-        while (
-          (node = walker.nextNode()) &&
-          visited++ < 10000 &&
-          text.length < 12000 + padding
-        ) {
-          if (
-            node.parentElement?.closest(
-              'script,style,textarea,input,[hidden],[aria-hidden="true"],[data-private]',
-            )
-          )
-            continue;
-          text += (node.nodeValue ?? '').slice(
-            0,
-            12000 + padding - text.length,
-          );
-        }
-      }
-      return { title: document.title.slice(0, 200 + padding), text };
-    }, transientRedactions[0]?.length ?? 0);
-  }
   async function domState(handles: ControlHandle[] = []) {
     // Values/URLs are hashed only in the owned process, never in page observations.
     return page.evaluate(
@@ -526,19 +510,26 @@ export async function createControlledBrowserRenderer(
       { selector: controlSelector, controls: handles },
     );
   }
-  async function readControls(handles: ControlHandle[]) {
-    const controls = await page.evaluate(snapshotControls, {
+  async function readPageSample(handles: ControlHandle[]) {
+    const sample = await page.evaluate(snapshotControls, {
       controls: handles,
       limit: 200,
       padding: transientRedactions[0]?.length ?? 0,
     });
-    return controls?.map(({ index, ...description }) => ({
-      index,
-      description: {
-        ...description,
-        label: redact(description.label).slice(0, 200),
+    if (!sample) return null;
+    return {
+      controls: sample.controls.map(({ index, ...description }) => ({
+        index,
+        description: {
+          ...description,
+          label: redact(description.label).slice(0, 200),
+        },
+      })),
+      summary: {
+        title: redact(sample.summary.title).slice(0, 200),
+        text: redact(sample.summary.text).slice(0, 12000),
       },
-    }));
+    };
   }
   async function disposeHandles(handles: Iterable<ControlHandle>) {
     await Promise.allSettled(Array.from(handles, (handle) => handle.dispose()));
@@ -563,18 +554,14 @@ export async function createControlledBrowserRenderer(
     let published = false;
     try {
       if (handles.length > 1000) throw Error('BROWSER_PAGE_TOO_COMPLEX');
-      const controls = await readControls(handles);
-      if (!controls) throw Error('BROWSER_OBSERVATION_CHANGED');
+      const sample = await readPageSample(handles);
+      if (!sample) throw Error('BROWSER_OBSERVATION_CHANGED');
+      const { controls, summary } = sample;
       const descriptions = controls.map(({ index, description }, i) => {
         const id = `e${i + 1}`;
         selected.set(id, handles[index]!);
         return { id, ...description };
       });
-      const rawSummary = await pageSummary();
-      const summary = {
-        title: redact(rawSummary.title).slice(0, 200),
-        text: redact(rawSummary.text).slice(0, 12000),
-      };
       const url = address().slice(0, 2048);
       const snapshot = await capture();
       const afterDom = await domState(handles);
@@ -678,13 +665,10 @@ export async function createControlledBrowserRenderer(
     const dom = await domState(handles);
     if (!dom || hash(JSON.stringify(dom)) !== observedDomDigest)
       throw Error('BROWSER_PAGE_CHANGED');
-    const rawSummary = await pageSummary();
-    const summary = {
-      title: redact(rawSummary.title).slice(0, 200),
-      text: redact(rawSummary.text).slice(0, 12000),
-    };
-    const controls = await readControls(handles);
-    const descriptions = controls?.map(({ index, description }) => ({
+    const sample = await readPageSample(handles);
+    if (!sample) throw Error('BROWSER_PAGE_CHANGED');
+    const { controls, summary } = sample;
+    const descriptions = controls.map(({ index, description }) => ({
       id: retained[index]![0],
       ...description,
     }));
@@ -860,23 +844,50 @@ export async function createControlledBrowserRenderer(
         if (
           event.name === loginBinding &&
           grant?.contextId === event.executionContextId &&
-          grant.gestureId === event.payload
-        )
+          grant.gestureId === event.payload &&
+          !grant.triggered &&
+          currentLoginSubmission(grant)
+        ) {
+          clearTimeout(grant.expiry);
           grant.triggered = true;
+          grant.expiresAt = performance.now() + loginSubmissionMs;
+          grant.expiry = setTimeout(
+            clearLoginSubmission,
+            loginSubmissionMs,
+          ).unref();
+        }
       });
+      session.on(
+        'Runtime.executionContextDestroyed',
+        ({ executionContextId }) => {
+          if (loginSubmission?.contextId === executionContextId)
+            clearLoginSubmission();
+        },
+      );
+      session.on('Runtime.executionContextsCleared', clearLoginSubmission);
       await session.send('Runtime.enable');
       await session.send('Runtime.addBinding', {
         name: loginBinding,
         executionContextName: loginWorld,
       });
+      function settleRedirectChain(event: { requestId: string }) {
+        if (event.requestId === loginRedirectNetworkId) finishLoginRequest();
+      }
+      session.on('Network.loadingFinished', settleRedirectChain);
+      session.on('Network.loadingFailed', settleRedirectChain);
       session.on('Fetch.requestPaused', async (event) => {
-        const { requestId, responseStatusCode: status, request } = event;
+        const {
+          requestId,
+          networkId,
+          responseStatusCode: status,
+          request,
+        } = event;
         try {
-          if (
-            request.method === 'POST' &&
-            submissionRequest?.url() === request.url
-          ) {
-            if (status === 307 || status === 308)
+          const sent = submissionRequest;
+          const original =
+            request.method === 'POST' && sent?.url() === request.url;
+          if (original || (networkId && networkId === loginRedirectNetworkId)) {
+            if (original && (status === 307 || status === 308))
               throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
             const location = event.responseHeaders?.find(
               ({ name }) => name.toLowerCase() === 'location',
@@ -890,13 +901,18 @@ export async function createControlledBrowserRenderer(
               const target = new URL(location, request.url);
               reserveRequest();
               if (
-                ![301, 302, 303].includes(status) ||
+                !networkId ||
+                ![301, 302, 303, 307, 308].includes(status) ||
                 target.origin !== new URL(request.url).origin ||
                 !(await options.authorizeUrl(target.href))
               )
                 throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
               await options.assertCurrent();
-              if (closed) throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+              if (closed || submissionRequest !== sent)
+                throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+              // Playwright finishes the original request before reporting the
+              // next hop. Chromium keeps the network ID until the whole chain ends.
+              loginRedirectNetworkId = networkId;
             }
           }
           await session.send('Fetch.continueResponse', { requestId });
@@ -945,16 +961,16 @@ export async function createControlledBrowserRenderer(
     // Playwright bypasses routes on redirects. Arm Chromium's response
     // interception before dispatch so a 307/308 cannot replay credentials.
     const origin = new URL(target.pageUrl).origin;
-    await session.send('Fetch.enable', {
-      patterns: [
-        origin + '/*',
-        'https://edith.xiaohongshu.com/api/sns/web/*',
-      ].map((urlPattern) => ({
-        urlPattern,
-        requestStage: 'Response' as const,
-      })),
-    });
+    await session.send('Network.enable', { maxPostDataSize: 0 });
     loginResponseGuard = session;
+    await session.send('Fetch.enable', {
+      patterns: [origin + '/*', 'https://edith.xiaohongshu.com/*'].map(
+        (urlPattern) => ({
+          urlPattern,
+          requestStage: 'Response' as const,
+        }),
+      ),
+    });
     privateInputOverflow ||= target.overflow;
     recordPrivateValues(target.values);
     loginSubmission = {
@@ -963,6 +979,7 @@ export async function createControlledBrowserRenderer(
       triggered: false,
       pageUrl: target.pageUrl,
       formUrl: target.formUrl,
+      allowSpa: target.allowSpa,
       expiresAt: performance.now() + loginSubmissionMs,
       reserved: false,
       expiry: setTimeout(clearLoginSubmission, loginSubmissionMs).unref(),
@@ -983,6 +1000,7 @@ export async function createControlledBrowserRenderer(
   async function prepareForReturn() {
     await clearInput();
     if (privateInputOverflow) throw Error('BROWSER_PRIVATE_INPUT_LIMIT');
+    assertRequestBudget();
     if (submissionRequest || (await needsLogin()))
       throw Error('BROWSER_LOGIN_REQUIRED');
   }

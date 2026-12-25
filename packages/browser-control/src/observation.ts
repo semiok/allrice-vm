@@ -109,5 +109,28 @@ export function snapshotControls({
       ).slice(0, 200 + padding),
     });
   }
-  return controls;
+  const body = document.body;
+  let text = '';
+  if (body) {
+    const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
+    let node: Node | null;
+    let visited = 0;
+    while (
+      (node = walker.nextNode()) &&
+      visited++ < 10000 &&
+      text.length < 12000 + padding
+    ) {
+      if (
+        node.parentElement?.closest(
+          'script,style,textarea,input,[hidden],[aria-hidden="true"],[data-private]',
+        )
+      )
+        continue;
+      text += (node.nodeValue ?? '').slice(0, 12000 + padding - text.length);
+    }
+  }
+  return {
+    controls,
+    summary: { title: document.title.slice(0, 200 + padding), text },
+  };
 }

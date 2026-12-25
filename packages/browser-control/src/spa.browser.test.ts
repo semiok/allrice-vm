@@ -55,6 +55,7 @@ suite('controlled real Chromium SPA observation and login', () => {
   let heldResponse: (() => void) | undefined;
   let holdLogin = false;
   let reads = 0;
+  let foreignRedirects = 0;
   let writes: Array<{ url: string; bytes: number }> = [];
   beforeAll(async () => {
     work = await mkdtemp(join(tmpdir(), 'allrice-browser-spa-'));
@@ -84,6 +85,12 @@ suite('controlled real Chromium SPA observation and login', () => {
       (request, response) => {
         const url = request.url ?? '/';
         if (request.method === 'POST' || request.method === 'PUT') {
+          if (request.headers.origin === 'https://www.rednote.com') {
+            response.setHeader(
+              'Access-Control-Allow-Origin',
+              'https://www.rednote.com',
+            );
+          }
           let bytes = 0;
           request.on('data', (chunk: Buffer) => {
             bytes += chunk.length;
@@ -93,8 +100,14 @@ suite('controlled real Chromium SPA observation and login', () => {
             if (url === '/api/auth/login?redirect') {
               response.writeHead(307, { Location: foreign + '/leak' });
               response.end();
-            } else if (url === '/traditional') {
-              response.writeHead(303, { Location: '/done' });
+            } else if (
+              url === '/traditional' ||
+              url === '/api/auth/login?chain'
+            ) {
+              response.writeHead(303, {
+                Location:
+                  url === '/traditional' ? '/confirm' : '/foreign-facing-hop',
+              });
               response.end();
             } else if (holdLogin) {
               heldResponse = () => response.end('ok');
@@ -102,14 +115,22 @@ suite('controlled real Chromium SPA observation and login', () => {
           });
           return;
         }
-        if (url.startsWith('/resource?')) {
+        if (url === '/confirm' || url === '/foreign-facing-hop') {
+          response.writeHead(302, {
+            Location: url === '/confirm' ? '/done' : foreign + '/leak',
+          });
+          response.end();
+        } else if (url === '/leak') {
+          foreignRedirects++;
+          response.end('unexpected');
+        } else if (url.startsWith('/resource?')) {
           reads++;
           response.end('ok');
         } else {
           response.writeHead(200, headers);
           response.end(
             url === '/done'
-              ? '<title>Welcome</title>Signed in'
+              ? '<title>Welcome</title>Signed in archived-first-step'
               : '<!doctype html>' + html,
           );
         }
@@ -126,7 +147,8 @@ suite('controlled real Chromium SPA observation and login', () => {
     browser = await chromium.launch({
       headless: true,
       args: [
-        '--host-resolver-rules=MAP login.example.test 127.0.0.1, MAP foreign.example.net 127.0.0.1, MAP * ~NOTFOUND',
+        '--host-resolver-rules=MAP login.example.test 127.0.0.1, MAP foreign.example.net 127.0.0.1,' +
+          ` MAP www.rednote.com 127.0.0.1:${address.port}, MAP edith.xiaohongshu.com 127.0.0.1:${address.port}, MAP * ~NOTFOUND`,
       ],
     });
   }, 30000);
@@ -137,6 +159,7 @@ suite('controlled real Chromium SPA observation and login', () => {
     holdLogin = false;
     heldResponse = undefined;
     reads = 0;
+    foreignRedirects = 0;
     writes = [];
   });
   afterAll(async () => {
@@ -150,6 +173,7 @@ suite('controlled real Chromium SPA observation and login', () => {
   async function open(
     document: string,
     overrides: Partial<BrowserDriverOptions> = {},
+    landing = origin,
   ) {
     html = document;
     const context = await browser.newContext({
@@ -184,7 +208,7 @@ suite('controlled real Chromium SPA observation and login', () => {
         async () => {},
       );
       driver = owned;
-      await owned.perform({ type: 'navigate', url: origin + '/' }, null);
+      await owned.perform({ type: 'navigate', url: landing + '/' }, null);
       const page = context.pages()[0]!;
       return { owned, page, approve };
     } catch (error) {
@@ -261,6 +285,21 @@ suite('controlled real Chromium SPA observation and login', () => {
       'unlabeled QR image with a login heading',
       '<div class="login-container"><div class="title">微信扫码登录</div><canvas width="130" height="130"></canvas></div>',
       true,
+    ],
+    [
+      'locally grouped SMS login without a named container',
+      '<section><div><input type="tel" placeholder="手机号"></div><div><input placeholder="验证码"></div><button>登录</button></section>',
+      true,
+    ],
+    [
+      'a standalone accessible QR sign-in',
+      '<img alt="微信扫码登录" width="128" height="128">',
+      true,
+    ],
+    [
+      'a standalone QR for sharing',
+      '<img alt="微信扫码分享" width="128" height="128">',
+      false,
     ],
     [
       'ordinary search and share QR',
@@ -432,6 +471,85 @@ suite('controlled real Chromium SPA observation and login', () => {
     expect(writes).toEqual([]);
   });
 
+  it('uses the exact RedNote-delegated HTTPS login API and denies a sibling account write', async () => {
+    const site = 'https://www.rednote.com';
+    const auth = 'https://edith.xiaohongshu.com';
+    const { owned, page } = await open(
+      loginHtml +
+        writeResult +
+        `<script>
+      const call = path => fetch('${auth}' + path, {method:'POST',body:'fixture'})
+        .then(async r => { await r.text(); result.textContent = 'allowed'; }, () => result.textContent = 'blocked');
+      document.querySelector('#send').onclick = () => call('/api/sns/web/v1/login/send_code');
+      document.querySelector('#sign-in').onclick = () => call('/api/sns/web/v1/login/social/bind_phone');
+    </script>`,
+      {
+        authorizeUrl: (url) => [site, auth].includes(new URL(url).origin),
+      },
+      site,
+    );
+    await click(owned, page, '#send');
+    await outcome(page, 'allowed');
+    await click(owned, page, '#sign-in');
+    await outcome(page, 'blocked');
+    expect(writes).toEqual([
+      { url: '/api/sns/web/v1/login/send_code', bytes: 7 },
+    ]);
+  });
+
+  it('does not borrow credentials from an adjacent form in a login region', async () => {
+    const { owned, page, approve } = await open(`
+      <div role="dialog" aria-label="登录">
+        <form method="post" action="/traditional">
+          <input type="password" name="password">
+          <button>Sign in</button>
+        </form>
+        <form method="post" action="/settings/save">
+          <input name="nickname" value="fixture">
+          <button id="settings">登录</button>
+        </form>
+      </div>
+    `);
+    await click(owned, page, '#settings');
+    await expect.poll(() => approve.mock.calls.length).toBe(1);
+    expect(writes).toEqual([]);
+  });
+
+  it('never attaches a new gesture to a POST stalled before the real input', async () => {
+    const checking = signal();
+    const release = signal();
+    const { owned, page } = await open(
+      loginHtml +
+        writeResult +
+        `<script>
+      window.fire = () => fetch('/api/auth/login?background', {method:'POST',body:'fixture'})
+        .then(() => result.textContent = 'allowed', () => result.textContent = 'blocked');
+      document.querySelector('#sign-in').onclick = () => { result.textContent = 'clicked'; };
+    </script>`,
+      {
+        authorizeUrl: async (url) => {
+          if (url.endsWith('?background')) {
+            checking.resolve();
+            await release.promise;
+          }
+          return new URL(url).origin === origin;
+        },
+      },
+    );
+    await page.evaluate(() => {
+      (window as unknown as { fire: () => void }).fire();
+    });
+    try {
+      await checking.promise;
+      await click(owned, page, '#sign-in');
+      await outcome(page, 'clicked');
+    } finally {
+      release.resolve();
+    }
+    await outcome(page, 'blocked');
+    expect(writes).toEqual([]);
+  });
+
   it('revokes a POST awaiting final human authority and clears the window on return', async () => {
     const checked = signal();
     const release = signal();
@@ -530,19 +648,56 @@ suite('controlled real Chromium SPA observation and login', () => {
     expect(writes).toEqual([{ url: '/api/auth/login?redirect', bytes: 7 }]);
   });
 
-  it('preserves exact HTTPS form login and its authorized 303 GET', async () => {
-    const assertCurrent = vi.fn(async () => {});
-    const authorizeUrl = vi.fn((url: string) => new URL(url).origin === origin);
+  it('checks the second hop before Chromium leaves the authentication origin', async () => {
     const { owned, page } = await open(
-      '<form method="post" action="/traditional"><input type="password" name="password" value="fixture"><button>Sign in</button></form>',
-      { assertCurrent, authorizeUrl },
+      loginHtml +
+        writeResult +
+        `<script>
+      document.querySelector('#sign-in').onclick = () => fetch('/api/auth/login?chain', {method:'POST',body:'fixture'})
+        .then(() => result.textContent = 'allowed', () => result.textContent = 'blocked');
+    </script>`,
     );
-    await click(owned, page, 'button');
-    await page.waitForURL(origin + '/done');
-    expect(writes).toEqual([
-      { url: '/traditional', bytes: 'password=fixture'.length },
-    ]);
-    expect(authorizeUrl).toHaveBeenCalledWith(origin + '/done');
-    expect((await owned.observeText(2)).title).toBe('Welcome');
+    await click(owned, page, '#sign-in');
+    await outcome(page, 'blocked');
+    expect(writes).toEqual([{ url: '/api/auth/login?chain', bytes: 7 }]);
+    expect(foreignRedirects).toBe(0);
   });
+
+  it.each(['click', 'enter'])(
+    'preserves a traditional login by %s, including private values and its authorized GET chain',
+    async (gesture) => {
+      const assertCurrent = vi.fn(async () => {});
+      const authorizeUrl = vi.fn(
+        (url: string) => new URL(url).origin === origin,
+      );
+      const { owned, page } = await open(
+        '<form method="post" action="/traditional">' +
+          '<input id="first" name="first" value="fixture">' +
+          '<input type="password" name="password" value="fixture">' +
+          '<textarea name="previous" hidden>archived-first-step</textarea>' +
+          '<button>Continue</button></form>',
+        { assertCurrent, authorizeUrl },
+      );
+      if (gesture === 'click') await click(owned, page, 'button');
+      else {
+        await click(owned, page, '#first');
+        await owned.input({ type: 'key', key: 'Enter' });
+      }
+      await page.waitForURL(origin + '/done');
+      expect(writes).toEqual([
+        {
+          url: '/traditional',
+          bytes: 'first=fixture&password=fixture&previous=archived-first-step'
+            .length,
+        },
+      ]);
+      expect(authorizeUrl).toHaveBeenCalledWith(origin + '/confirm');
+      expect(authorizeUrl).toHaveBeenCalledWith(origin + '/done');
+      await expect(owned.prepareForReturn()).resolves.toBeUndefined();
+      const result = await owned.observeText(2);
+      expect(result.title).toBe('Welcome');
+      expect(result.text).toContain('Signed in [private input]');
+      expect(result.text).not.toContain('archived-first-step');
+    },
+  );
 });

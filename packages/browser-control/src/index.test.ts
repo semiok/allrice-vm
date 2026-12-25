@@ -88,11 +88,10 @@ describe('click retains its bounded causal navigation barrier', () => {
         setDefaultTimeout() {},
         setDefaultNavigationTimeout() {},
         url: () => 'https://example.com/form',
-        evaluate: async (fn: () => unknown, input: unknown) =>
-          typeof input === 'number'
-            ? { title: 'Synthetic', text: 'Synthetic form' }
-            : fn.name === 'snapshotControls'
-              ? [
+        evaluate: async (fn: () => unknown) =>
+          fn.name === 'snapshotControls'
+            ? {
+                controls: [
                   {
                     index: 0,
                     tag: 'button',
@@ -100,8 +99,10 @@ describe('click retains its bounded causal navigation barrier', () => {
                     sensitive: false,
                     label: 'Submit',
                   },
-                ]
-              : [{}],
+                ],
+                summary: { title: 'Synthetic', text: 'Synthetic form' },
+              }
+            : [{}],
         locator: () => ({
           elementHandles: async () => [handle],
         }),
@@ -165,9 +166,14 @@ describe('click retains its bounded causal navigation barrier', () => {
 });
 
 describe('late network approval is not an execution permit after request closure', () => {
-  it.each(['renderer-close', 'request-failure'])(
-    'settles late permission once after %s, with zero sent requests',
-    async (reason) => {
+  it.each([
+    ['renderer-close', 'approval'],
+    ['request-failure', 'approval'],
+    ['renderer-close', 'final authority check'],
+    ['request-failure', 'final authority check'],
+  ])(
+    'settles permission once after %s during %s, with zero sent requests',
+    async (reason, phase) => {
       const callbacks = new Map<string, (request: Request) => void>();
       let intercept!: (route: Route) => Promise<void>;
       let release!: () => void, entered!: () => void;
@@ -205,6 +211,7 @@ describe('late network approval is not an execution permit after request closure
       } as unknown as BrowserContext;
       const complete = vi.fn(async () => {});
       const requestSent = vi.fn();
+      let checks = 0;
       const driver = await createControlledBrowserRenderer(
         context,
         { close: async () => {} } as unknown as Browser,
@@ -215,12 +222,19 @@ describe('late network approval is not an execution permit after request closure
             origins: ['https://example.com'],
           }),
           authorizeUrl: () => true,
-          assertCurrent: async () => {},
+          assertCurrent: async () => {
+            if (++checks === 2 && phase === 'final authority check') {
+              entered();
+              await pending;
+            }
+          },
           requestStarted: () => () => {},
           requestSent,
           requestApproval: async () => {
-            entered();
-            await pending;
+            if (phase === 'approval') {
+              entered();
+              await pending;
+            }
             return { complete };
           },
         },
@@ -331,6 +345,9 @@ it('resets the action request budget without resetting the workspace ceiling', a
     expect(authorizeUrl).toHaveBeenCalledTimes(1200);
     expect(assertCurrent).toHaveBeenCalledTimes(1200);
     await expect(driver.observeText(1)).rejects.toThrow(
+      'BROWSER_ACTION_REQUEST_BUDGET_EXCEEDED',
+    );
+    await expect(driver.prepareForReturn()).rejects.toThrow(
       'BROWSER_ACTION_REQUEST_BUDGET_EXCEEDED',
     );
 
