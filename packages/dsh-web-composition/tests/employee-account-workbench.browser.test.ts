@@ -6011,6 +6011,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           if (selectedScenario === 'automations-navigation') {
             phase = selectedScenario;
             const first = directory.roots[0]!;
+            const historyTitle = '历史会话恢复验收';
             // Both sidebar targets are history. A native empty root can lose
             // its provisional queue badge and disappear from the sidebar.
             for (const [employee, root] of [
@@ -6027,7 +6028,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     sessionId: root.nativeSessionId,
                     requestId: randomUUID(),
                     mode: 'queue',
-                    content: [{ type: 'text', text: '历史会话恢复验收' }],
+                    content: [{ type: 'text', text: historyTitle }],
                   },
                 }),
               ).resolves.toEqual({ accepted: true });
@@ -6136,14 +6137,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await automations.click();
               expect(managerReads).toHaveLength(0);
               releaseList.resolve();
-              await page.waitForFunction(() =>
-                window.__a6Observed?.catalogsReady(),
+              // A late title publication invalidates the catalog while the
+              // manager is open. Finish seeding both titles before opening it.
+              await page.waitForFunction(
+                ({ ids, title }) => {
+                  const sessions =
+                    window.__ALLRICE_ACCOUNT_WORKBENCH__?.getDirectory()
+                      ?.workspace.sessions;
+                  return (
+                    window.__a6Observed?.catalogsReady() &&
+                    ids.every((id) =>
+                      sessions?.some(
+                        (row) => row.id === id && row.title === title,
+                      ),
+                    )
+                  );
+                },
+                {
+                  ids: [first.threadId, pendingB.threadId],
+                  title: historyTitle,
+                },
+                { timeout: 7_000 },
               );
               await show();
-              await panel.waitFor();
+              await panel.getByText(taskTitle, { exact: true }).waitFor();
               expect((await snapshot()).openings).toBe(1);
-              await expect.poll(() => managerReads.length).toBe(1);
-              await managerReads[0]!.response();
+              expect(managerReads).toHaveLength(1);
 
               await clickSidebarSession(/^产品策划$/, first.threadId);
               await waitForFocusedRoot(first);
