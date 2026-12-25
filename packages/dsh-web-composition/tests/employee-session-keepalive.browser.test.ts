@@ -311,6 +311,7 @@ async function verifyFirstPromptLifecycle(
   const queueUrl = (url: URL) =>
     url.pathname === '/api/v1/me/native-task-queue';
   for (const [index, scenario] of [
+    'history-failure-without-terminal',
     'failure-then-queued-success',
     'queue-first',
     'native-first',
@@ -326,6 +327,13 @@ async function verifyFirstPromptLifecycle(
     const errors: string[] = [];
     const promptReplies: number[] = [];
     const dispatchFollowup = Promise.withResolvers<void>();
+    const historyFailure = scenario === 'history-failure-without-terminal';
+    const delayedFailureTurn = historyFailure
+      ? 2
+      : scenario === 'failure-without-terminal'
+        ? 1
+        : undefined;
+    let captureRequest = !historyFailure;
     let requestId: string | undefined;
     try {
       await page.addInitScript({ content: install(seed, threadId) });
@@ -449,6 +457,7 @@ async function verifyFirstPromptLifecycle(
               });
             }
             if (
+              captureRequest &&
               event?.type === 'user/message' &&
               event.data.source.kind === 'user'
             )
@@ -456,12 +465,12 @@ async function verifyFirstPromptLifecycle(
             if (
               event?.type === 'turn/end' &&
               (event.data.reason.kind === 'aborted' ||
-                scenario === 'failure-without-terminal' ||
+                event.data.turn === delayedFailureTurn ||
                 (scenario === 'failure-then-queued-success' &&
                   event.data.turn === 1))
             ) {
               terminal.resolve(event.data);
-              if (scenario === 'failure-without-terminal') holdTerminal = true;
+              if (event.data.turn === delayedFailureTurn) holdTerminal = true;
             }
             if (holdTerminal) {
               void release.promise.then(() => socket.send(data));
@@ -577,7 +586,17 @@ async function verifyFirstPromptLifecycle(
         expect(
           await page.locator('[data-allrice-first-prompt="failed"]').count(),
         ).toBe(0);
-      } else if (scenario === 'failure-without-terminal') {
+      } else if (delayedFailureTurn !== undefined) {
+        if (historyFailure) {
+          // Seed native history outside the current first-prompt projection.
+          await send('此前会话中已完成的消息');
+          await flow.getByRole('button', { name: /^已完成，用时/ }).waitFor();
+          await page.reload();
+          await flow
+            .getByText('此前会话中已完成的消息', { exact: true })
+            .waitFor();
+          captureRequest = true;
+        }
         text = '首条处理失败且原生终态延迟';
         await send(text);
         expect(
@@ -586,7 +605,10 @@ async function verifyFirstPromptLifecycle(
             terminal.promise,
             8_000,
           ),
-        ).toMatchObject({ turn: 1, reason: { kind: 'error' } });
+        ).toMatchObject({
+          turn: delayedFailureTurn,
+          reason: { kind: 'error' },
+        });
         await deliverFailure();
         await alert.waitFor();
         expect(cancels).toBe(0);
@@ -597,6 +619,14 @@ async function verifyFirstPromptLifecycle(
               ?.confirmedFailure;
           }),
         ).toBe(true);
+        if (historyFailure) {
+          holdTerminal = false;
+          release.resolve();
+          await flow
+            .getByRole('button', { name: '处理失败', exact: true })
+            .waitFor();
+          await alert.waitFor({ state: 'hidden' });
+        }
       } else if (scenario === 'retry') {
         const prompts: unknown[] = [];
         page.on('request', (request) => {
@@ -749,19 +779,21 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           writeFile(join(fixture, file), ''),
         ),
       );
-      const { roots, followupSessionId } = await vi.waitFor(
-        async () =>
-          JSON.parse(
-            await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
-          ) as {
-            roots: Array<{
-              nativeWorkspaceId: string;
-              nativeSessionId: string;
-              referenceNativeSessionId: string;
-            }>;
-            followupSessionId: string;
-          },
-      );
+      const { roots, followupSessionId, delayedFailureSessionId } =
+        await vi.waitFor(
+          async () =>
+            JSON.parse(
+              await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
+            ) as {
+              roots: Array<{
+                nativeWorkspaceId: string;
+                nativeSessionId: string;
+                referenceNativeSessionId: string;
+              }>;
+              followupSessionId: string;
+              delayedFailureSessionId: string;
+            },
+        );
       const seeds = roots.flatMap((root) =>
         [root.nativeSessionId, root.referenceNativeSessionId].map(
           (sessionId) => ({
@@ -772,12 +804,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           }),
         ),
       );
-      seeds.unshift({
-        sessionId: followupSessionId,
-        workspaceId: roots[0]!.nativeWorkspaceId,
-        title: '首问失败后的排队追问',
-        text: '',
-      });
+      seeds.unshift(
+        {
+          sessionId: delayedFailureSessionId,
+          workspaceId: roots[0]!.nativeWorkspaceId,
+          title: '已有历史时的首问失败',
+          text: '',
+        },
+        {
+          sessionId: followupSessionId,
+          workspaceId: roots[0]!.nativeWorkspaceId,
+          title: '首问失败后的排队追问',
+          text: '',
+        },
+      );
       const browser = await chromium.launch({
         executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
       });

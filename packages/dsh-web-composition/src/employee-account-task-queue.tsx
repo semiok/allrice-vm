@@ -1,7 +1,10 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type { DEntryDraftSkill } from '@allrice/contracts';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
-import type { SessionBinding } from '@deepseek-ai/dsh-api-session-controller/client';
+import type {
+  SessionEventSource,
+  SessionEventWindow,
+} from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
   PropsRenderFactories,
   PropsRuntime,
@@ -111,31 +114,37 @@ export type SessionTaskQueueRefreshHandle = Readonly<{
   cancelEnqueueBurst(requestId: string): void;
 }>;
 
-function readNativeFirstPrompt(
-  eventSource: SessionBinding['eventSource'] | undefined,
-  requestId: string | undefined,
+function scanNativeFirstPrompt(
+  snapshot: SessionEventWindow,
+  requestId: string,
 ) {
-  if (!requestId || !eventSource) return;
   let received = false;
   let turn: number | undefined;
-  for (const { event } of eventSource.getSnapshot().entries) {
-    if (received) {
-      if (event.type === 'turn/start') return 'received';
-      if (event.type === 'turn/end') {
-        if (turn !== undefined && event.data.turn !== turn) return 'received';
+  let hasTerminalOrLaterTurn = false;
+  for (const { event } of snapshot.entries) {
+    if (event.type === 'turn/start' || event.type === 'step/start') {
+      if (
+        received &&
+        event.type === 'turn/start' &&
+        (turn === undefined || event.data.turn > turn)
+      )
+        return 'settled';
+      if (!received || turn === undefined) turn = event.data.turn;
+      hasTerminalOrLaterTurn ||= event.data.turn > 1;
+    } else if (event.type === 'turn/end') {
+      if (received) {
+        if (turn !== undefined && event.data.turn !== turn) continue;
         const { reason } = event.data;
         if (
-          turn === 1 &&
+          event.data.turn === 1 &&
           reason.kind === 'aborted' &&
           reason.reason?.kind === 'user'
         )
           return 'stopped';
         return 'settled';
       }
-    } else if (event.type === 'turn/start' || event.type === 'step/start') {
-      turn = event.data.turn;
-    } else if (event.type === 'turn/end') {
       turn = undefined;
+      hasTerminalOrLaterTurn = true;
     } else if (
       event.type === 'user/message' &&
       event.data.source.kind === 'user' &&
@@ -146,6 +155,45 @@ function readNativeFirstPrompt(
     }
   }
   if (received) return turn === 1 ? 'first-turn-open' : 'received';
+  if (snapshot.hasMore && hasTerminalOrLaterTurn) return 'paged-out';
+}
+
+const firstPromptReads = new WeakMap<
+  SessionEventSource,
+  {
+    requestId: string;
+    revision: number;
+    result: ReturnType<typeof scanNativeFirstPrompt>;
+  }
+>();
+
+export function readNativeFirstPrompt(
+  eventSource: SessionEventSource | undefined,
+  requestId: string | undefined,
+) {
+  if (!requestId || !eventSource) return;
+  const snapshot = eventSource.getSnapshot();
+  const cached = firstPromptReads.get(eventSource);
+  if (cached?.requestId === requestId) {
+    if (cached.revision === snapshot.revision) return cached.result;
+    // Only a contiguous transient append leaves the request evidence intact.
+    // A skipped revision can contain a durable turn boundary.
+    if (
+      cached.revision + 1 === snapshot.revision &&
+      snapshot.change.kind === 'append' &&
+      snapshot.change.entries.every((entry) => entry.type === 'transient')
+    ) {
+      cached.revision = snapshot.revision;
+      return cached.result;
+    }
+  }
+  const result = scanNativeFirstPrompt(snapshot, requestId);
+  firstPromptReads.set(eventSource, {
+    requestId,
+    revision: snapshot.revision,
+    result,
+  });
+  return result;
 }
 
 function waitForFreshDraftHistory(
@@ -807,7 +855,7 @@ export function bindEmployeeAccountTaskQueue(
     const nativePrompt = useSyncExternalStore(subscribeNativeHistory, () =>
       readNativeFirstPrompt(eventSource, requestId),
     );
-    const received = nativePrompt !== undefined;
+    const received = nativePrompt !== undefined && nativePrompt !== 'paged-out';
     const stopped = nativePrompt === 'stopped';
     const stopRequested = useSyncExternalStore(
       subscribeStop,
@@ -824,23 +872,10 @@ export function bindEmployeeAccountTaskQueue(
     const processingFailed =
       phase === 'failed' ||
       (phase === 'checking' && receipt?.state === 'failed');
-    // An accepted failure can outlive the first request in a paged history.
-    // Intake that's still unconfirmed needs evidence tied to the exact request.
-    const acceptedFailureHasNativeHistory = useSyncExternalStore(
-      subscribeNativeHistory,
-      () =>
-        phase === 'failed' &&
-        eventSource
-          ?.getSnapshot()
-          .entries.findLast(
-            ({ event }) =>
-              event.type === 'turn/end' ||
-              ((event.type === 'turn/start' || event.type === 'step/start') &&
-                event.data.turn > 1),
-          ) !== undefined,
-    );
     const nativeHistoryOwnsOutcome =
-      stopped || nativePrompt === 'settled' || acceptedFailureHasNativeHistory;
+      stopped ||
+      nativePrompt === 'settled' ||
+      (phase === 'failed' && nativePrompt === 'paged-out');
     const promptScope = active?.signal;
     const checkingNoticeAt = localPrompt?.checkingNoticeAt;
     const [visibleCheck, setVisibleCheck] = useState<{

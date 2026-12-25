@@ -74,7 +74,7 @@ const tail = (turn, name) =>
     turn,
     `<div data-turn-tail="${turn}">${card(name)}</div>`,
   );
-const conversation = (rows, phase = 'timeline') =>
+const conversation = (rows, phase = 'active') =>
   `<div data-conversation-content data-conversation-variant="main" data-conversation-session="${nativeSessionId}" data-content-phase="${phase}">${rows}</div>`;
 
 async function docxFixture(defect) {
@@ -140,7 +140,7 @@ suite(
       await browser?.close();
     });
 
-    it.each(['timeline', 'hero'])(
+    it.each(['active', 'hero'])(
       'starts a native draft from %s and reopens the exact thread',
       async (previousPhase) => {
         const queries = [];
@@ -249,7 +249,10 @@ suite(
               mimeType: 'text/csv',
               buffer: Buffer.from('name,value\nsample,1'),
             }),
-            input.evaluate((element) => {
+            input.evaluate(async (element) => {
+              await new Promise((resolve) =>
+                globalThis.setTimeout(resolve, 50),
+              );
               element.disabled = false;
             }),
           ]);

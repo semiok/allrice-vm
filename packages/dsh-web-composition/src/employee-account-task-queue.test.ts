@@ -1,8 +1,103 @@
 import { Context, Service } from '@deepseek-ai/cordis';
+import type {
+  SessionEventSource,
+  SessionEventWindow,
+  SessionLiveEventEntry,
+  SessionTransientEventEntry,
+} from '@deepseek-ai/dsh-api-session-controller/client';
 import { describe, expect, it, vi } from 'vitest';
-import { bindCancelledQueuedPromptConvergence } from './employee-account-task-queue';
+import {
+  bindCancelledQueuedPromptConvergence,
+  readNativeFirstPrompt,
+} from './employee-account-task-queue';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
+
+describe('readNativeFirstPrompt', () => {
+  const eventSource = () =>
+    ({
+      getSnapshot: vi.fn<() => SessionEventWindow>(),
+      subscribe: () => () => {},
+    }) satisfies SessionEventSource;
+  const history = (
+    revision: number,
+    entries: SessionEventWindow['entries'],
+    hasMore = false,
+  ): SessionEventWindow => ({
+    entries,
+    revision,
+    hasMore,
+    change: { kind: 'replace', entries },
+  });
+  const nativeEvent = (seq: number, type: string, data: unknown) =>
+    ({
+      type: 'event',
+      event: { seq, type, data, time: 0 },
+    }) as SessionLiveEventEntry;
+  const firstTurn = nativeEvent(0, 'turn/start', { turn: 1 });
+  const firstTerminal = nativeEvent(1, 'turn/end', {
+    turn: 1,
+    reason: { kind: 'completed' },
+  });
+  const secondTurn = nativeEvent(2, 'turn/start', { turn: 2 });
+  const secondRequest = nativeEvent(3, 'user/message', {
+    source: { kind: 'user', rpcId: 'current-request' },
+  });
+  const secondTerminal = nativeEvent(4, 'turn/end', {
+    turn: 2,
+    reason: { kind: 'error' },
+  });
+
+  it('keeps a matched request open until its own turn settles and recognizes paged-out history', () => {
+    const source = eventSource();
+    source.getSnapshot.mockReturnValue(history(1, [firstTurn, firstTerminal]));
+    expect(readNativeFirstPrompt(source, 'current-request')).toBeUndefined();
+
+    const tail = [firstTerminal, secondTurn, secondRequest];
+    source.getSnapshot.mockReturnValue(history(2, tail, true));
+    expect(readNativeFirstPrompt(source, 'current-request')).toBe('received');
+    expect(readNativeFirstPrompt(source, 'previous-request')).toBe('paged-out');
+    source.getSnapshot.mockReturnValue(
+      history(3, [...tail, nativeEvent(4, 'turn/start', { turn: 3 })], true),
+    );
+    expect(readNativeFirstPrompt(source, 'current-request')).toBe('settled');
+  });
+
+  it('reuses transient-only revisions and rescans when a durable revision was skipped', () => {
+    const source = eventSource();
+    const openTurn = [firstTurn, firstTerminal, secondTurn, secondRequest];
+    source.getSnapshot.mockReturnValue(history(1, openTurn));
+    expect(readNativeFirstPrompt(source, 'current-request')).toBe('received');
+
+    const transient = (seq: number) =>
+      ({
+        type: 'transient',
+        event: { seq, type: 'assistant/live-chunk', time: 0 },
+      }) as SessionTransientEventEntry;
+    const firstChunk = transient(3.5);
+    const readEntries = vi.fn(() => [...openTurn, firstChunk]);
+    source.getSnapshot.mockReturnValue({
+      get entries() {
+        return readEntries();
+      },
+      revision: 2,
+      hasMore: false,
+      change: { kind: 'append', entries: [firstChunk] },
+    });
+    expect(readNativeFirstPrompt(source, 'current-request')).toBe('received');
+    expect(readNativeFirstPrompt(source, 'current-request')).toBe('received');
+    expect(readEntries).not.toHaveBeenCalled();
+
+    const laterChunk = transient(4.5);
+    source.getSnapshot.mockReturnValue({
+      entries: [...openTurn, firstChunk, secondTerminal, laterChunk],
+      revision: 4,
+      hasMore: false,
+      change: { kind: 'append', entries: [laterChunk] },
+    });
+    expect(readNativeFirstPrompt(source, 'current-request')).toBe('settled');
+  });
+});
 
 function createHarness(
   remoteResult: (

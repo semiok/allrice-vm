@@ -421,6 +421,7 @@ export function apply(
       const roots = [];
       const schedules = {};
       let followupSessionId;
+      let delayedFailureSessionId;
       for (const employee of thirdEmployee ? ['a', 'b', 'c'] : ['a', 'b']) {
         const cwd = join(fixture, 'employee-' + employee);
         await mkdir(cwd);
@@ -513,8 +514,14 @@ export function apply(
             workspaceId: workspace.id,
             agentPreset: 'standard',
           });
+          const delayedFailure = await ctx.sessionController.create({
+            workspaceId: workspace.id,
+            agentPreset: 'standard',
+          });
           followupSessionId = followup.sessionId;
+          delayedFailureSessionId = delayedFailure.sessionId;
           employeeBySession.set(followupSessionId, employee);
+          employeeBySession.set(delayedFailureSessionId, employee);
         }
         const referenceTitle = 'A6 reference ' + employee.toUpperCase();
         await ctx.sessionController.rename({
@@ -584,6 +591,7 @@ export function apply(
         schedules,
         teamLead,
         followupSessionId,
+        delayedFailureSessionId,
       });
     })().catch((error) =>
       publish('account-workbench.json', { error: String(error) }),
