@@ -59,7 +59,13 @@ export function EmployeeVocationalMcpPanel({
         icon={<McpServiceIcon appKey={service.appKey} />}
         meta={mcpServiceCardMeta(service)}
         state={connected ? 'installed' : 'available'}
-        actionLabel={connected ? '已连接' : '连接'}
+        actionLabel={
+          connected
+            ? '已连接'
+            : service.appKey === 'feishu' && service.status === 'expired'
+              ? '重新授权'
+              : '连接'
+        }
         busy={!needsDetails && pending === service.appKey}
         disabled={!needsDetails && (!canManage || pending !== undefined)}
         onManage={(launcher) => {

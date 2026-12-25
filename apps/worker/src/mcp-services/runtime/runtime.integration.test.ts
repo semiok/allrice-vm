@@ -7,6 +7,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   dEntryEmployeeAgentPresetId,
   type DEntryAccountHostKey,
+  type DEntryGoalCloseReceipt,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import * as databaseClient from '../../../../../packages/database/src/core/client.ts';
@@ -19,6 +20,7 @@ import {
   readMcpRuntimeReceipt,
   setMcpServiceEmployees,
   seal,
+  settleMcpRuntimeOperation,
 } from '@allrice/database/mcp-services';
 import { createRunAuthorityFixture } from '../../../../../packages/database/src/run-authority.fixture.ts';
 import { createRuntimeFixtureDatabase } from '../../../../../packages/database/src/runtime.fixture.ts';
@@ -32,6 +34,7 @@ import {
   accountMcpPath,
   accountMcpResultKey,
   accountMcpScopeHeader,
+  accountMcpUnknownOutcomeMessage,
   encodeMcpHeader,
   type AccountMcpCall,
   type AccountMcpScope,
@@ -204,7 +207,16 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       };
       const goal = {
         request: { operation: 'create', objective: 'Inspect the fixture' },
-        mutation: null,
+        mutation: {
+          scope: goalScope,
+          operation: 'create' as const,
+          goalId: goalRound.goalId,
+          revision: goalRound.revision,
+          maxRounds: 3,
+          nextRound: 1,
+          receiptId: randomUUID(),
+          mutationCursor: 3,
+        },
         rounds: [goalRound],
         close: null,
         modelAttempts: [
@@ -229,14 +241,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       await db`insert into allrice_d_entry_account_execution_fences
         (person_id,organization_id,execution_id,generation,vm_id,native_session_id,stage,message_id,cursor)
         values (${f.user},${f.org},${taskId},${host.generation},${host.vmId},${nativeSessionId},'streaming',${messageId},5)`;
-      await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
-        values (${runId},${f.org},${f.workspace},${f.user},'running',${db.json({
+      async function recordModelAttempt(
+        id: string,
+        attempt: Pick<
+          AccountMcpCall,
+          'modelExecutionId' | 'modelAttemptId' | 'modelCursor' | 'turn'
+        >,
+      ) {
+        await db`insert into allrice_runs (id,organization_id,workspace_id,owner_id,state,execution_spec)
+        values (${id},${f.org},${f.workspace},${f.user},'running',${db.json({
           rootSessionId: nativeSessionId,
           employeeInstanceId: employee.id,
           vmId: host.vmId,
         })})`;
-      await db`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
-        values (${modelExecutionId},${f.org},${f.workspace},${runId},1,'step.started',${db.json(
+        await db`insert into allrice_run_events (id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values (${attempt.modelExecutionId},${f.org},${f.workspace},${id},1,'step.started',${db.json(
           {
             source: 'dsh-native-attempt',
             kind: 'assistant',
@@ -245,11 +264,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             vmInstanceId: host.instanceId,
             nativeInstanceId: jobId,
             leaseEpoch: host.leaseEpoch,
-            turn: 1,
-            cursor: 7,
-            attemptId: modelAttemptId,
+            turn: attempt.turn,
+            cursor: attempt.modelCursor,
+            attemptId: attempt.modelAttemptId,
           },
         )})`;
+      }
+      await recordModelAttempt(runId, {
+        modelExecutionId,
+        modelAttemptId,
+        modelCursor: 7,
+        turn: 1,
+      });
       const stop = new AbortController();
       const entry = { host, secret: key, stop, job: { jobId } } as Entry;
       const gateway = createAccountMcpGateway({
@@ -372,13 +398,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         db,
         context,
         host,
+        membershipId: f.membership,
+        taskId,
         jobId,
         goal,
         person,
         root: {
           ...person,
           vmId: host.vmId,
+          employeeInstanceId: employee.id,
           threadId: thread.id,
+          nativeWorkspaceId,
+          cwd,
           nativeSessionId,
         },
         employee,
@@ -386,6 +417,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         rpc,
         proof,
         mount,
+        recordModelAttempt,
         invoke(name: string, callId: string, args: object) {
           return rpc(
             'tools/call',
@@ -586,7 +618,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(duplicate.result?._meta?.[accountMcpResultKey]).toEqual({
           notDispatched: true,
         });
-        expect(JSON.stringify(duplicate)).toContain(receiptId);
+        expect(duplicate.result).toMatchObject({
+          isError: true,
+          content: [
+            { type: 'text', text: '对应应用正在处理上一项操作，请等待结果。' },
+          ],
+        });
+        expect(JSON.stringify(duplicate)).not.toContain(receiptId);
         const [inFlight] =
           await f.db`select finished_at from allrice_d_entry_a2_write_operations
           where operation_id=${receiptId}`;
@@ -694,7 +732,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           (organization_id,workspace_id,person_id,app_key,provider,status,connection_generation,credential_revision,
             external_account_label,oauth_app_id,oauth_app_revision,encrypted_credentials,feishu_tool_grants)
           values (${f.person.organizationId},${f.person.workspaceId},${f.person.personId},'feishu','feishu','active',
-            1,1,'fixture feishu user',${app.appId},1,${f.db.json(credentials)},array['read_document'])`;
+            1,1,'fixture feishu user',${app.appId},1,${f.db.json(credentials)},'{}')`;
         const pin = {
           workspaceId: f.person.workspaceId,
           employeeInstanceId: f.employee.id,
@@ -704,6 +742,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           feishuRevision: 1,
         };
         const documentSource = { ...pin, feishuTool: 'read_document' };
+        expect((await f.rpc('allrice/catalog')).result.services).toEqual([
+          expect.objectContaining({ appKey: 'gmail' }),
+        ]);
+        expect(
+          (await readMcpRuntimeDisclosure(f.db, f.person, [documentSource]))
+            .size,
+        ).toBe(0);
+        await f.db`update allrice_user_mcp_connections set feishu_tool_grants=array['read_document']
+          where person_id=${f.person.personId} and app_key='feishu'`;
         const catalogue = await f.rpc('allrice/catalog');
         expect(catalogue.result.services).toEqual(
           expect.arrayContaining([expect.objectContaining(pin)]),
@@ -717,6 +764,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ...f.mount,
           mount: { appKey: 'feishu', generation: 1 },
         } satisfies AccountMcpScope;
+        const tools = await f.rpc('tools/list', {}, undefined, mount);
+        expect(
+          tools.result.tools.map(({ name }: { name: string }) => name),
+        ).toEqual(['read_document']);
         running = f.rpc(
           'tools/call',
           { name: 'read_document', arguments: { document_id: 'fixture_doc' } },
@@ -999,7 +1050,60 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
-    it('holds the original task for a dispatch in flight and lets the owner clear an expired dispatch', async () => {
+    async function registerOrphanedDispatch(
+      f: Awaited<ReturnType<typeof setup>>,
+      proof: AccountMcpCall,
+      args: object,
+      separateWrite?: string,
+    ) {
+      const id = accountMcpOperationId(proof);
+      const hostStore = database.createDEntryAccountHostStore(f.db);
+      await expect(
+        hostStore.withWriter(f.host, async ({ tx }) => {
+          const root = await database.readDEntryEmployeeSessionRoot(tx, f.root);
+          if (!root) throw Error('Missing fixture root');
+          await lockMcpRuntimeConnections(
+            tx,
+            f.person,
+            [f.employee.id],
+            ['gmail'],
+            true,
+          );
+          const claim = await claimMcpRuntimeOperation(
+            tx,
+            { ...f.person, appKey: 'gmail' },
+            {
+              id,
+              employeeInstanceId: f.employee.id,
+              nativeSessionId: proof.nativeSessionId,
+              taskId: proof.taskId,
+              tool: proof.name,
+              generation: 1,
+              argumentsDigest: mcpArgumentsDigest(args),
+            },
+          );
+          await database.recordDEntryA2Write(
+            tx,
+            f.host,
+            f.jobId,
+            root.binding,
+            id,
+          );
+          if (separateWrite)
+            await database.recordDEntryA2Write(
+              tx,
+              f.host,
+              f.jobId,
+              root.binding,
+              separateWrite,
+            );
+          return claim;
+        }),
+      ).resolves.toEqual({ claimed: true, id });
+      return id;
+    }
+
+    it('lets an orphaned MCP dispatch age out of the queue while a separate A2 write still blocks terminal', async () => {
       const provider = vi.fn<typeof fetch>(async () =>
         Response.json({ successful: true, data: { sent: true } }),
       );
@@ -1011,36 +1115,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           body: 'fixture',
         };
         const proof = f.proof('send_email', 'lost-worker');
-        const id = accountMcpOperationId(proof);
-        await expect(
-          f.db.begin(async (tx) => {
-            await lockMcpRuntimeConnections(
-              tx,
-              f.person,
-              [f.employee.id],
-              ['gmail'],
-              true,
-            );
-            return claimMcpRuntimeOperation(
-              tx,
-              { ...f.person, appKey: 'gmail' },
-              {
-                id,
-                employeeInstanceId: f.employee.id,
-                nativeSessionId: proof.nativeSessionId,
-                taskId: proof.taskId,
-                tool: proof.name,
-                generation: 1,
-                argumentsDigest: mcpArgumentsDigest(args),
-              },
-            );
-          }),
-        ).resolves.toEqual({ claimed: true, id });
+        const otherWrite = randomUUID();
+        const hostStore = database.createDEntryAccountHostStore(f.db);
+        const queue = database.createDEntryTaskQueue(f.db, hostStore, {
+          requireCutover: true,
+        });
+        const id = await registerOrphanedDispatch(f, proof, args, otherWrite);
         const unsettled = () =>
           f.db.begin('read only', (tx) =>
             database.hasUnsettledDEntryRootEffects(tx, f.root),
           );
         await expect(unsettled()).resolves.toBe(true);
+        await expect(hostStore.hasUnfinishedWrites(f.host)).resolves.toBe(true);
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
         ).resolves.toBeNull();
@@ -1050,6 +1136,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
         await f.db`update allrice_user_mcp_operation_receipts
           set created_at=clock_timestamp()-interval '61 seconds' where id=${id}`;
+        await expect(unsettled()).resolves.toBe(false);
         await f.db.begin('read only', async (tx) => {
           for (const lookup of [null, id])
             await expect(
@@ -1092,10 +1179,43 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await holdConnection;
           await expiredPortal;
         }
-        await expect(unsettled()).resolves.toBe(true);
+        await expect(unsettled()).resolves.toBe(false);
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
         ).resolves.toMatchObject({ id, outcome: 'unknown' });
+        const [running] = await queue.readActiveAttempts(f.host);
+        expect(running?.id).toBe(f.taskId);
+        const terminal = () =>
+          queue.terminal(f.host, running!, 'succeeded', 'native-terminal');
+        await expect(terminal()).resolves.toBe(false);
+        await expect(hostStore.hasUnfinishedWrites(f.host)).resolves.toBe(true);
+        await f.db.begin((tx) =>
+          database.finishDEntryA2Write(
+            tx,
+            f.host,
+            f.jobId,
+            proof.nativeSessionId,
+            otherWrite,
+          ),
+        );
+        await expect(terminal()).resolves.toBe(true);
+        await expect(
+          database.hasUnfinishedDEntryA2Writes(f.host, f.db),
+        ).resolves.toBe(false);
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
+        ).resolves.toMatchObject({
+          outcome: 'unknown',
+          acknowledged_at: null,
+        });
+        await registerOrphanedDispatch(
+          f,
+          {
+            ...f.proof('send_email', 'after-expired-dispatch'),
+            taskId: randomUUID(),
+          },
+          args,
+        );
         await expect(
           acknowledgeMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
         ).resolves.toMatchObject({ outcome: 'user_checked' });
@@ -1103,22 +1223,251 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
         ).resolves.toBeNull();
-        const repeated = await f.invoke('send_email', 'lost-worker', args);
-        expect(repeated.result?._meta?.[accountMcpResultKey]).toEqual({
-          notDispatched: true,
-        });
-        expect(repeated.result?.content?.[0]?.text).toContain(
-          `${id}，状态 user_checked`,
-        );
         expect(provider).not.toHaveBeenCalled();
-        await expect(
-          f.invoke('send_email', 'after-check', args),
-        ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
-        expect(provider).toHaveBeenCalledOnce();
       } finally {
         await f.close();
       }
     }, 20_000);
+
+    it.each([
+      ['member', 'expired dispatch'],
+      ['instance', 'settled unknown'],
+    ] as const)(
+      'releases %s revocation and VM write gates after an MCP %s without a physical close',
+      async (kind, outcome) => {
+        const f = await setup(vi.fn<typeof fetch>());
+        const { db } = f;
+        try {
+          const id = await registerOrphanedDispatch(
+            f,
+            f.proof('send_email', 'lost-revocation-write'),
+            { to: 'foo@example.test', subject: 'fixture', body: 'test' },
+          );
+          const store = database.createDEntryAccountHostStore(db);
+          const scope: database.DEntryA2RevocationScope =
+            kind === 'member'
+              ? { kind, ...f.person }
+              : { kind, ...f.person, employeeInstanceId: f.employee.id };
+          const predecessor = () =>
+            store.withWriter(f.host, ({ tx }) =>
+              database.readDEntryUpgradePredecessor(tx, f.host, {
+                generation: f.host.generation,
+                jobId: f.jobId,
+              }),
+            );
+          await expect(store.hasUnfinishedWrites(f.host)).resolves.toBe(true);
+          await expect(predecessor()).resolves.toMatchObject({
+            writeBlocker: 'active',
+          });
+
+          const mutation = database.withDEntryA2RevocationDrain(
+            (run) => db.begin(run),
+            async (tx) => {
+              await database.requireDEntryA2RevocationDrain(tx, scope);
+              if (kind === 'member')
+                await tx`update allrice_memberships set active=false where id=${f.membershipId}`;
+              else
+                await tx`update allrice_employee_instances set archived_at=clock_timestamp() where id=${f.employee.id}`;
+            },
+          );
+          try {
+            await vi.waitFor(async () => {
+              expect(
+                await db`select cutoff from allrice_d_entry_a2_revocation_freezes
+                where organization_id=${f.person.organizationId} and scope_kind=${kind}`,
+              ).toHaveLength(1);
+            });
+            // An abandoned freeze cannot fall through while dispatch is live.
+            await db`update allrice_d_entry_a2_revocation_freezes set retry_until=statement_timestamp()-interval '1 second'
+              where organization_id=${f.person.organizationId} and scope_kind=${kind}`;
+            await expect(
+              database.hasDEntryAccountSourcesA2Freeze(db, f.person, [
+                f.employee.id,
+              ]),
+            ).resolves.toBe(true);
+
+            if (outcome === 'expired dispatch')
+              await db`update allrice_user_mcp_operation_receipts
+                set created_at=statement_timestamp()-interval '61 seconds' where id=${id}`;
+            else
+              await settleMcpRuntimeOperation(
+                db,
+                { ...f.person, appKey: 'gmail' },
+                id,
+                'unknown',
+                null,
+              );
+
+            await expect(mutation).resolves.toBeUndefined();
+          } finally {
+            await Promise.allSettled([mutation]);
+          }
+          if (kind === 'member')
+            expect(
+              await db`select active from allrice_memberships where id=${f.membershipId}`,
+            ).toEqual([{ active: false }]);
+          else
+            expect(
+              await db`select archived_at is not null as archived from allrice_employee_instances where id=${f.employee.id}`,
+            ).toEqual([{ archived: true }]);
+          await expect(store.hasUnfinishedWrites(f.host)).resolves.toBe(false);
+          await expect(predecessor()).resolves.toMatchObject({
+            writeBlocker: null,
+          });
+          await expect(
+            database.hasDEntryAccountSourcesA2Freeze(db, f.person, [
+              f.employee.id,
+            ]),
+          ).resolves.toBe(false);
+          expect(
+            await db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${id}`,
+          ).toEqual([{ finished_at: null }]);
+        } finally {
+          await f.close();
+        }
+      },
+      20_000,
+    );
+
+    it.each(['succeeded', 'rejected'] as const)(
+      'settles a native terminal after an MCP %s receipt commits before A2 close',
+      async (outcome) => {
+        const provider = vi.fn<typeof fetch>();
+        const f = await setup(provider);
+        try {
+          const id = await registerOrphanedDispatch(
+            f,
+            f.proof('send_email', 'lost-a2-close'),
+            { to: 'foo@example.test', subject: 'fixture', body: 'test' },
+          );
+          const queue = database.createDEntryTaskQueue(
+            f.db,
+            database.createDEntryAccountHostStore(f.db),
+            { requireCutover: true },
+          );
+          const [running] = await queue.readActiveAttempts(f.host);
+          expect(running?.id).toBe(f.taskId);
+          const terminal = () =>
+            queue.terminal(f.host, running!, 'succeeded', 'native-terminal');
+          await expect(terminal()).resolves.toBe(false);
+          await settleMcpRuntimeOperation(
+            f.db,
+            { ...f.person, appKey: 'gmail' },
+            id,
+            outcome,
+            null,
+          );
+          await f.db`update allrice_user_mcp_operation_receipts
+            set native_session_id=${randomUUID()} where id=${id}`;
+          await expect(terminal()).resolves.toBe(false);
+          await f.db`update allrice_user_mcp_operation_receipts
+            set native_session_id=${f.root.nativeSessionId} where id=${id}`;
+          await expect(terminal()).resolves.toBe(true);
+          await expect(
+            database.hasUnfinishedDEntryA2Writes(f.host, f.db),
+          ).resolves.toBe(false);
+          expect(provider).not.toHaveBeenCalled();
+        } finally {
+          await f.close();
+        }
+      },
+      20_000,
+    );
+
+    it.each(['natural', 'pause'] as const)(
+      'settles a %s Goal with an unknown MCP receipt and keeps unrelated A2 writes fenced',
+      async (disposition) => {
+        const provider = vi.fn<typeof fetch>();
+        const f = await setup(provider, 'goal');
+        try {
+          const otherWrite = randomUUID();
+          const proof = f.proof('send_email', 'lost-goal-write');
+          const id = await registerOrphanedDispatch(
+            f,
+            proof,
+            { to: 'foo@example.test', subject: 'fixture', body: 'test' },
+            otherWrite,
+          );
+          const queue = database.createDEntryTaskQueue(
+            f.db,
+            database.createDEntryAccountHostStore(f.db),
+            { requireCutover: true },
+          );
+          const [activation] = await queue.listGoalActivations(f.host);
+          if (!activation) throw Error('Missing fixture Goal activation');
+          const first = f.goal.rounds[0]!;
+          const pause =
+            disposition === 'pause'
+              ? { expected: { id: first.goalId, revision: first.revision } }
+              : undefined;
+          await expect(
+            queue.fenceGoalClose(f.host, activation, pause),
+          ).resolves.toBe(true);
+          const close: DEntryGoalCloseReceipt = {
+            scope: activation.scope,
+            mutation: f.goal.mutation,
+            acceptance: { kind: 'accepted', receipts: [first] },
+            join: { receiptId: randomUUID(), joined: true },
+            ...(disposition === 'natural' && {
+              completion: {
+                goalId: first.goalId,
+                revision: first.revision + 1,
+                nativeTurn: first.nativeTurn,
+              },
+            }),
+          };
+          await expect(
+            queue.settleGoal(f.host, activation, close, disposition),
+          ).resolves.toBe('pending');
+          await settleMcpRuntimeOperation(
+            f.db,
+            { ...f.person, appKey: 'gmail' },
+            id,
+            'unknown',
+            null,
+          );
+          await expect(queue.settleRetiredGoals(f.host, hold())).resolves.toBe(
+            0,
+          );
+          await f.db.begin((tx) =>
+            database.finishDEntryA2Write(
+              tx,
+              f.host,
+              f.jobId,
+              proof.nativeSessionId,
+              otherWrite,
+            ),
+          );
+          if (disposition === 'natural') {
+            await expect(
+              queue.settleGoal(f.host, activation, close, disposition),
+            ).resolves.toBe('settled');
+          } else {
+            await expect(
+              queue.settleRetiredGoals(f.host, hold()),
+            ).resolves.toBe(1);
+          }
+          await expect(queue.readHostActivity(f.host)).resolves.toEqual({
+            active: 0,
+            queued: 0,
+            uncertain: 0,
+          });
+          await expect(
+            readMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
+          ).resolves.toMatchObject({
+            outcome: 'unknown',
+            acknowledged_at: null,
+          });
+          await expect(
+            database.hasUnfinishedDEntryA2Writes(f.host, f.db),
+          ).resolves.toBe(false);
+          expect(provider).not.toHaveBeenCalled();
+        } finally {
+          await f.close();
+        }
+      },
+      20_000,
+    );
 
     it('admits another write after a lost success and confirms the original receipt after task terminal', async () => {
       const provider = vi.fn<typeof fetch>(async () =>
@@ -1145,9 +1494,17 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', receipt, f.db),
         ).resolves.toMatchObject({ id: receipt, outcome: 'succeeded' });
-        await expect(
-          f.invoke('send_email', 'new-call', args),
-        ).resolves.toMatchObject({ result: { content: expect.any(Array) } });
+        const next = await f.invoke('send_email', 'new-call', args);
+        const nextReceipt = accountMcpOperationId(
+          f.proof('send_email', 'new-call'),
+        );
+        expect(next.result).toMatchObject({
+          _meta: { [accountMcpResultKey]: { acknowledgement: nextReceipt } },
+        });
+        const text = JSON.stringify(next.result?.content);
+        expect(text).toContain('sent');
+        expect(text).not.toContain(nextReceipt);
+        expect(text).not.toContain('/receipts/');
         expect(provider).toHaveBeenCalledTimes(2);
         await f.db`update allrice_d_entry_task_queue set state='succeeded',
           claim_id=null, claim_instance_id=null, claim_epoch=null, claim_generation=null
@@ -1166,12 +1523,58 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
-    it('admits two distinct native writes while both provider acknowledgements are outstanding', async () => {
-      const both = deferred<void>();
+    it('keeps the successful result when the A2 close fails after publication', async () => {
+      const provider = vi.fn<typeof fetch>(async () =>
+        Response.json({ successful: true, error: '', data: { sent: true } }),
+      );
+      const f = await setup(provider);
+      const close = vi
+        .spyOn(database, 'finishDEntryA2Write')
+        .mockRejectedValue(
+          Object.assign(new Error('fixture lock timeout'), { code: '55P03' }),
+        );
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const callId = 'failed-a2-close';
+        const proof = f.proof('send_email', callId);
+        const id = accountMcpOperationId(proof);
+        const response = await f.invoke('send_email', callId, {
+          to: 'foo@example.test',
+          subject: 'fixture',
+          body: 'test',
+        });
+        expect(response.result).toMatchObject({
+          content: [{ type: 'text', text: expect.stringContaining('sent') }],
+          _meta: { [accountMcpResultKey]: { acknowledgement: id } },
+        });
+        await vi.waitFor(() => {
+          expect(warning).toHaveBeenCalledWith(
+            '[mcp-services] write registration close failed',
+          );
+        });
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
+        ).resolves.toMatchObject({ outcome: 'succeeded' });
+        expect(
+          await f.db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${id}`,
+        ).toEqual([{ finished_at: null }]);
+        await expect(
+          database.hasUnfinishedDEntryA2Writes(f.host, f.db),
+        ).resolves.toBe(false);
+        expect(provider).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalled();
+      } finally {
+        close.mockRestore();
+        warning.mockRestore();
+        await f.close();
+      }
+    }, 20_000);
+
+    it('blocks other writes to the same app while a provider dispatch is in flight', async () => {
+      const entered = deferred<void>();
       const release = deferred<void>();
-      let entered = 0;
       const provider = vi.fn<typeof fetch>(async () => {
-        if (++entered === 2) both.resolve();
+        entered.resolve();
         await release.promise;
         return Response.json({ successful: true, data: { sent: true } });
       });
@@ -1182,29 +1585,282 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         body: 'fixture',
       };
       const first = f.invoke('send_email', 'concurrent-a', args);
-      const second = f.invoke('send_email', 'concurrent-b', args);
       try {
         await Promise.race([
-          both.promise,
+          entered.promise,
           first.then((reply) => {
             throw Error(JSON.stringify(reply));
           }),
-          second.then((reply) => {
-            throw Error(JSON.stringify(reply));
-          }),
         ]);
-        release.resolve();
-        for (const call of [first, second])
-          await expect(call).resolves.toMatchObject({
-            result: { content: expect.any(Array) },
+        const second = await f.invoke('send_email', 'concurrent-b', args);
+        expect(second.result).toMatchObject({
+          isError: true,
+          content: [
+            { type: 'text', text: '对应应用正在处理上一项操作，请等待结果。' },
+          ],
+          _meta: { [accountMcpResultKey]: { notDispatched: true } },
+        });
+        const secondTask = randomUUID();
+        const wouldDispatch = randomUUID();
+        const claimFromOtherTask = () =>
+          f.db.begin(async (tx) => {
+            await lockMcpRuntimeConnections(
+              tx,
+              f.person,
+              [f.employee.id],
+              ['gmail'],
+              true,
+            );
+            return claimMcpRuntimeOperation(
+              tx,
+              { ...f.person, appKey: 'gmail' },
+              {
+                id: wouldDispatch,
+                taskId: secondTask,
+                nativeSessionId: f.root.nativeSessionId,
+                employeeInstanceId: f.employee.id,
+                generation: 1,
+                tool: 'mcp__gmail__send_email',
+                argumentsDigest: mcpArgumentsDigest(args),
+              },
+            );
           });
+        await expect(claimFromOtherTask()).resolves.toMatchObject({
+          claimed: false,
+          receipt: { outcome: 'dispatching' },
+        });
+        const otherUnknown = randomUUID();
+        await f.db`insert into allrice_user_mcp_operation_receipts
+          (id,organization_id,workspace_id,person_id,app_key,employee_instance_id,native_session_id,
+           task_id,tool,connection_generation,arguments_digest,outcome,created_at)
+          select ${otherUnknown},organization_id,workspace_id,person_id,app_key,employee_instance_id,native_session_id,
+            ${secondTask},tool,connection_generation,arguments_digest,'unknown',statement_timestamp()-interval '61 seconds'
+          from allrice_user_mcp_operation_receipts where id=${accountMcpOperationId(f.proof('send_email', 'concurrent-a'))}`;
+        await expect(claimFromOtherTask()).resolves.toMatchObject({
+          claimed: false,
+          receipt: { id: otherUnknown, outcome: 'unknown' },
+        });
+        expect(provider).toHaveBeenCalledOnce();
+        release.resolve();
+        await expect(first).resolves.toMatchObject({
+          result: { content: expect.any(Array) },
+        });
+        await expect(
+          f.invoke('send_email', 'concurrent-b', args),
+        ).resolves.toMatchObject({
+          result: { content: expect.any(Array) },
+        });
         expect(provider).toHaveBeenCalledTimes(2);
+        for (const callId of ['concurrent-a', 'concurrent-b'])
+          await expect(
+            readMcpRuntimeReceipt(
+              f.context,
+              'gmail',
+              accountMcpOperationId(f.proof('send_email', callId)),
+              f.db,
+            ),
+          ).resolves.toMatchObject({ outcome: 'succeeded' });
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
-        ).resolves.toBeNull();
+        ).resolves.toMatchObject({
+          id: otherUnknown,
+          outcome: 'unknown',
+          acknowledged_at: null,
+        });
       } finally {
         release.resolve();
-        await Promise.allSettled([first, second]);
+        await Promise.allSettled([first]);
+        await f.close();
+      }
+    }, 20_000);
+
+    async function seedHistoricalMcpReceipts(
+      f: Awaited<ReturnType<typeof setup>>,
+      count: number,
+    ) {
+      await f.db`insert into allrice_user_mcp_operation_receipts
+        (id,organization_id,workspace_id,person_id,app_key,employee_instance_id,
+          native_session_id,task_id,tool,connection_generation,arguments_digest,outcome,created_at)
+        select gen_random_uuid(),${f.person.organizationId},${f.person.workspaceId},${f.person.personId},
+          'gmail',${f.employee.id},${f.root.nativeSessionId},gen_random_uuid(),
+          'mcp__gmail__send_email',1,${mcpArgumentsDigest({})},'unknown',
+          statement_timestamp()-interval '10 minutes'
+        from generate_series(1,${count}::integer)`;
+    }
+
+    function claimGmailProbe(
+      f: Awaited<ReturnType<typeof setup>>,
+      id: string,
+      taskId: string,
+    ) {
+      return f.db.begin(async (tx) => {
+        await lockMcpRuntimeConnections(
+          tx,
+          f.person,
+          [f.employee.id],
+          ['gmail'],
+          true,
+        );
+        return claimMcpRuntimeOperation(
+          tx,
+          { ...f.person, appKey: 'gmail' },
+          {
+            id,
+            taskId,
+            nativeSessionId: f.root.nativeSessionId,
+            employeeInstanceId: f.employee.id,
+            generation: 1,
+            tool: 'mcp__gmail__send_email',
+            argumentsDigest: mcpArgumentsDigest({}),
+          },
+        );
+      });
+    }
+
+    it('uses one connection and three receipt statements independent of older unknown receipts', async () => {
+      const f = await setup(vi.fn<typeof fetch>());
+      const { db } = f;
+      const originalDebug = db.options.debug;
+      const scope = { ...f.person, appKey: 'gmail' as const };
+      try {
+        let previous = 0;
+        const samples = [];
+        for (const size of [0, 1, 8, 50, 600]) {
+          await seedHistoricalMcpReceipts(f, size - previous);
+          previous = size;
+          const connections = new Set<number>();
+          let queries = 0;
+          db.options.debug = (connection, query) => {
+            connections.add(connection);
+            if (/allrice_user_mcp_operation_receipts/i.test(query)) queries++;
+          };
+          const id = randomUUID();
+          const start = performance.now();
+          try {
+            await expect(claimGmailProbe(f, id, f.taskId)).resolves.toEqual({
+              claimed: true,
+              id,
+            });
+          } finally {
+            db.options.debug = originalDebug;
+          }
+          expect(connections.size).toBe(1);
+          expect(queries).toBe(3);
+          samples.push({ size, queries, elapsedMs: performance.now() - start });
+          await settleMcpRuntimeOperation(db, scope, id, 'rejected', null);
+        }
+        console.info('[mcp-services] PostgreSQL receipt claim budget', samples);
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
+    it('bounds recent dispatch index work with 600 older unknown receipts', async () => {
+      // A separate subject keeps dead index entries from the write-count
+      // workload out of this fixture's single-recent-dispatch sample.
+      const f = await setup(vi.fn<typeof fetch>());
+      const { db } = f;
+      const originalDebug = db.options.debug;
+      type Statement = {
+        query: string;
+        parameters: NonNullable<Parameters<typeof db.unsafe>[1]>;
+      };
+      type PlanNode = {
+        'Node Type': string;
+        'Index Name'?: string;
+        'Index Cond'?: string;
+        'Relation Name'?: string;
+        'Actual Rows': number;
+        'Actual Loops': number;
+        'Rows Removed by Filter'?: number;
+        'Heap Fetches'?: number;
+        'Exact Heap Blocks'?: number;
+        'Lossy Heap Blocks'?: number;
+        Plans?: PlanNode[];
+      };
+      function planNodes(node: PlanNode): PlanNode[] {
+        return [node, ...(node.Plans ?? []).flatMap(planNodes)];
+      }
+      async function explain(statement: Statement) {
+        const [row] = await db.unsafe<{ 'QUERY PLAN': [{ Plan: PlanNode }] }[]>(
+          'explain (analyze, buffers, format json) ' + statement.query,
+          statement.parameters,
+        );
+        return planNodes(row!['QUERY PLAN'][0].Plan).filter(
+          (node) =>
+            node['Relation Name'] === 'allrice_user_mcp_operation_receipts' ||
+            node['Index Name']?.startsWith('allrice_user_mcp_receipts_'),
+        );
+      }
+      function assertRecentDispatchIndex(nodes: PlanNode[]) {
+        const range = nodes.find(
+          (node) =>
+            node['Index Name'] === 'allrice_user_mcp_receipts_unresolved',
+        );
+        expect(range?.['Index Cond']).toMatch(
+          /created_at[^\n]*statement_timestamp/,
+        );
+        expect(range!['Actual Rows'] * range!['Actual Loops']).toBe(1);
+        expect(nodes.some((node) => node['Node Type'] === 'Seq Scan')).toBe(
+          false,
+        );
+        for (const node of nodes) {
+          expect(node['Lossy Heap Blocks'] ?? 0).toBe(0);
+          expect(node['Exact Heap Blocks'] ?? 0).toBeLessThanOrEqual(1);
+          expect(node['Heap Fetches'] ?? 0).toBeLessThanOrEqual(1);
+          expect(node['Rows Removed by Filter'] ?? 0).toBeLessThanOrEqual(1);
+        }
+      }
+      try {
+        await seedHistoricalMcpReceipts(f, 600);
+        const inFlight = await registerOrphanedDispatch(
+          f,
+          f.proof('send_email', 'plan-recent'),
+          {},
+        );
+        await db`analyze allrice_user_mcp_operation_receipts`;
+        let claimStatement: Statement | undefined;
+        let rootStatement: Statement | undefined;
+        db.options.debug = (_connection, query, parameters) => {
+          if (query.includes('pending order by priority'))
+            claimStatement = { query, parameters };
+          if (query.includes('with recent_mcp_dispatches'))
+            rootStatement = { query, parameters };
+        };
+        try {
+          await expect(
+            claimGmailProbe(f, randomUUID(), randomUUID()),
+          ).resolves.toMatchObject({
+            claimed: false,
+            receipt: { id: inFlight, outcome: 'dispatching' },
+          });
+          await expect(
+            db.begin('read only', (tx) =>
+              database.hasUnsettledDEntryRootEffects(tx, f.root),
+            ),
+          ).resolves.toBe(true);
+        } finally {
+          db.options.debug = originalDebug;
+        }
+        if (!claimStatement) throw Error('Missing receipt admission statement');
+        if (!rootStatement) throw Error('Missing root effects statement');
+        const claimPlan = await explain(claimStatement);
+        console.info(
+          '[mcp-services] receipt admission against 600 historical rows',
+          JSON.stringify(claimPlan),
+        );
+        assertRecentDispatchIndex(claimPlan);
+        expect(claimPlan.map((node) => node['Index Name'])).toContain(
+          'allrice_user_mcp_receipts_task_pending',
+        );
+
+        const rootPlan = await explain(rootStatement);
+        console.info(
+          '[mcp-services] root effects against 600 historical receipts',
+          JSON.stringify(rootPlan),
+        );
+        assertRecentDispatchIndex(rootPlan);
+      } finally {
         await f.close();
       }
     }, 20_000);
@@ -1213,17 +1869,33 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       const provider = vi.fn<typeof fetch>();
       provider
         .mockResolvedValueOnce(
-          new Response('private supplier validation', { status: 422 }),
+          Response.json(
+            {
+              error: {
+                message: 'private supplier validation',
+                code: 3702,
+                status: 400,
+                errors: [{ field: 'fixture_private_field' }],
+              },
+            },
+            { status: 400 },
+          ),
         )
         .mockResolvedValueOnce(
-          Response.json({
-            successful: false,
-            log_id: null,
-            error: 'private supplier validation',
-          }),
+          Response.json(
+            {
+              error: {
+                message: 'private supplier account',
+                code: 1800,
+                slug: 'fixture_tool_not_found',
+                status: 404,
+              },
+            },
+            { status: 404 },
+          ),
         )
         .mockResolvedValueOnce(
-          Response.json({ successful: true, data: { sent: true } }),
+          Response.json({ successful: true, error: '', data: { sent: true } }),
         );
       const f = await setup(provider);
       try {
@@ -1232,9 +1904,12 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           subject: 'status',
           body: 'fixed message',
         };
-        for (const callId of ['invalid-http', 'invalid-tool']) {
+        for (const callId of ['invalid-parameters', 'missing-tool']) {
           const result = await f.invoke('send_email', callId, args);
           expect(result.result).toMatchObject({ isError: true });
+          expect(
+            result.result?._meta?.[accountMcpResultKey]?.notDispatched,
+          ).toBe(true);
           expect(JSON.stringify(result)).not.toContain('private supplier');
           await expect(
             readMcpRuntimeReceipt(
@@ -1244,80 +1919,204 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               f.db,
             ),
           ).resolves.toMatchObject({ outcome: 'rejected' });
+          await expect(
+            f.invoke('send_email', callId, args),
+          ).resolves.toMatchObject({
+            result: {
+              isError: true,
+              _meta: { [accountMcpResultKey]: { notDispatched: true } },
+            },
+          });
         }
         await expect(
           f.invoke('send_email', 'corrected', args),
         ).resolves.toMatchObject({
           result: { content: expect.any(Array) },
         });
+        await expect(
+          readMcpRuntimeReceipt(
+            f.context,
+            'gmail',
+            accountMcpOperationId(f.proof('send_email', 'corrected')),
+            f.db,
+          ),
+        ).resolves.toMatchObject({ outcome: 'succeeded' });
         expect(provider).toHaveBeenCalledTimes(3);
       } finally {
         await f.close();
       }
     }, 20_000);
 
-    it('retains an unknown after the supplier accepted the request transport and blocks later writes', async () => {
-      const provider = vi.fn<typeof fetch>(async () => {
-        throw Error('fixture downstream connection lost after sending');
-      });
-      const f = await setup(provider);
-      try {
-        const args = {
-          to: 'foo@example.test',
-          subject: 'status',
-          body: 'fixed message',
-        };
-        const returned = await f.invoke('send_email', 'initial', args);
-        const receiptId =
-          returned.result?._meta?.[accountMcpResultKey]?.unknown;
-        expect(receiptId).toBe(
-          accountMcpOperationId(f.proof('send_email', 'initial')),
+    it.each([
+      'transport',
+      'execution',
+      'contradictory rejection',
+      'contradictory success',
+    ] as const)(
+      'blocks same-turn replay after %s failure and dispatches the next user turn with the original receipt still unknown',
+      async (failure) => {
+        const provider = vi.fn<typeof fetch>(async () =>
+          Response.json({ successful: true, data: { sent: true } }),
         );
-        expect(
-          (await readMcpRuntimeReceipt(f.context, 'gmail', null, f.db))?.id,
-        ).toBe(receiptId);
-        const repeat = await f.invoke('send_email', 'new-call', args);
-        expect(repeat.result?._meta?.[accountMcpResultKey]?.unknown).toBe(
-          receiptId,
-        );
-        expect(provider).toHaveBeenCalledOnce();
-        expect(
-          (await readMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db))
-            ?.outcome,
-        ).toBe('unknown');
-        await expect(
-          f.db.begin((tx) =>
-            database.hasUnsettledDEntryRootEffects(tx, f.root),
-          ),
-        ).resolves.toBe(true);
-        const other = {
-          ...f.context,
-          actor: { type: 'user' as const, id: randomUUID() },
-        };
-        expect(
-          await readMcpRuntimeReceipt(other, 'gmail', receiptId, f.db),
-        ).toBeNull();
-        await f.db`update allrice_user_mcp_operation_receipts set created_at=clock_timestamp()-interval '61 seconds' where id=${receiptId}`;
-        expect(
-          (
-            await acknowledgeMcpRuntimeReceipt(
-              f.context,
-              'gmail',
-              receiptId,
-              f.db,
-            )
-          )?.outcome,
-        ).toBe('user_checked');
-        await expect(
-          f.db.begin((tx) =>
-            database.hasUnsettledDEntryRootEffects(tx, f.root),
-          ),
-        ).resolves.toBe(false);
-        await f.invoke('send_email', 'initial', args);
-        expect(provider).toHaveBeenCalledOnce();
-      } finally {
-        await f.close();
-      }
-    }, 20_000);
+        provider.mockImplementationOnce(async () => {
+          if (failure === 'contradictory success')
+            return Response.json({
+              successful: true,
+              data: { sent: true },
+              error: { code: 'fixture_downstream_failed' },
+            });
+          if (failure === 'execution')
+            return Response.json({
+              successful: false,
+              error: 'private supplier validation',
+              log_id: null,
+            });
+          if (failure === 'contradictory rejection')
+            return Response.json(
+              {
+                error: {
+                  message: 'private supplier validation',
+                  code: 3702,
+                  slug: 'ValidationError',
+                  status: 400,
+                },
+                log_id: 'fixture-dispatched',
+                data: { sent: true },
+              },
+              { status: 400 },
+            );
+          throw Error('fixture downstream connection lost after sending');
+        });
+        const f = await setup(provider);
+        try {
+          const args = {
+            to: 'foo@example.test',
+            subject: 'status',
+            body: 'fixed message',
+          };
+          const returned = await f.invoke('send_email', 'initial', args);
+          const receiptId = accountMcpOperationId(
+            f.proof('send_email', 'initial'),
+          );
+          expect(returned.result?._meta?.[accountMcpResultKey]).toEqual({
+            unknown: receiptId,
+          });
+          expect(returned.result?.content).toEqual([
+            { type: 'text', text: accountMcpUnknownOutcomeMessage },
+          ]);
+          for (const callId of ['initial', 'new-call']) {
+            const repeat = await f.invoke('send_email', callId, args);
+            expect(repeat.result?._meta?.[accountMcpResultKey]).toEqual({
+              unknown: receiptId,
+            });
+          }
+          expect(provider).toHaveBeenCalledOnce();
+          const original = () =>
+            readMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db);
+          await expect(original()).resolves.toMatchObject({
+            outcome: 'unknown',
+            acknowledged_at: null,
+          });
+          const other = {
+            ...f.context,
+            actor: { type: 'user' as const, id: randomUUID() },
+          };
+          expect(
+            await readMcpRuntimeReceipt(other, 'gmail', receiptId, f.db),
+          ).toBeNull();
+          const queue = database.createDEntryTaskQueue(
+            f.db,
+            database.createDEntryAccountHostStore(f.db),
+            { requireCutover: true },
+          );
+          const requestId = randomUUID();
+          const next = await queue.enqueuePrompt(
+            f.context,
+            f.root,
+            {
+              requestId,
+              input: {
+                request: {
+                  requestId,
+                  sessionId: f.root.nativeSessionId,
+                  mode: 'queue',
+                  content: [{ type: 'text', text: '后续任务' }],
+                  clientTimeZone: 'Asia/Shanghai',
+                },
+              },
+            },
+            hold(),
+          );
+          const [active] = await queue.readActiveAttempts(f.host);
+          expect(active?.id).toBe(f.taskId);
+          await expect(queue.reserve(f.host)).resolves.toBeNull();
+
+          await expect(
+            queue.terminal(f.host, active!, 'succeeded', 'native-terminal'),
+          ).resolves.toBe(true);
+          const reserved = await queue.reserve(f.host);
+          expect(reserved).toMatchObject({ id: next.id, state: 'reserved' });
+          const armed = await queue.arm(f.host, reserved!, 'dispatch');
+          const messageId = randomUUID();
+          await expect(
+            queue.accepted(f.host, armed!, {
+              messageId,
+              receiptId: messageId,
+              cursor: 15,
+            }),
+          ).resolves.toBe(true);
+          const proof = {
+            ...f.proof('send_email', 'next-user-turn'),
+            taskId: next.id,
+            claimId: reserved!.claimId,
+            nativeAttemptId: armed!.attempt!.attemptId,
+            modelExecutionId: randomUUID(),
+            modelAttemptId: randomUUID(),
+            turn: 2,
+            stepSequence: 17,
+            modelCursor: 17,
+            assistantSequence: 18,
+            sequence: 20,
+          };
+          await f.recordModelAttempt(next.id, proof);
+          const newArguments = { ...args, subject: 'next user action' };
+          const sent = await f.rpc(
+            'tools/call',
+            { name: 'send_email', arguments: newArguments },
+            proof,
+          );
+          const nextReceipt = accountMcpOperationId(proof);
+          expect(
+            sent.result?._meta?.[accountMcpResultKey]?.acknowledgement,
+          ).toBe(nextReceipt);
+          await expect(
+            readMcpRuntimeReceipt(f.context, 'gmail', nextReceipt, f.db),
+          ).resolves.toMatchObject({ outcome: 'succeeded' });
+          expect(provider).toHaveBeenCalledTimes(2);
+          await expect(original()).resolves.toMatchObject({
+            outcome: 'unknown',
+            acknowledged_at: null,
+          });
+
+          // The existing manual endpoint can still settle a fresh receipt.
+          await expect(
+            acknowledgeMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db),
+          ).resolves.toMatchObject({ outcome: 'user_checked' });
+          const [timing] = await f.db`select acknowledged_at,
+          acknowledged_at < created_at + interval '60 seconds' as immediate
+          from allrice_user_mcp_operation_receipts where id=${receiptId}`;
+          expect(timing?.immediate).toBe(true);
+          await expect(
+            acknowledgeMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db),
+          ).resolves.toMatchObject({
+            outcome: 'user_checked',
+            acknowledged_at: timing?.acknowledged_at,
+          });
+        } finally {
+          await f.close();
+        }
+      },
+      20_000,
+    );
   },
 );

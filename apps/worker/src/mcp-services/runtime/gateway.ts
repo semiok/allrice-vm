@@ -20,7 +20,6 @@ import {
   type McpServiceAppScope,
   settleMcpRuntimeOperation,
 } from '@allrice/database/mcp-services';
-import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import { EgressError } from '@allrice/egress-gateway';
 import type { AccountHostCapabilityHandler } from '../../native-web/account-host/reverse-envelope.js';
 import {
@@ -31,6 +30,7 @@ import {
   accountMcpPinKey,
   accountMcpResultKey,
   accountMcpScopeHeader,
+  accountMcpUnknownOutcomeMessage,
   accountMcpWire,
   decodeMcpHeader,
   mcpArgumentsDigest,
@@ -157,11 +157,11 @@ function textResult(text: string, options?: { error?: true; meta?: object }) {
   };
 }
 
-function pendingReceipt(id: string, appKey: McpServiceAppKey) {
-  return textResult(
-    `应用写入或外发结果待核对。请先到应用中核对，再查看原回执 /api/v1/me/mcp-services/${appKey}/receipts/${id}。`,
-    { error: true, meta: { unknown: id } },
-  );
+function pendingReceipt(id: string) {
+  return textResult(accountMcpUnknownOutcomeMessage, {
+    error: true,
+    meta: { unknown: id },
+  });
 }
 
 const grantChange = z.object({
@@ -590,24 +590,26 @@ export function createAccountMcpGateway(options: {
       if (dispatch?.claimed === false) {
         const { receipt } = dispatch;
         if (receipt.outcome === 'unknown')
-          return await publish(pendingReceipt(receipt.id, appKey));
+          return await publish(pendingReceipt(receipt.id));
         if (receipt.outcome === 'dispatching')
           return await publish(
-            textResult(
-              `同一次操作正在执行，回执 ${receipt.id}。请等待原调用结束。`,
-              { error: true, meta: { notDispatched: true } },
-            ),
+            textResult('对应应用正在处理上一项操作，请等待结果。', {
+              error: true,
+              meta: { notDispatched: true },
+            }),
           );
+        if (receipt.outcome === 'succeeded')
+          return await publish(
+            textResult('对应应用已确认原操作成功。', {
+              meta: { acknowledgement: id },
+            }),
+          );
+        const rejected = receipt.outcome === 'rejected';
         return await publish(
-          textResult(
-            `原操作已处理，回执 ${receipt.id}，状态 ${receipt.outcome}。`,
-            {
-              meta:
-                receipt.outcome === 'succeeded'
-                  ? { acknowledgement: id }
-                  : { notDispatched: true },
-            },
-          ),
+          textResult(rejected ? '对应应用拒绝了原操作。' : '原操作已核对。', {
+            ...(rejected && { error: true as const }),
+            meta: { notDispatched: true },
+          }),
         );
       }
 
@@ -682,7 +684,7 @@ export function createAccountMcpGateway(options: {
           );
         return await publish(
           writing && !refused
-            ? pendingReceipt(id, appKey)
+            ? pendingReceipt(id)
             : textResult(
                 refused
                   ? error instanceof McpProviderNotAccepted &&
@@ -711,9 +713,7 @@ export function createAccountMcpGateway(options: {
             })
           : textResult(
               providerModelText(
-                writing
-                  ? { receiptId: id, result: upstream.value }
-                  : upstream.value,
+                writing ? { result: upstream.value } : upstream.value,
                 secrets,
               ),
               {
@@ -767,7 +767,9 @@ export function createAccountMcpGateway(options: {
               'possibly-committed',
             ),
           'mcp-services.runtime-a2-join',
-        );
+        ).catch(() => {
+          console.warn('[mcp-services] write registration close failed');
+        });
       }
     }
   };

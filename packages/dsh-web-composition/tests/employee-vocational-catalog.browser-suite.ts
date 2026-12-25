@@ -3133,6 +3133,8 @@ export function registerVocationalCatalogTests() {
           await exerciseVocationalMcp(page, shelf, mcpFixture, peer, {
             directory: join(out, 'mcp-services-1440.png'),
             employee: join(out, 'mcp-employee-bindings-1440.png'),
+            feishuReauthorization: (dialog) =>
+              capture(page, dialog, out, 'mcp-feishu-reauthorization'),
           });
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });

@@ -432,7 +432,11 @@ export function useVocationalMcpServices({
           setNotice(
             result === 'cancelled'
               ? '授权已取消。'
-              : '授权结果尚未确认，请刷新连接状态。',
+              : result === 'completed' &&
+                  serviceNow?.appKey === 'feishu' &&
+                  serviceNow.status === 'expired'
+                ? '请重新授权飞书业务权限。'
+                : '授权结果尚未确认，请刷新连接状态。',
           );
           return false;
         } finally {

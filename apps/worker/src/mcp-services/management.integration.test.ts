@@ -73,7 +73,7 @@ const tokenBody = {
   expires_in: 30,
   refresh_token: 'fixture-refresh-token',
   refresh_token_expires_in: 1800,
-  scope: 'offline_access',
+  scope: 'offline_access docx:document:readonly',
 };
 
 type Fixture = Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
@@ -429,7 +429,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(link.searchParams.get('code_challenge'));
         waiting.resolve();
         await release.promise;
-        return tokenBody;
+        return { ...tokenBody, scope: 'offline_access' };
       });
       const otherWorker = createMcpServicesOAuth({
         sql: db,
@@ -466,8 +466,31 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         tokenBody.refresh_token,
       );
       expect((await directory(user)).services[0]).toMatchObject({
-        status: 'active',
+        status: 'expired',
         externalAccountLabel: 'Fixture Author · Fixture Inc',
+      });
+      const employeeId = await employee(db, user, '员工等待飞书授权');
+      await expect(
+        readMcpServiceEmployees(user, 'feishu', binding, db),
+      ).resolves.toMatchObject({
+        status: 'expired',
+        employees: expect.arrayContaining([
+          expect.objectContaining({
+            employeeInstanceId: employeeId,
+            enabled: false,
+          }),
+        ]),
+      });
+      await expect(
+        setMcpServiceEmployees(
+          user,
+          'feishu',
+          { scope: 'all', enabled: true },
+          binding,
+          db,
+        ),
+      ).rejects.toMatchObject({
+        code: 'MCP_CONNECTION_REQUIRED',
       });
       for (const ctx of [neighbor, otherWorkspace]) {
         expect((await directory(ctx)).services[0]).toMatchObject({
@@ -476,7 +499,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
       }
       const reauthorize = await feishuLink();
-      expect((await directory(user)).services[0]?.status).toBe('active');
+      expect((await directory(user)).services[0]?.status).toBe('expired');
       mock.handlers.set(tokenPath, () => tokenBody);
       let commits = 0;
       const lostCommitAck = new Proxy(db, {
@@ -505,6 +528,18 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         status: 'active',
         connectionGeneration: 2,
       });
+      await expect(
+        readMcpServiceEmployees(user, 'feishu', binding, db),
+      ).resolves.toMatchObject({
+        status: 'active',
+        employees: expect.arrayContaining([
+          expect.objectContaining({
+            employeeInstanceId: employeeId,
+            enabled: true,
+          }),
+        ]),
+      });
+      await db`update allrice_employee_instances set archived_at=clock_timestamp() where id=${employeeId}`;
     });
 
     it('resumes its own committed claim before contacting the provider and preserves a cancellation receipt', async () => {
@@ -1564,7 +1599,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           refreshToken,
           accessExpiresAt: Date.now() - 1000,
           refreshExpiresAt: Date.now() + refreshLifetime,
-          scope: 'offline_access',
+          scope: tokenBody.scope,
         },
         Buffer.from(key, 'hex'),
         scope,
@@ -1595,6 +1630,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await release.promise;
         return {
           ...tokenBody,
+          scope: 'offline_access',
           access_token: 'new-access',
           refresh_token: 'next-refresh',
         };
@@ -1625,6 +1661,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(
           otherWorker.refreshFeishu(user, signal()),
         ).resolves.toMatchObject({ accessToken: 'new-access' });
+        await expect(readMcpConnection(db, scope)).resolves.toMatchObject({
+          feishu_tool_grants: [],
+        });
+        expect((await directory(user)).services[0]?.status).toBe('expired');
       } finally {
         release.resolve();
         await otherDatabase.end({ timeout: 2 });
@@ -1802,8 +1842,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       mock.handlers.set(tokenPath, () => tokenBody);
       await callback(await feishuLink());
       const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
-      const generation = (await readMcpConnection(db, scope))!
-        .connection_generation;
+      const connection = (await readMcpConnection(db, scope))!;
+      const generation = connection.connection_generation;
+      expect(connection.feishu_tool_grants.length).toBeGreaterThan(0);
       const optedOut = await employee(db, user, 'Concurrent employee');
       const writeReady = deferred<number>();
       const finishWrite = deferred<void>();
@@ -1864,6 +1905,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(changed).resolves.toMatchObject({ status: 'active' });
         await observed;
       }
+      await expect(readMcpConnection(db, scope)).resolves.toMatchObject({
+        status: 'revoked',
+        feishu_tool_grants: [],
+      });
       await expect(
         setMcpServiceEmployees(
           user,
