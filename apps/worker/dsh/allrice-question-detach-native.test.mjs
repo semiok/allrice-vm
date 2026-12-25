@@ -2,7 +2,7 @@
 // MET-210 PR1: lock the DSH behaviours the timed-question design relies on,
 // with the production AllRice JSON-RPC host, the pinned DSH loop and a
 // loopback model. Only the model responses are synthetic.
-import { linkDshMcpProjection } from '../test/dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../test/dsh-profile.fixture.ts';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import {

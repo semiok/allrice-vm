@@ -1,4 +1,4 @@
-import { linkDshMcpProjection } from '../../test/dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../../test/dsh-profile.fixture.ts';
 import {
   HarnessEventSchema,
   UserQuestionRequestSchema,

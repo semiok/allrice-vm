@@ -1,5 +1,5 @@
 /* global process, AbortController */
-import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../dsh-profile.fixture.ts';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';

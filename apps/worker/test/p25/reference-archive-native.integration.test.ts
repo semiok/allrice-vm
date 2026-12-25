@@ -1,4 +1,4 @@
-import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../dsh-profile.fixture.ts';
 import { zipSync } from 'fflate';
 import { parseReferenceArchiveText } from '../../src/reference-archive.js';
 import { randomUUID } from 'node:crypto';

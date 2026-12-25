@@ -1,4 +1,4 @@
-import { linkDshMcpProjection } from '../test/dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../test/dsh-profile.fixture.ts';
 import { openBrandMediaRelay } from '../src/harness/brand-media-egress.ts';
 import { readDshToolResult } from '@allrice/contracts';
 /* global Buffer, process */

@@ -1,4 +1,4 @@
-import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../dsh-profile.fixture.ts';
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile, symlink } from 'node:fs/promises';
 import { join, resolve } from 'node:path';

@@ -1,5 +1,5 @@
 /** Real rc.3 attachment storage and stdio runtime; only the model is synthetic. */
-import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../dsh-profile.fixture.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdtemp,

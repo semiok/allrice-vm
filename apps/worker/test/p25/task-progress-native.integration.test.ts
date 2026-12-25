@@ -1,5 +1,5 @@
 /** Actual pinned native process and JSON-RPC, synthetic HTTP model (no paid calls). */
-import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
+import { linkDshMcpProjection } from '../dsh-profile.fixture.ts';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
