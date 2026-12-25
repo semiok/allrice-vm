@@ -150,7 +150,7 @@ export interface EmployeeAccountActiveRoot {
   captureFreshDraftHistory?():
     | {
         readonly binding: SessionBinding;
-        readonly publication: Promise<boolean>;
+        confirmPublication(): Promise<boolean>;
         current(): boolean;
       }
     | undefined;
@@ -205,7 +205,7 @@ export type AccountNativeDraftView = {
 type AdoptFreshDraft = (
   view: AbortSignal,
   canSend: () => boolean,
-) => Promise<boolean> | undefined;
+) => (() => Promise<boolean>) | undefined;
 
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
@@ -319,9 +319,10 @@ export interface EmployeeAccountWorkbenchPort {
       readonly readNativeDraftCatalog?: (
         draft: AccountNativeDraftCatalog,
       ) => AccountNativeDraftView | undefined;
-      readonly onFreshNativeDraft?: (
+      readonly onDraftViewLease?: (
         root: AccountWorkbenchRoot,
         adopt: AdoptFreshDraft,
+        kind: 'fresh' | 'restored',
       ) => void;
       readonly onBlankReuseClaimed?: (
         threadId: string,
@@ -2215,6 +2216,7 @@ export function bindEmployeeAccountWorkbench(
         signal: AbortSignal,
         preparedRestore: boolean,
         freshDraft = false,
+        adoptedLease = false,
       ) {
         const id = root.target.nativeSessionId as Parameters<
           typeof native.sessions.binding
@@ -2258,7 +2260,7 @@ export function bindEmployeeAccountWorkbench(
           if (current.openState === 'open' && !ready) {
             keepalive.authorize(root);
             ready = true;
-            if (current.blank && !freshDraft)
+            if (current.blank && !adoptedLease)
               port.retainBlankView?.(root, signal, () => reusableBlank(root));
             measure?.('native-open');
             markAccountRootTiming(root.signal, 'historyOpen');
@@ -2337,7 +2339,8 @@ export function bindEmployeeAccountWorkbench(
         settleStagedDraft?: (claimed: boolean) => void,
         restoredModel = false,
         persisted?: DraftInput,
-        adoptFreshDraft?: AdoptFreshDraft,
+        adoptDraftLease?: AdoptFreshDraft,
+        freshDraft = false,
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -2440,24 +2443,25 @@ export function bindEmployeeAccountWorkbench(
           controller.abort();
         };
         let freshBinding: SessionBinding | undefined;
-        let publication: Promise<boolean> | undefined;
+        let confirmPublication: (() => Promise<boolean>) | undefined;
         const view: EmployeeAccountActiveRoot = {
           root,
           signal,
-          ...(adoptFreshDraft && {
+          ...(adoptDraftLease && {
             captureFreshDraftHistory() {
               const binding = freshBinding;
-              if (!binding || !publication) return;
+              if (!binding || !confirmPublication) return;
               const order = selectionOrder;
               return {
                 binding,
-                publication,
+                confirmPublication,
                 current: () =>
                   order === selectionOrder &&
                   request?.signal.aborted !== false &&
                   !signal.aborted &&
                   getSelected() === view &&
                   activeRoot() === root &&
+                  catalogTarget(root) === id &&
                   native.sessions.binding(id) === binding &&
                   native.layout.panelInfo.getSnapshot().activePanelId ===
                     null &&
@@ -2467,8 +2471,8 @@ export function bindEmployeeAccountWorkbench(
             },
           }),
         };
-        if (adoptFreshDraft) {
-          publication = adoptFreshDraft(signal, () => {
+        if (adoptDraftLease) {
+          confirmPublication = adoptDraftLease(signal, () => {
             const history = view.captureFreshDraftHistory?.();
             return (
               !!history?.current() &&
@@ -2476,7 +2480,7 @@ export function bindEmployeeAccountWorkbench(
               taskQueue?.isReady(view) === true
             );
           });
-          if (!publication) {
+          if (!confirmPublication) {
             clearNext();
             return 'unavailable';
           }
@@ -2506,13 +2510,12 @@ export function bindEmployeeAccountWorkbench(
                 continuation?.navigation.throwIfAborted();
                 if (!current() || activeRoot() !== root)
                   throw new DOMException('Session unavailable', 'AbortError');
-                if (adoptFreshDraft)
+                if (freshDraft)
                   markAccountRootTiming(root.signal, 'nativeOpenStart');
                 native.uiWorkspace.openSession(id);
-                if (adoptFreshDraft) {
-                  freshBinding = native.sessions.binding(id);
+                if (adoptDraftLease) freshBinding = native.sessions.binding(id);
+                if (freshDraft)
                   markAccountRootTiming(root.signal, 'nativeOpenEnd');
-                }
               });
             }
           } catch (reason) {
@@ -2533,12 +2536,7 @@ export function bindEmployeeAccountWorkbench(
           committingSelection = false;
         }
         const binding = native.sessions.binding(id);
-        if (
-          !adoptFreshDraft &&
-          binding &&
-          current() &&
-          getSelected() === view
-        ) {
+        if (!freshDraft && binding && current() && getSelected() === view) {
           const handoff = port.hasDraftHandoff?.(draftScope(root))
             ? port.consumeDraftHandoff?.(
                 draftScope(root),
@@ -2594,7 +2592,13 @@ export function bindEmployeeAccountWorkbench(
               .finally(() => {
                 if (store.getSnapshot() === reading) blocks.set(id, undefined);
                 if (!signal.aborted)
-                  observeNativeOpen(root, signal, preparedRestore);
+                  observeNativeOpen(
+                    root,
+                    signal,
+                    preparedRestore,
+                    false,
+                    !!adoptDraftLease,
+                  );
               });
             waitForDraft?.(ready);
             publish();
@@ -2604,7 +2608,13 @@ export function bindEmployeeAccountWorkbench(
           restoreAttachments(root, binding, undefined, persisted);
         }
         publish();
-        observeNativeOpen(root, signal, preparedRestore, !!adoptFreshDraft);
+        observeNativeOpen(
+          root,
+          signal,
+          preparedRestore,
+          freshDraft,
+          !!adoptDraftLease,
+        );
         return 'committed';
       }
 
@@ -2685,6 +2695,10 @@ export function bindEmployeeAccountWorkbench(
             : undefined;
         if (startupRoot && pluginNavigation.hasPreflight()) return;
         const preparingNew = create;
+        const restorationVersion = options.restoreOnly
+          ? employeeFor(selection.employeeInstanceId)?.currentVersion.id
+          : undefined;
+        let restoredThreadId = selection.threadId;
         const order = ++selectionOrder;
         releaseCancelledCreation?.();
         const replacedPreview = request?.preview && !request.signal.aborted;
@@ -2847,8 +2861,13 @@ export function bindEmployeeAccountWorkbench(
         let restoringOwnedDraft = false;
         let confirmingSchedule = false;
         let confirmedWarmDraft = false;
-        let freshDraft:
-          { root: AccountWorkbenchRoot; adopt: AdoptFreshDraft } | undefined;
+        let draftViewLease:
+          | {
+              root: AccountWorkbenchRoot;
+              adopt: AdoptFreshDraft;
+              kind: 'fresh' | 'restored';
+            }
+          | undefined;
         const canReuseBlank = (root: AccountWorkbenchRoot) =>
           reusableBlank(root, selection.threadId === root.target.threadId);
 
@@ -3125,8 +3144,11 @@ export function bindEmployeeAccountWorkbench(
           const binding = native.sessions.binding(id);
           if (binding && revokedBindings.has(binding)) return 'pending';
           const fresh =
-            freshDraft?.root === root && confirmedWarmDraft && !preparation
-              ? freshDraft
+            draftViewLease?.root === root &&
+            draftViewLease.kind === 'fresh' &&
+            confirmedWarmDraft &&
+            !preparation
+              ? draftViewLease
               : undefined;
           if (fresh && !member) return 'pending';
           const state = fresh && binding?.session.getSnapshot();
@@ -3169,6 +3191,11 @@ export function bindEmployeeAccountWorkbench(
             }).read()
               ? fresh.adopt
               : undefined;
+          const adoptDraftLease =
+            adoptFreshDraft ??
+            (draftViewLease?.root === root && draftViewLease.kind === 'restored'
+              ? draftViewLease.adopt
+              : undefined);
           const prepareNow =
             !adoptFreshDraft &&
             (preparingNew ||
@@ -3227,7 +3254,8 @@ export function bindEmployeeAccountWorkbench(
                 },
                 preparation?.restoredModel,
                 preparation?.persistedDraft,
-                adoptFreshDraft,
+                adoptDraftLease,
+                !!adoptFreshDraft,
               );
             const outcome = adoptFreshDraft
               ? flushSync(() => {
@@ -3534,6 +3562,27 @@ export function bindEmployeeAccountWorkbench(
               draftScope:
                 recover && preparingNew ? draftScope(root) : undefined,
               resume() {
+                if (options.restoreOnly) {
+                  if (
+                    !restoredThreadId ||
+                    !restorationVersion ||
+                    employeeFor(selection.employeeInstanceId)?.currentVersion
+                      .id !== restorationVersion
+                  )
+                    return;
+                  void select(
+                    { ...selection, threadId: restoredThreadId },
+                    true,
+                    'history',
+                    undefined,
+                    {
+                      prefill,
+                      restoreOnly: true,
+                      workspaceStartedAt: options.workspaceStartedAt,
+                    },
+                  );
+                  return;
+                }
                 const scopeChanged =
                   (next.draftScope && !draftScopeCurrent(next.draftScope)) ||
                   (preparingNew && isAccountThreadDataUnavailable(reason));
@@ -3770,19 +3819,23 @@ export function bindEmployeeAccountWorkbench(
                     currentIntent() && !signal.aborted
                       ? request?.prefill
                       : undefined,
+                  ...(options.restoreOnly && {
+                    onCreationClaimed(threadId) {
+                      restoredThreadId = threadId;
+                    },
+                  }),
                   onBlankReuseClaimed(threadId, ownDraft) {
                     reclaimedBlank = threadId;
                     restoringOwnedDraft = ownDraft === true;
                   },
                   blankReuseReady: () => scheduleReady,
                   waitForBlankReuse,
-                  ...(source === 'user' &&
-                    !options.restoreOnly &&
-                    !admission && {
-                      onFreshNativeDraft(root, adopt) {
-                        freshDraft = { root, adopt };
-                      },
-                    }),
+                  ...((options.restoreOnly ||
+                    (source === 'user' && !admission)) && {
+                    onDraftViewLease(root, adopt, kind) {
+                      draftViewLease = { root, adopt, kind };
+                    },
+                  }),
                   readNativeDraftCatalog(draft) {
                     const { sessionId } = draft.session;
                     const workspaces = native.workspaces.list.getSnapshot();

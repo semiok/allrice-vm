@@ -279,6 +279,7 @@ declare global {
     __a6Applied: boolean;
     __a6DelayClose?: Promise<void>;
     __a6ReleaseBlankPublication?: () => void;
+    __a6PublicationAborts?: number;
     __a6PeakSockets: number;
     __a6Creation?: {
       count: number;
@@ -2716,6 +2717,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'old-version-withdrawal'
           | 'early-native-send'
           | 'early-native-history'
+          | 'early-native-publication-retry'
+          | 'early-native-publication-reload'
           | 'employee'
           | 'login',
       ) =>
@@ -8039,37 +8042,55 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
               );
             }
-            if (scenario === 'early-native-history') {
-              await page.addInitScript(() => {
-                const put = IDBObjectStore.prototype.put;
-                IDBObjectStore.prototype.put = function (
-                  this: IDBObjectStore,
-                  value,
-                  key,
-                ) {
-                  const write = put.call(this, value, key);
-                  const first = Array.isArray(value) ? value[0] : undefined;
-                  const transaction = this.transaction;
-                  const complete = transaction.oncomplete;
-                  if (
-                    transaction.db.name === 'allrice-account-new' &&
-                    this.name === 'intents' &&
-                    first?.phase === 'empty' &&
-                    first.published === true &&
-                    first.viewOwners?.length === 1 &&
-                    complete &&
-                    !window.__a6ReleaseBlankPublication
+            const retryPublication =
+              scenario === 'early-native-publication-retry';
+            const reloadPublication =
+              scenario === 'early-native-publication-reload';
+            if (
+              scenario === 'early-native-history' ||
+              retryPublication ||
+              reloadPublication
+            ) {
+              await page.addInitScript(
+                (abortBudget) => {
+                  const put = IDBObjectStore.prototype.put;
+                  IDBObjectStore.prototype.put = function (
+                    this: IDBObjectStore,
+                    value,
+                    key,
                   ) {
-                    transaction.oncomplete = (event) => {
-                      window.__a6ReleaseBlankPublication = () => {
-                        window.__a6ReleaseBlankPublication = () => {};
-                        complete.call(transaction, event);
+                    const write = put.call(this, value, key);
+                    const first = Array.isArray(value) ? value[0] : undefined;
+                    const transaction = this.transaction;
+                    const complete = transaction.oncomplete;
+                    if (
+                      transaction.db.name === 'allrice-account-new' &&
+                      this.name === 'intents' &&
+                      (first?.phase === 'empty' || first?.phase === 'draft') &&
+                      first.published === true &&
+                      first.viewOwners?.length === 1 &&
+                      complete &&
+                      !window.__a6ReleaseBlankPublication
+                    ) {
+                      const failures = window.__a6PublicationAborts ?? 0;
+                      if (failures < abortBudget) {
+                        window.__a6PublicationAborts = failures + 1;
+                        transaction.abort();
+                        return write;
+                      }
+                      if (abortBudget) return write;
+                      transaction.oncomplete = (event) => {
+                        window.__a6ReleaseBlankPublication = () => {
+                          window.__a6ReleaseBlankPublication = () => {};
+                          complete.call(transaction, event);
+                        };
                       };
-                    };
-                  }
-                  return write;
-                };
-              });
+                    }
+                    return write;
+                  };
+                },
+                retryPublication ? 2 : reloadPublication ? 1 : 0,
+              );
             }
             await page.goto(origin + '/');
             await waitForFocusedRoot(initial);
@@ -8448,9 +8469,154 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await waitForFocusedRoot(root);
               await editor(root).waitFor();
             };
+            const rawDraftPrompt = (nativeSessionId: string) =>
+              page.evaluate(async (sessionId) => {
+                const transport = (
+                  window as Window & {
+                    __DSH_TRANSPORT__?: {
+                      fetch(
+                        input: string,
+                        options: RequestInit,
+                      ): Promise<Response>;
+                    };
+                  }
+                ).__DSH_TRANSPORT__;
+                if (!transport) throw Error('Missing account transport');
+                const response = await transport.fetch('api/session/prompt', {
+                  method: 'POST',
+                  body: JSON.stringify({
+                    type: 'client-request',
+                    method: 'session/prompt',
+                    rpcId: crypto.randomUUID(),
+                    payload: {
+                      args: {
+                        request: {
+                          sessionId,
+                          requestId: crypto.randomUUID(),
+                          mode: 'queue',
+                          content: [
+                            {
+                              type: 'text',
+                              text: '首发门禁期间的直接调用',
+                            },
+                          ],
+                        },
+                      },
+                    },
+                  }),
+                });
+                return response.status;
+              }, nativeSessionId);
+            if (reloadPublication) {
+              const root = await newVisible('产品策划');
+              await page.waitForFunction(
+                () => window.__a6PublicationAborts === 1,
+              );
+              const message = '存储回执中止后用于恢复的草稿';
+              await input(root, message);
+              expect(
+                await page.evaluate(
+                  () => history.state?.allriceOpenedDraft?.threadId,
+                ),
+              ).toBe(root.threadId);
+
+              const selectUrl = origin + '/api/v1/d-entry/account/select';
+              const queueUrl = '**/api/v1/me/native-task-queue?*';
+              const queueRead = Promise.withResolvers<void>();
+              const allowQueue = Promise.withResolvers<void>();
+              const holdQueue = async (route: Route) => {
+                const params = new URL(route.request().url()).searchParams;
+                if (
+                  route.request().method() === 'GET' &&
+                  params.get('threadId') === root.threadId &&
+                  !params.has('requestId')
+                ) {
+                  queueRead.resolve();
+                  await allowQueue.promise;
+                }
+                await route.fallback();
+              };
+              const restored: { threadId?: string; operationId?: string }[] =
+                [];
+              const restore = async (route: Route) => {
+                const { operationId, selection } = route
+                  .request()
+                  .postDataJSON();
+                restored.push({ threadId: selection.threadId, operationId });
+                if (restored.length === 1)
+                  await route.fulfill({
+                    status: 503,
+                    json: { error: 'Retry the exact draft' },
+                  });
+                else await route.fallback();
+              };
+              await page.route(selectUrl, restore);
+              await page.route(queueUrl, holdQueue);
+              try {
+                const reopened = page.waitForNavigation({
+                  waitUntil: 'domcontentloaded',
+                });
+                await page.evaluate((threadId) => {
+                  const workbench = window.__ALLRICE_ACCOUNT_WORKBENCH__!;
+                  const bound = workbench
+                    .getDirectory()
+                    ?.roots.find(({ target }) => target.threadId === threadId);
+                  if (!bound) throw Error('Missing authorized draft to renew');
+                  workbench.replaceNativeDocument!(bound.target);
+                }, root.threadId);
+                await reopened;
+                const retry = page.getByRole('button', {
+                  name: '重试',
+                  exact: true,
+                });
+                await retry.click();
+                await page.waitForFunction(
+                  () => window.__a6PublicationAborts === 1,
+                );
+                expect(await editor(root).count()).toBe(0);
+                await retry.click();
+                await waitForFocusedRoot(root);
+                await expect
+                  .poll(() => editor(root).textContent())
+                  .toContain(message);
+                await attachment().waitFor();
+                await waitForAccountFixture(
+                  'recovered draft task queue read',
+                  queueRead.promise,
+                  7_000,
+                );
+                expect(
+                  await page.evaluate(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ).openState,
+                    root,
+                  ),
+                ).toBe('open');
+                expect(await rawDraftPrompt(root.nativeSessionId)).toBe(409);
+                expect(
+                  await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
+                ).toEqual([]);
+                expect(explicitCreates).toHaveLength(1);
+                expect(restored).toEqual(
+                  Array.from({ length: 3 }, () => ({
+                    threadId: root.threadId,
+                    operationId: undefined,
+                  })),
+                );
+              } finally {
+                allowQueue.resolve();
+                await page.unroute(queueUrl, holdQueue);
+                await page.unroute(selectUrl, restore);
+              }
+              return;
+            }
             if (
               scenario === 'early-native-send' ||
-              scenario === 'early-native-history'
+              scenario === 'early-native-history' ||
+              retryPublication
             ) {
               const history =
                 scenario === 'early-native-history'
@@ -8582,11 +8748,25 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   reading.promise,
                   7_000,
                 );
-                const message = history
-                  ? '历史首帧尚未到达时输入的原始首发'
-                  : '队列首次读取期间的原生首发';
-                const input = editor(root);
-                await input.fill(message);
+                const message = retryPublication
+                  ? '存储失败后保留的原始首发'
+                  : history
+                    ? '历史首帧尚未到达时输入的原始首发'
+                    : '队列首次读取期间的原生首发';
+                const composerInput = editor(root);
+                if (retryPublication) {
+                  await page.waitForFunction(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6PublicationAborts === 1 &&
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ).openState === 'open',
+                    root,
+                  );
+                  await input(root, message);
+                  ready.resolve();
+                } else await composerInput.fill(message);
                 const submission = await page.evaluateHandle(
                   (id) => window.__a6Observed?.observeDraftSubmission(id),
                   root.nativeSessionId,
@@ -8605,8 +8785,28 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   },
                   () => {},
                 );
-                if (history) {
-                  await input.press('Enter');
+                const sendButton = nativeConversation(page).getByRole(
+                  'button',
+                  {
+                    name: '发送消息',
+                    exact: true,
+                  },
+                );
+                if (retryPublication) {
+                  await sendButton.click();
+                  await page.waitForFunction(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6PublicationAborts === 2 &&
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ).draft?.phase === 'plain',
+                    root,
+                  );
+                  expect(await composerInput.textContent()).toContain(message);
+                  expect(await attachment().isVisible()).toBe(true);
+                } else if (history) {
+                  await composerInput.press('Enter');
                   await page.waitForFunction(
                     ({ threadId, nativeSessionId }) =>
                       window.__a6Observed?.inspectSidebar(
@@ -8617,51 +8817,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                   // DSH freezes the editor while the original send waits.
                   expect(await composer(root).textContent()).toContain(message);
-                  const rawSend = await page.evaluate(async (sessionId) => {
-                    const transport = (
-                      window as Window & {
-                        __DSH_TRANSPORT__?: {
-                          fetch(
-                            input: string,
-                            options: RequestInit,
-                          ): Promise<Response>;
-                        };
-                      }
-                    ).__DSH_TRANSPORT__;
-                    if (!transport) throw Error('Missing account transport');
-                    const response = await transport.fetch(
-                      'api/session/prompt',
-                      {
-                        method: 'POST',
-                        body: JSON.stringify({
-                          type: 'client-request',
-                          method: 'session/prompt',
-                          rpcId: crypto.randomUUID(),
-                          payload: {
-                            args: {
-                              request: {
-                                sessionId,
-                                requestId: crypto.randomUUID(),
-                                mode: 'queue',
-                                content: [
-                                  {
-                                    type: 'text',
-                                    text: '历史加载期间的直接调用',
-                                  },
-                                ],
-                              },
-                            },
-                          },
-                        }),
-                      },
-                    );
-                    return response.status;
-                  }, root.nativeSessionId);
-                  expect(rawSend).toBe(409);
+                  expect(await rawDraftPrompt(root.nativeSessionId)).toBe(409);
                 } else {
-                  await nativeConversation(page)
-                    .getByRole('button', { name: '发送消息', exact: true })
-                    .click();
+                  await sendButton.click();
                 }
                 expect(
                   await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
@@ -8669,6 +8827,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 expect(await sessionRow(root.threadId).count()).toBe(0);
                 expect(executions).toBe(0);
                 expect(dispatched).toBe(false);
+                if (retryPublication) await sendButton.click();
                 history?.resume.resolve();
                 ready.resolve();
                 if (history) {
@@ -8682,6 +8841,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   );
                   expect(executions).toBe(0);
                   expect(dispatched).toBe(false);
+                  expect(await rawDraftPrompt(root.nativeSessionId)).toBe(409);
                   await page.evaluate(() =>
                     window.__a6ReleaseBlankPublication?.(),
                   );
@@ -8732,6 +8892,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 expect(task.threadId).toBe(root.threadId);
                 expect(task.requestId).toBe(request.requestId);
+                if (retryPublication)
+                  expect(request.content).toContainEqual(
+                    expect.objectContaining({ type: 'file' }),
+                  );
                 expect(executions).toBe(1);
               } finally {
                 heldDraftHistory = undefined;
@@ -18734,6 +18898,14 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'early-native-history',
         'focuses a new native draft while history is held and gates its first prompt',
+      ],
+      [
+        'early-native-publication-retry',
+        'retries the same draft after publication aborts and retains its original attachment',
+      ],
+      [
+        'early-native-publication-reload',
+        'restores the exact native draft after publication aborts before reload',
       ],
     ] as const) {
       it(name, { timeout: 120_000 }, runAccountFixture(scenario));

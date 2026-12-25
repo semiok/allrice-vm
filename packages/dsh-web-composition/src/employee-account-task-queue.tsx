@@ -178,7 +178,7 @@ function waitForFreshDraftHistory(
     const offHistory = session.subscribe(check);
     const offSelection = selection.subscribe(check);
     signal.addEventListener('abort', check, { once: true });
-    void history.publication.then((ready) => {
+    void history.confirmPublication().then((ready) => {
       published = ready;
       check();
     });
@@ -315,6 +315,7 @@ export function bindCancelledQueuedPromptConvergence(
         ]);
         if (
           !history ||
+          !history.current() ||
           history.binding.session !== session ||
           !(await waitForFreshDraftHistory(
             history,

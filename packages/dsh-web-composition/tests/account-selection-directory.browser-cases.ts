@@ -2058,6 +2058,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       async (sidebarState) => {
         const { page, bootstrap, first, next, calls, interceptSelect } =
           await open();
+        page.setDefaultTimeout(7_000);
         const allowSelection = Promise.withResolvers<void>();
         const allowDirectory = Promise.withResolvers<void>();
         let directoryReads = 0;
@@ -2084,11 +2085,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             });
           });
           const sidebar = page.locator('#chat-sidebar');
+          const drawer = sidebar.and(page.locator('[aria-modal="true"]'));
+          const hiddenDrawer = sidebar.and(
+            page.locator('[data-mobile-hidden]:not([aria-modal])'),
+          );
           const expand = page.getByRole('button', {
             name: '展开侧边栏',
             exact: true,
           });
-          if (await expand.isVisible()) await expand.click();
+          await drawer.or(hiddenDrawer).waitFor({ state: 'attached' });
+          if (await hiddenDrawer.count()) await expand.click();
+          await drawer.waitFor();
           const colleague = sidebar.getByRole('region', {
             name: name.b,
             exact: true,
@@ -2097,17 +2104,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await sidebar
             .getByRole('button', { name: '自动化任务', exact: true })
             .click();
+          await hiddenDrawer.waitFor({ state: 'attached' });
           await expect.poll(() => directoryReads).toBeGreaterThan(0);
           const tasks = page.getByTestId('task-manager-page');
           const create = tasks
             .getByRole('button', { name: /^新建(?:任务)?$/ })
             .first();
-          const reading = tasks
-            .getByRole('button', { name: '正在读取员工…' })
-            .first();
+          // The open drawer can obscure the manager. Verify the pending label
+          // in the DOM so its cancellation is independent of accessibility.
+          const reading = tasks.locator('button', {
+            hasText: /^正在读取员工…$/,
+          });
           await create.click();
-          await reading.waitFor();
+          await reading.first().waitFor();
           await expand.click();
+          await drawer.waitFor();
           await colleague
             .getByRole('treeitem')
             .filter({ hasText: title.b })
@@ -2115,30 +2126,28 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await expect
             .poll(() => calls.at(-1)?.threadId)
             .toBe(next.root.threadId);
-          await sidebar.getByRole('button', { name: '收起侧边栏' }).click();
-          if (sidebarState === 'reopened') await expand.click();
+          await drawer.getByRole('button', { name: '收起侧边栏' }).click();
+          await hiddenDrawer.waitFor({ state: 'attached' });
+          if (sidebarState === 'reopened') {
+            await expand.click();
+            await drawer.waitFor();
+          }
           allowDirectory.resolve();
-          await reading.waitFor({ state: 'detached' });
+          await expect.poll(() => reading.count()).toBe(0);
           expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
           expect(
-            await page.getByRole('dialog', { name: '选择员工' }).count(),
+            await page
+              .getByRole('dialog', { name: '选择员工', includeHidden: true })
+              .count(),
           ).toBe(0);
           allowSelection.resolve();
           await expect
             .poll(() => page.evaluate(() => window.__f0.selection().thread))
             .toBe(next.root.threadId);
           if (sidebarState === 'reopened') {
-            await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
+            await drawer.getByRole('button', { name: '收起侧边栏' }).waitFor();
           } else {
-            await expect
-              .poll(() =>
-                sidebar.evaluate(
-                  (node) =>
-                    node.hasAttribute('data-mobile-hidden') &&
-                    node.getAttribute('aria-modal') === null,
-                ),
-              )
-              .toBe(true);
+            await hiddenDrawer.waitFor({ state: 'attached' });
             await sidebar
               .getByRole('button', { name: '收起侧边栏' })
               .waitFor({ state: 'hidden' });

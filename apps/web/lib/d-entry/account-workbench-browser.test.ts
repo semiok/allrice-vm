@@ -96,7 +96,7 @@ function deferred<T>() {
 }
 
 let blockDeferredWrites = false;
-let heldDraftCommit: (() => Promise<void>) | undefined;
+let heldDraftCommit: ((abort: () => void) => Promise<void>) | undefined;
 
 beforeEach(() => {
   // Auth broadcast tests install a channel they own. Node's channel can
@@ -191,7 +191,8 @@ beforeEach(() => {
           read();
         }
         if (aborted) return;
-        if (writes.length && heldDraftCommit) await heldDraftCommit();
+        if (writes.length && heldDraftCommit)
+          await heldDraftCommit(() => transaction.abort());
         if (aborted) return;
         for (const write of writes) write();
         transaction.oncomplete?.();
@@ -1910,34 +1911,60 @@ describe('account workbench browser focus', () => {
       readback: true,
       awaitingFirstPrompt: true,
       duringLease: false,
+      fresh: undefined,
     },
     {
       outcome: 'exact readback confirms the first prompt',
       readback: true,
       awaitingFirstPrompt: false,
       duringLease: false,
+      fresh: undefined,
     },
     {
       outcome: 'the directory advances while recording the new draft lease',
       readback: true,
       awaitingFirstPrompt: true,
       duringLease: true,
+      fresh: undefined,
     },
     {
       outcome: 'lease-time readback reports the new draft unavailable',
       readback: true,
       awaitingFirstPrompt: true,
       duringLease: true,
+      fresh: undefined,
     },
     {
       outcome: 'a task update confirms the prompt before creation finishes',
       readback: false,
       awaitingFirstPrompt: false,
       duringLease: false,
+      fresh: undefined,
+    },
+    {
+      outcome: 'publication aborts and the current draft retries',
+      readback: false,
+      awaitingFirstPrompt: true,
+      duringLease: false,
+      fresh: 'retry',
+    },
+    {
+      outcome: 'the view releases its lease while publication is pending',
+      readback: false,
+      awaitingFirstPrompt: true,
+      duringLease: false,
+      fresh: 'released',
+    },
+    {
+      outcome: 'the directory revokes a root while publication is pending',
+      readback: false,
+      awaitingFirstPrompt: true,
+      duringLease: false,
+      fresh: 'withdrawn',
     },
   ])(
     'reconciles the native draft when $outcome',
-    async ({ outcome, readback, awaitingFirstPrompt, duringLease }) => {
+    async ({ outcome, readback, awaitingFirstPrompt, duringLease, fresh }) => {
       const unavailable =
         outcome === 'lease-time readback reports the new draft unavailable';
       const f = fixture();
@@ -1967,6 +1994,16 @@ describe('account workbench browser focus', () => {
         },
       };
       let confirmed: AccountBootstrap['directory'] | undefined;
+      const writing = deferred<void>();
+      const releaseWrite = deferred<void>();
+      const ownView = new AbortController();
+      let confirmPublication: (() => Promise<boolean>) | undefined;
+      const onDraftViewLease: NonNullable<
+        Parameters<typeof f.workbench.openThread>[1]['onDraftViewLease']
+      > = (root, adopt) => {
+        const view = AbortSignal.any([ownView.signal, root.signal]);
+        confirmPublication = adopt(view, () => !view.aborted);
+      };
       vi.stubGlobal('fetch', (url: string, init: RequestInit) => {
         if (!url.endsWith('/select')) return original(url, init);
         const request = JSON.parse(String(init.body));
@@ -2029,6 +2066,14 @@ describe('account workbench browser focus', () => {
             revision: 4,
             workspace: confirmedWorkspace,
           };
+        } else if (fresh) {
+          confirmed = directory;
+          heldDraftCommit = async (abort) => {
+            heldDraftCommit = undefined;
+            writing.resolve();
+            await releaseWrite.promise;
+            if (fresh === 'retry') abort();
+          };
         } else {
           f.publishMux(socket, f.connectionId, {
             ...directory,
@@ -2053,6 +2098,7 @@ describe('account workbench browser focus', () => {
             draft: true,
             signal: navigation.signal,
             readNativeDraftCatalog,
+            ...(fresh && { onDraftViewLease }),
           },
         );
         if (unavailable) {
@@ -2120,7 +2166,78 @@ describe('account workbench browser focus', () => {
             nativeDraft,
           );
         else expect(readNativeDraftCatalog).not.toHaveBeenCalled();
+        if (fresh) {
+          await writing.promise;
+          assert(confirmPublication);
+          const target = { ...f.next, threadId };
+          await f.workbench.onSelectionCommitted!(target, false);
+          navigation.abort();
+          const first = confirmPublication();
+          const directPrompt = () =>
+            f.transport.fetch('api/session/prompt', {
+              method: 'POST',
+              body: rpcEnvelope('session/prompt', crypto.randomUUID(), {
+                request: {
+                  sessionId: nativeSessionId,
+                  requestId: crypto.randomUUID(),
+                },
+              }),
+            });
+          await expect(directPrompt()).resolves.toMatchObject({ status: 409 });
+          if (fresh === 'released') ownView.abort();
+          else if (fresh === 'withdrawn') {
+            assert(confirmed);
+            f.publishMux(socket, f.connectionId, {
+              ...confirmed,
+              revision: 3,
+              roots: [f.first],
+              workspace: {
+                ...confirmed.workspace,
+                sessions: [confirmed.workspace.sessions[0]!],
+              },
+            });
+          }
+          releaseWrite.resolve();
+          if (fresh === 'retry') {
+            await expect(first).resolves.toBe(false);
+            await expect(confirmPublication()).resolves.toBe(true);
+            await expect(confirmPublication()).resolves.toBe(true);
+          } else {
+            await first;
+            await expect(confirmPublication()).resolves.toBe(false);
+            await expect(directPrompt()).resolves.toMatchObject({
+              status: 409,
+            });
+          }
+          expect(select).toHaveBeenCalledTimes(1);
+          const scope = JSON.stringify([
+            f.workbench.loginSessionId,
+            f.next.personId,
+            f.next.organizationId,
+            workspaceId,
+            employeeInstanceId,
+            'draft-first-prompt',
+          ]);
+          const storage = await openAccountIntentDatabase();
+          const saved = storage
+            .transaction(accountIntentStore)
+            .objectStore(accountIntentStore)
+            .get('allrice:account-new:' + scope);
+          const intents = await new Promise<unknown>((resolve) => {
+            saved.onsuccess = () => resolve(saved.result);
+          });
+          storage.close();
+          expect(intents).toEqual([
+            expect.objectContaining({
+              id: threadId,
+              published: true,
+              viewOwners: fresh === 'retry' ? [expect.any(Object)] : [],
+            }),
+          ]);
+        }
       } finally {
+        releaseWrite.resolve();
+        ownView.abort();
         navigation.abort();
         f.cancel();
       }
@@ -9241,6 +9358,78 @@ it('claims a confirmed empty root across anchors only after the other view relea
   expect(await b.claim(scope, 'new', false, signal, (id) => id === old)).toBe(
     old,
   );
+});
+
+it('reclaims only the original unpublished draft after the owning document closes', async () => {
+  const held = new Set<string>();
+  vi.stubGlobal('navigator', {
+    locks: {
+      async request(
+        key: string,
+        _options: unknown,
+        use: (lock: { name: string } | null) => Promise<void> | void,
+      ) {
+        if (held.has(key)) return use(null);
+        held.add(key);
+        try {
+          await use({ name: key });
+        } finally {
+          held.delete(key);
+        }
+      },
+    },
+  });
+  const author = new AbortController();
+  const recovering = new AbortController();
+  const scope = crypto.randomUUID();
+  const employeeVersionId = crypto.randomUUID();
+  const originalLease = crypto.randomUUID();
+  const renewedLease = crypto.randomUUID();
+  const initial = createAccountBlankIntents(false, author.signal);
+  const restored = createAccountBlankIntents(false, recovering.signal);
+  try {
+    const id = await initial.claim(
+      scope,
+      'history',
+      false,
+      author.signal,
+      () => true,
+      undefined,
+      originalLease,
+      { employeeVersionId },
+    );
+    assert(id && id !== 'checking');
+    const recover = (preferred: string) =>
+      restored.claim(
+        scope,
+        'history',
+        false,
+        recovering.signal,
+        () => true,
+        undefined,
+        renewedLease,
+        { employeeVersionId, restoreOnly: true, preferred },
+      );
+    expect(await recover(id)).toBeUndefined();
+    author.abort();
+    await vi.waitFor(() => expect(held.size).toBe(1));
+    expect(await recover(crypto.randomUUID())).toBeUndefined();
+    expect(await recover(id)).toBe(id);
+    const saved = await restored.readIntent(scope, id, recovering.signal);
+    expect(saved?.published).toBeUndefined();
+    expect(saved?.viewOwners).toEqual([
+      { lease: renewedLease, writer: expect.any(String) },
+    ]);
+    await expect(
+      restored.confirmPublication(scope, id, originalLease, recovering.signal),
+    ).resolves.toBe(false);
+    await expect(
+      restored.confirmPublication(scope, id, renewedLease, recovering.signal),
+    ).resolves.toBe(true);
+  } finally {
+    author.abort();
+    recovering.abort();
+  }
 });
 
 it('keeps the lost creation UUID shareable only before its view is published', async () => {
