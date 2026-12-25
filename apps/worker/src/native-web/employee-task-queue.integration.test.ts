@@ -3266,6 +3266,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       active: AbortSignal,
     ) => Promise<void>,
     concurrent: (active: AbortSignal) => Promise<unknown>,
+    contentionMs = 2_200,
   ) {
     caller.throwIfAborted();
     const entered = deferred();
@@ -3287,8 +3288,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       active.throwIfAborted();
       // The Guest stays blocked until the peer writes and lock checks complete.
-      // This contention window must fit the production cold preference deadline.
-      const timeout = AbortSignal.timeout(2_200);
+      const timeout = AbortSignal.timeout(contentionMs);
       peer = concurrent(active);
       try {
         await waitForPromptFact(
@@ -18370,10 +18370,13 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         await openGate();
         await verifyScheduledWriters(active);
       }),
-    35_000,
+    45_000,
   );
 
   async function verifyScheduledWriters(caller: AbortSignal) {
+    // The Guest catalog read has a 5 s deadline. Leave time for its
+    // reply after the peers commit and the test resumes the Guest.
+    const scheduledContentionMs = 4_200;
     const { db } = isolated;
     const poolSize = 4;
     const accounts = [];
@@ -18766,6 +18769,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             await provePoolFree(checking);
             await write(checking);
           },
+          scheduledContentionMs,
         ),
       );
       expect(writeSchedule).toHaveBeenCalledOnce();
@@ -18838,6 +18842,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
+          scheduledContentionMs,
         ),
       );
       slow.waitForCatalog(undefined);
@@ -18870,6 +18875,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
+          scheduledContentionMs,
         ),
       );
       slow.waitForInspect(undefined);
@@ -18903,6 +18909,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             await assertZeroPgLocksAndIdleTx(checking);
             await write(checking);
           },
+          scheduledContentionMs,
         ),
       );
       slow.waitForFirstWrite(undefined);
@@ -19509,6 +19516,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
               });
               await write(checking);
             },
+            scheduledContentionMs,
           ),
         );
         scaleWaitCatalog = undefined;
