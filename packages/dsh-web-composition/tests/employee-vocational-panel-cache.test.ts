@@ -1,4 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest';
+import type { Context } from '@deepseek-ai/cordis';
 import {
   MATERIALS_SCIENCE_PACK_ID,
   materialsSciencePackRelease,
@@ -7,7 +8,10 @@ import {
   createWorkbenchQueryDocument,
   type WorkbenchQueryScope,
 } from '@allrice/ui/workbench';
-import type { EmployeeWorkbenchQueryHub } from '../src/employee-account-workbench';
+import type {
+  EmployeeAccountWorkbenchPort,
+  EmployeeWorkbenchQueryHub,
+} from '../src/employee-account-workbench';
 import {
   bindSciencePackQueryHub,
   industryPackChangedEvent,
@@ -274,6 +278,124 @@ it('publishes roster invalidation and prevents a pending MCP read from restoring
   oldRoster.resolve(['employee']);
   await retired;
   expect(cache.get(scope, resource, variant)).toBe(current);
+});
+
+it('refreshes only MCP employee names when the workbench reports a rename', async () => {
+  const { bindEmployeeVocationalSkills } =
+    await import('../src/employee-vocational-skills');
+  vi.stubGlobal('window', new EventTarget());
+  let name = 'Before';
+  let notifyDirectory = () => {};
+  const workbench = {
+    principal: {
+      organizationId: scope.organizationId,
+      personId: scope.personId,
+      vmId: 'vm',
+    },
+    initial: scope,
+    signal,
+    loginSessionId: scope.loginSessionId,
+    getDirectory: () => ({
+      roots: [],
+      workspace: {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        viewerId: scope.personId,
+        loginSessionId: scope.loginSessionId,
+        employees: [
+          {
+            id: 'assignment',
+            instanceId: scope.employeeInstanceId,
+            employeeId: 'definition',
+            isDefault: false,
+            currentVersion: { id: 'same-version', manifest: { name } },
+            versions: [],
+          },
+        ],
+        sessions: [],
+        sessionModels: [],
+        employeeProfiles: [],
+        canAdminister: false,
+      },
+    }),
+    subscribeDirectory(listener: () => void) {
+      notifyDirectory = listener;
+      return () => {};
+    },
+  } satisfies Pick<
+    EmployeeAccountWorkbenchPort,
+    | 'principal'
+    | 'initial'
+    | 'signal'
+    | 'loginSessionId'
+    | 'getDirectory'
+    | 'subscribeDirectory'
+  >;
+  const ctx = { slots: { inject: () => () => {} } } as unknown as Context;
+  const invalidation = vi.spyOn(VocationalPanelCache.prototype, 'invalidate');
+  const unbind = bindEmployeeVocationalSkills(
+    ctx,
+    workbench as EmployeeAccountWorkbenchPort,
+    {
+      getSnapshot: () => null,
+      subscribe: () => () => {},
+    },
+  );
+  try {
+    name = 'First rename';
+    notifyDirectory();
+    expect(invalidation).toHaveBeenCalledExactlyOnceWith('mcp-employees');
+    const cache = invalidation.mock.contexts[0] as VocationalPanelCache;
+    const variant = 'notion';
+    const readDirectory = vi.fn(async () => ['notion']);
+    const directory = await cache.load(
+      scope,
+      'mcp-services',
+      signal,
+      readDirectory,
+    );
+    const row = (displayName: string) => ({
+      employeeInstanceId: scope.employeeInstanceId,
+      displayName,
+    });
+    const staleName = row(name);
+    await cache.load(scope, 'mcp-employees', signal, async () => staleName, {
+      variant,
+    });
+    const pending = Promise.withResolvers<typeof staleName>();
+    const started = Promise.withResolvers<void>();
+    const retired = expect(
+      cache.load(
+        scope,
+        'mcp-employees',
+        signal,
+        () => {
+          started.resolve();
+          return pending.promise;
+        },
+        { variant, revalidate: true },
+      ),
+    ).rejects.toMatchObject({ name: 'AbortError' });
+    await started.promise;
+
+    name = 'Second rename';
+    notifyDirectory();
+    expect(cache.get(scope, 'mcp-employees', variant)).toBeUndefined();
+    const current = row(name);
+    await cache.load(scope, 'mcp-employees', signal, async () => current, {
+      variant,
+    });
+    pending.resolve(staleName);
+    await retired;
+    expect(await cache.load(scope, 'mcp-services', signal, readDirectory)).toBe(
+      directory,
+    );
+    expect(readDirectory).toHaveBeenCalledOnce();
+    expect(cache.get(scope, 'mcp-employees', variant)).toBe(current);
+  } finally {
+    unbind();
+    invalidation.mockRestore();
+  }
 });
 
 it('fences a PUT across a same-workspace directory reset until its outcome can be read', async () => {

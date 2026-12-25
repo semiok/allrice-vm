@@ -8,7 +8,9 @@
 }
 .root[data-collapsed] {
   /* The native rail already supplies its horizontal inset. */
+  padding-inline: 0;
   scrollbar-gutter: auto;
+  scrollbar-width: none;
 }
 .group {
   margin-block-end: var(--ar-space-1);
@@ -66,6 +68,10 @@
   text-align: start;
   font: inherit;
   cursor: pointer;
+}
+
+.employeeCard .employeeToggle::before {
+  content: none;
 }
 
 .employeeCard[draggable='true'] .employeeToggle {
@@ -141,19 +147,10 @@
   pointer-events: auto;
 }
 
-.actions .action {
-  width: 24px;
-  color: var(--dsw-alias-label-secondary);
-}
-
 @media (hover: none) {
   .actions {
     opacity: 1;
     pointer-events: auto;
-  }
-
-  .actions .action {
-    width: 40px;
   }
 
   .employeeCard:has(.actions > *) .employeeToggle {
@@ -221,12 +218,13 @@
   position: relative;
   margin-bottom: 12px;
 }
-.avatar {
+.avatar.avatar {
   display: grid;
   place-items: center;
   box-sizing: border-box;
-  width: 32px;
+  inline-size: 32px;
   margin-inline: auto;
+  padding-inline: 0;
   border: 0;
   border-radius: 50%;
   background: transparent;

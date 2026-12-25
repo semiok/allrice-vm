@@ -58,20 +58,6 @@
   padding: 0;
   background: var(--dsw-alias-bg-base);
   box-shadow: none;
-  animation: mobile-sidebar-in 240ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-
-@keyframes mobile-sidebar-in {
-  from {
-    opacity: 0;
-    transform: translateX(-16px);
-  }
-}
-
-@media (prefers-reduced-motion: reduce) {
-  .sidebarOverlay .sidebar.mobilePage {
-    animation: none;
-  }
 }
 
 @media (max-width: 760px) {

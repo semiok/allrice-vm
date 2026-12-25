@@ -278,6 +278,35 @@
   inline-size: 28px;
 }
 
+/* Compact secondary actions sit within a hovered sidebar row. */
+.iconButton[data-size='sidebar-action'] {
+  --ar-workbench-height: var(--ar-space-6);
+  inline-size: var(--ar-workbench-height);
+  min-inline-size: var(--ar-workbench-height);
+  block-size: var(--ar-workbench-height);
+  border-radius: calc(var(--dsw-radius-sm) - var(--dsw-focus-ring-width));
+  color: var(--dsw-alias-label-secondary);
+}
+
+.iconButton[data-size='sidebar-action']::before {
+  content: none;
+}
+
+.iconButton[data-size='sidebar-action']:is(
+    :hover,
+    :focus-visible,
+    [aria-expanded='true']
+  ):not([data-disabled]) {
+  background: var(--dsw-alias-interactive-bg-active);
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: none) {
+  .iconButton[data-size='sidebar-action'] {
+    --ar-workbench-height: var(--ar-space-10);
+  }
+}
+
 .iconButton[data-shape='circle'] {
   --ar-workbench-height: 36px;
   --ar-workbench-fill: var(--dsw-alias-bg-base);

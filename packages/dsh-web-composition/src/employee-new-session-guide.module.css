@@ -71,17 +71,6 @@
   text-align: center;
 }
 
-.workspaceStartAnchor {
-  position: relative;
-}
-
-.workspaceStarting {
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-  pointer-events: auto;
-}
-
 @property --allrice-guide-fade-top {
   syntax: '<length>';
   inherits: false;

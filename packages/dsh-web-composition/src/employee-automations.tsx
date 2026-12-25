@@ -24,6 +24,7 @@ import {
   IconButton,
 } from '@allrice/ui/workbench';
 import {
+  IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
@@ -43,6 +44,8 @@ import {
   useEmployeeDialogLayer,
 } from '../../../apps/web/app/chatflow/employee-dialog-keyboard';
 import styles from './employee-automations.module.css';
+import catalogCss from './employee-vocational-catalog.module.css';
+import mobileCss from './employee-mobile-shell.module.css';
 
 type Employee = { id: string; name: string; workspaceId: string };
 type Navigation = {
@@ -166,6 +169,7 @@ function wrapSchedule(
   navigation: Navigation,
   manager: boolean,
   beginNavigation: () => AbortSignal,
+  toggleSidebar: () => void,
 ) {
   return function EmployeeSchedule(input: object) {
     const props = input as NativeProps;
@@ -540,7 +544,27 @@ function wrapSchedule(
     return (
       <>
         {manager ? (
-          <div className={styles.panel} ref={container}>
+          <div
+            className={styles.panel}
+            ref={container}
+            data-allrice-automation-manager
+          >
+            <div
+              className={`${catalogCss.back} ${mobileCss.automationToolbar}`}
+            >
+              <Button
+                variant="outline"
+                className={catalogCss.backButton}
+                startIcon={<IconChevronLeftOutlineRegular size={16} />}
+                aria-label="展开侧边栏"
+                onClick={(event) => {
+                  event.currentTarget.focus({ preventScroll: true });
+                  toggleSidebar();
+                }}
+              >
+                展开侧边栏
+              </Button>
+            </div>
             {offline?.length || oversized?.length || failure ? (
               <div className={styles.noticeColumn}>
                 <div className={styles.notice} role="status">
@@ -881,6 +905,7 @@ export function bindEmployeeAutomations(ctx: Context, navigation: Navigation) {
               navigation,
               name === 'main',
               () => scope.layout.beginNavigation(),
+              () => scope.layout.toggleSidebar(),
             );
             dispose = scope.slots.register(
               {
