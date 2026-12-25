@@ -19,7 +19,10 @@ import {
 } from './tenant-management-scope.ts';
 import { createMcpStore } from './mcp-connections.ts';
 import { mcpEmployeeEligibility } from './mcp-employee-eligibility.ts';
-import { installedMcpEndpoint } from './mcp-installation.ts';
+import {
+  installedMcpEndpoint,
+  mcpDeploymentAllows,
+} from './mcp-installation.ts';
 
 export { mcpEmployeeEligibility } from './mcp-employee-eligibility.ts';
 
@@ -122,7 +125,8 @@ export function createEmployeeMcpBindingStore(
         const bindings = await tx<
           Binding[]
         >`select b.* from allrice_employee_mcp_bindings b join allrice_mcp_binding_config c on c.binding_id=b.connector_binding_id where b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId} and c.transport=${transport}
-          and (${transport}<>'local_stdio' or exists(select 1 from allrice_local_mcp_config l where l.binding_id=b.connector_binding_id and l.owner_id=${ownerId(scope)}))`;
+          and (${transport}<>'local_stdio' or exists(select 1 from allrice_local_mcp_config l where l.binding_id=b.connector_binding_id and l.owner_id=${ownerId(scope)}))
+          ${transport === 'streamable_http' ? tx`and ${installedMcpEndpoint(tx, tx`c.endpoint`)}` : tx``}`;
         return versions.map((v) => {
           const reasons = mcpEmployeeEligibility(v.manifest, transport);
           if (v.status !== 'active') reasons.push('员工已归档');
@@ -154,7 +158,7 @@ export function createEmployeeMcpBindingStore(
           await tx`select id,manifest from allrice_employee_versions where id=${change.employeeVersionId} and employee_id=${change.employeeId} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} for share`;
         if (!version) throw new McpError('MCP_DENIED');
         const [connection] =
-          await tx`select b.id,b.enabled,d.enabled as definition_enabled from allrice_connector_bindings b join allrice_mcp_binding_config c on c.binding_id=b.id and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id join allrice_connector_definitions d on d.id=b.connector_id and d.organization_id=b.organization_id and d.workspace_id=b.workspace_id where b.id=${change.connectionId} and b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId} and c.transport=${transport} and b.identity_mode='service' for share of b,c,d`;
+          await tx`select b.id,b.enabled,c.endpoint,d.enabled as definition_enabled from allrice_connector_bindings b join allrice_mcp_binding_config c on c.binding_id=b.id and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id join allrice_connector_definitions d on d.id=b.connector_id and d.organization_id=b.organization_id and d.workspace_id=b.workspace_id where b.id=${change.connectionId} and b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId} and c.transport=${transport} and b.identity_mode='service' for share of b,c,d`;
         if (!connection) throw new McpError('MCP_DENIED');
         if (transport === 'local_stdio') {
           const [owned] =
@@ -162,6 +166,11 @@ export function createEmployeeMcpBindingStore(
           if (!owned) throw new McpError('MCP_DENIED');
         }
         if (change.enabled) {
+          if (
+            transport === 'streamable_http' &&
+            !mcpDeploymentAllows(connection.endpoint)
+          )
+            throw new McpError('MCP_DENIED');
           const [assignment] =
             await tx`select id from allrice_employee_assignments where employee_id=${change.employeeId} and employee_version_id=${change.employeeVersionId} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and active and (${transport}<>'local_stdio' or user_id=${ownerId(scope)}) limit 1 for share`;
           if (

@@ -1,9 +1,26 @@
-import { isDeepStrictEqual } from 'node:util';
+import { createHash } from 'node:crypto';
+import { canonicalRuntimeBridgeJson } from '@allrice/contracts';
+import {
+  appendPluginRecord,
+  pluginRecordOf,
+} from '@deepseek-ai/dsh-session-store';
+import {
+  applicationCancelLabel,
+  applicationConnectedLabel,
+  applicationConnectionInstruction,
+} from './allrice-dsh-waits.mjs';
 
-const metadataActions = new Set(['connect', 'describe', 'status']);
+const legacyCatalogHeading = 'Frozen, explicitly granted MCP tool catalog (';
+const recordType = 'plugin:allrice/legacy-mcp-dispatch';
+const metadataActions = new Set(['connect', 'describe', 'list', 'status']);
 const uuid = /^[a-f\d]{8}(?:-[a-f\d]{4}){3}-[a-f\d]{12}$/i;
-const humanSources = new Set(['user', 'goal', 'schedule']);
-const unconfirmed = Object.freeze({ action: 'unconfirmed' });
+const unknownSource = Object.freeze({ kind: 'unknown' });
+const maxIds = 128;
+const maxPins = 512;
+const definitiveRefusals = new Set([
+  'MCP_APPROVAL_REJECTED',
+  'MCP_APPROVAL_STALE',
+]);
 
 function parsed(text) {
   try {
@@ -13,7 +30,93 @@ function parsed(text) {
   }
 }
 
-function readCalls(message, toolName, calls) {
+function limitedPins(...groups) {
+  const pins = new Map();
+  for (const group of groups)
+    for (const pin of group) pins.set(JSON.stringify(pin), pin);
+  return pins.size > maxPins ? [unknownSource] : [...pins.values()];
+}
+
+function fingerprint(value) {
+  return createHash('sha256')
+    .update(canonicalRuntimeBridgeJson(value))
+    .digest('hex');
+}
+
+function describeTool({ name, description, inputSchema, risk }) {
+  return { name, description, inputSchema, risk };
+}
+
+function toolPin(id, tool) {
+  const { name, description, inputSchema, risk } = describeTool(tool);
+  if (
+    !uuid.test(id ?? '') ||
+    typeof name !== 'string' ||
+    typeof description !== 'string' ||
+    typeof risk !== 'string'
+  )
+    return unknownSource;
+  const schemaDigest = inputSchema
+    ? `sha256:${fingerprint(inputSchema)}`
+    : tool.schemaDigest;
+  return /^sha256:[a-f\d]{64}$/.test(schemaDigest)
+    ? {
+        kind: 'tool',
+        id,
+        digest: fingerprint({ name, description, schemaDigest, risk }),
+      }
+    : unknownSource;
+}
+
+export function readMcpCatalogText(text) {
+  if (!text || !text.includes(legacyCatalogHeading)) return { text, tools: [] };
+  const sections = text.split('\n\n');
+  const tools = [];
+  for (let start = 0; start < sections.length; start++) {
+    if (!sections[start].startsWith(legacyCatalogHeading)) continue;
+    let end = start + 1;
+    if (
+      sections[end]?.startsWith(
+        'This complete directory omits parameter schemas.',
+      )
+    ) {
+      if (!sections[end + 1]?.startsWith('Schema lookup is parent-only.'))
+        throw Error('MCP_MODEL_HISTORY_UNAVAILABLE');
+      end += 2;
+    }
+    const payload = sections[end]?.match(/^\[\{.+\}\]/)?.[0];
+    const catalog = parsed(payload);
+    if (!Array.isArray(catalog)) throw Error('MCP_MODEL_HISTORY_UNAVAILABLE');
+    tools.push(...catalog);
+    const remainder = sections[end].slice(payload.length);
+    sections.splice(start, end - start + 1, ...(remainder ? [remainder] : []));
+    if (!remainder) start--;
+  }
+  return { text: sections.join('\n\n'), tools };
+}
+
+function connectionPin(connection) {
+  if (!uuid.test(connection?.id ?? '')) return unknownSource;
+  const { id, name, endpoint } = connection;
+  return typeof name === 'string' && typeof endpoint === 'string'
+    ? { kind: 'connection', id, digest: fingerprint({ name, endpoint }) }
+    : { kind: 'connection', id };
+}
+
+function decision(value) {
+  if (value?.pending === true) return { pending: true };
+  if (!Array.isArray(value?.answers)) return undefined;
+  const answers = value.answers.map((item) => ({
+    selected: Array.isArray(item?.selected)
+      ? item.selected.filter((option) =>
+          [applicationCancelLabel, applicationConnectedLabel].includes(option),
+        )
+      : [],
+  }));
+  return { answers };
+}
+
+function readCalls(message, toolName, calls, pins = []) {
   for (const block of message.content) {
     if (block.type !== 'tool-call') continue;
     const args = parsed(block.arguments);
@@ -21,81 +124,192 @@ function readCalls(message, toolName, calls) {
     calls.set(block.id, {
       owner: message,
       action:
-        block.name === toolName &&
-        (metadataActions.has(action) || action === 'operation')
-          ? action
+        block.name === toolName
+          ? metadataActions.has(action) || action === 'operation'
+            ? action
+            : 'invalid'
           : undefined,
+      args,
+      pins,
     });
   }
 }
 
-function resultProof(message, action) {
-  const entries = [];
-  for (const block of message.content) {
-    if (block.type !== 'text') continue;
-    const value = parsed(block.text);
-    if (action === 'operation') {
-      if (value?.source === 'remote_mcp' && uuid.test(value.operationId ?? ''))
-        entries.push({ action, id: value.operationId, value });
-      continue;
-    }
-    const id =
-      action === 'describe' ? value?.tool?.connectionId : value?.connection?.id;
-    if (!uuid.test(id ?? '')) continue;
-    if (action === 'describe')
-      entries.push({ action, id, value, tools: [value.tool] });
-    else if (Array.isArray(value.connection.tools))
-      entries.push({ action, id, value, tools: value.connection.tools });
+function directResult(message, { action, args }) {
+  const [block, extra] = message.content;
+  const value =
+    !extra && block?.type === 'text' ? parsed(block.text) : undefined;
+  if (message.isError && value?.source !== 'remote_mcp') {
+    const pin = connectionPin({ id: args?.connectionId });
+    return { action: 'error', pins: pin.kind === 'connection' ? [pin] : [] };
   }
-  return entries.length ? entries : [unconfirmed];
+  if (
+    action === 'operation' &&
+    value?.source === 'remote_mcp' &&
+    uuid.test(value.operationId ?? '')
+  )
+    return {
+      action,
+      value,
+      pins: [{ kind: 'operation', id: value.operationId }],
+    };
+  if (action === 'describe' && uuid.test(value?.tool?.connectionId ?? ''))
+    return {
+      action,
+      value,
+      pins: [toolPin(value.tool.connectionId, value.tool)],
+    };
+  if (action === 'connect' && uuid.test(value?.connectionId ?? '')) {
+    const answer = decision(value.answer);
+    if (answer)
+      return {
+        action: 'answer',
+        value: { connectionId: value.connectionId, answer },
+        pins: [connectionPin({ id: value.connectionId })],
+      };
+  }
+  if (action === 'list' && Array.isArray(value?.connections))
+    return { action, value, pins: value.connections.map(connectionPin) };
+  if (
+    (action === 'status' || action === 'connect') &&
+    uuid.test(value?.connection?.id ?? '') &&
+    Array.isArray(value.connection.tools)
+  ) {
+    const connection = value.connection;
+    return {
+      action,
+      value,
+      pins: [
+        connectionPin(connection),
+        ...connection.tools.map((tool) => toolPin(connection.id, tool)),
+      ],
+    };
+  }
+  return { action, pins: [unknownSource] };
 }
 
-/** Read original results by their stable message IDs. Compaction and pruning
- * append events with source links; the provider sees only derived messages. */
-function journalProof(events, toolName, legacyCatalogHeading) {
+function dispatchPins(data) {
+  if (!Array.isArray(data?.pins) || data.pins.length > maxPins)
+    return [unknownSource];
+  return data.pins.map((pin) => {
+    if (!uuid.test(pin?.id ?? '')) return unknownSource;
+    if (pin.kind === 'operation') return { kind: pin.kind, id: pin.id };
+    if (pin.kind === 'connection' && pin.digest === undefined)
+      return { kind: pin.kind, id: pin.id };
+    if (
+      ['connection', 'tool'].includes(pin.kind) &&
+      /^[a-f\d]{64}$/.test(pin.digest)
+    )
+      return { kind: pin.kind, id: pin.id, digest: pin.digest };
+    return unknownSource;
+  });
+}
+
+/** Store only source identities from the admitted native request. The original
+ * tool messages, current surface and step lifecycle remain owned by DSH. */
+export function recordMcpModelDispatch(session, purpose, pins) {
+  if (!session || (purpose && purpose !== 'compaction')) return;
+  const kind = purpose === 'compaction' ? 'compaction' : 'step';
+  const events = session.snapshotEvents();
+  const anchor = events.findLast(
+    ({ type }) => type === `${kind}/start` || type === `${kind}/end`,
+  );
+  if (anchor?.type !== `${kind}/start`) return;
+  const prior = events.findLast(
+    ({ type }) => type === recordType || type === `${kind}/start`,
+  );
+  if (
+    prior?.data.anchor === anchor.seq &&
+    JSON.stringify(prior.data.pins) === JSON.stringify(pins)
+  )
+    return;
+  appendPluginRecord(session, recordType, { kind, anchor: anchor.seq, pins });
+}
+
+/** Native replacements link to their original result, and summaries link to
+ * the selected surface. Neither inherits whatever happened later in the log. */
+function journalProof(events, toolName) {
   const calls = new Map();
-  const original = new Map();
-  const provenance = new Map();
+  const originals = new Map();
+  const messages = new Map();
+  const bySequence = new Map();
   const checkpoints = new Map();
-  let afterResult = [];
-  let legacyCatalog = false;
+  const dispatches = new Map();
+  let step;
+  let compaction;
+  let legacySources = [];
   for (const event of events) {
-    const inherited = (event.sourceEventSeqs ?? []).flatMap(
-      (seq) => provenance.get(seq) ?? [],
-    );
-    let proof = inherited;
-    if (event.type === 'system/message') {
-      legacyCatalog ||= event.data.message.content.some(
-        (block) =>
-          block.type === 'text' && block.text.includes(legacyCatalogHeading),
-      );
-    } else if (event.type === 'assistant/message') {
-      readCalls(event.data.message, toolName, calls);
-      proof = [...inherited, ...afterResult];
-    } else if (event.type === 'tool/result') {
-      const message = event.data.message;
-      const action = calls.get(message.toolCallId)?.action;
-      if (action && !original.has(message.id))
-        original.set(message.id, resultProof(message, action));
-      const source = original.get(message.id) ?? [];
-      proof = [...inherited, ...afterResult, ...source];
-      if (source.length)
-        afterResult = [...new Set([...afterResult, ...source])];
-    } else if (event.type === 'compaction/summary') {
-      proof = event.data.shadowedSeqs.flatMap(
-        (seq) => provenance.get(seq) ?? [],
-      );
-      if (legacyCatalog) proof.push(unconfirmed);
-      checkpoints.set(event.data.compactionId, [...new Set(proof)]);
-    } else if (event.type === 'user/message') {
-      const source = event.data.source;
-      if (humanSources.has(source?.kind)) afterResult = [];
-      if (source?.kind === 'compact-checkpoint')
-        proof = [...inherited, ...(checkpoints.get(source.compactionId) ?? [])];
+    const record = pluginRecordOf(event);
+    if (record?.type === recordType) {
+      const { anchor, kind } = record.data ?? {};
+      if (
+        anchor !== undefined &&
+        ((kind === 'step' && anchor === step) ||
+          (kind === 'compaction' && anchor === compaction))
+      )
+        dispatches.set(anchor, dispatchPins(record.data));
+      continue;
     }
-    if (proof.length) provenance.set(event.seq, [...new Set(proof)]);
+    let pins = (event.sourceEventSeqs ?? []).flatMap(
+      (seq) => bySequence.get(seq) ?? [],
+    );
+    let message;
+    if (event.type === 'step/start') step = event.seq;
+    if (event.type === 'compaction/start') compaction = event.seq;
+    if (event.type === 'assistant/message') {
+      message = event.data.message;
+      pins = limitedPins(pins, dispatches.get(step) ?? legacySources);
+      readCalls(message, toolName, calls, pins);
+    } else if (event.type === 'system/message') {
+      pins = event.data.message.content.flatMap((block) =>
+        block.type === 'text'
+          ? mcpCatalogPins(readMcpCatalogText(block.text).tools)
+          : [],
+      );
+      legacySources = limitedPins(legacySources, pins);
+    } else if (event.type === 'tool/result') {
+      message = event.data.message;
+      const original = messages.get(message.id);
+      if (original) {
+        pins = limitedPins(pins, original);
+      } else {
+        const call = calls.get(message.toolCallId);
+        const source = call?.action && {
+          ...directResult(message, call),
+          originalText:
+            message.content.length === 1 && message.content[0]?.type === 'text'
+              ? message.content[0].text
+              : undefined,
+        };
+        if (source) {
+          originals.set(message.id, source);
+          legacySources = limitedPins(legacySources, source.pins);
+        }
+        pins = limitedPins(pins, call?.pins ?? [], source?.pins ?? []);
+      }
+    } else if (event.type === 'compaction/summary') {
+      pins =
+        dispatches.get(compaction) ??
+        limitedPins(
+          pins,
+          event.data.shadowedSeqs.flatMap((seq) => bySequence.get(seq) ?? []),
+        );
+      checkpoints.set(event.data.compactionId, pins);
+    } else if (event.type === 'user/message') {
+      message = event.data;
+      if (message.source?.kind === 'compact-checkpoint') {
+        pins = checkpoints.get(message.source.compactionId) ?? [unknownSource];
+      }
+    }
+    if (pins.length) bySequence.set(event.seq, pins);
+    if (message?.id) messages.set(message.id, pins);
   }
-  return { original, checkpoints };
+  return {
+    originals,
+    messages,
+    checkpoints,
+    relevant: originals.size > 0 || bySequence.size > 0,
+  };
 }
 
 export function readStoredMcpMetadata(
@@ -104,144 +318,300 @@ export function readStoredMcpMetadata(
   events,
   legacyCatalogHeading,
 ) {
+  const journal = journalProof(events, toolName, legacyCatalogHeading);
   const calls = new Map();
   const results = new Map();
-  const checkpoints = new Map();
   const connectionIds = new Set();
   const operationIds = new Set();
-  const journal = journalProof(events, toolName, legacyCatalogHeading);
   for (const message of messages) {
+    if (
+      message.source?.kind === 'compact-checkpoint' &&
+      !journal.messages.has(message.id)
+    )
+      journal.messages.set(
+        message.id,
+        journal.checkpoints.get(message.source.compactionId) ?? [unknownSource],
+      );
     if (message.role === 'assistant') readCalls(message, toolName, calls);
-    let proof;
-    if (message.source?.kind === 'compact-checkpoint') {
-      proof = journal.checkpoints.get(message.source.compactionId);
-      if (proof?.length) checkpoints.set(message, proof);
-    }
-    if (message.role === 'tool') {
-      const call = calls.get(message.toolCallId);
-      if (call?.action) {
-        proof =
-          journal.original.get(message.id) ?? resultProof(message, call.action);
-        results.set(message, { call, proof });
-      } else if (journal.original.has(message.id)) {
-        // Older derived checkpoints may have lost the matching call.
-        proof = [unconfirmed];
-        results.set(message, { call: undefined, proof });
-      }
-    }
-    for (const entry of proof ?? []) {
-      if (!entry.id) continue;
-      if (entry.action === 'operation') operationIds.add(entry.id);
-      else connectionIds.add(entry.id);
+    const call = calls.get(message.toolCallId);
+    const source =
+      journal.originals.get(message.id) ??
+      (message.role === 'tool' && call?.action
+        ? {
+            ...directResult(message, call),
+            originalText: message.content[0]?.text,
+          }
+        : undefined);
+    if (source) results.set(message, { call, source });
+    for (const pin of [
+      ...(source?.pins ?? []),
+      ...(journal.messages.get(message.id) ?? []),
+    ]) {
+      if (pin.kind === 'operation') operationIds.add(pin.id);
+      if (pin.kind === 'tool' || pin.kind === 'connection')
+        connectionIds.add(pin.id);
     }
   }
+  if (connectionIds.size > maxIds || operationIds.size > maxIds)
+    throw Error('MCP_MODEL_HISTORY_LIMIT');
   return {
+    messages: journal.messages,
     results,
-    checkpoints,
-    connectionIds: [...connectionIds].slice(-128),
-    operationIds: [...operationIds].slice(-128),
+    relevant: journal.relevant || results.size > 0,
+    connectionIds: [...connectionIds],
+    operationIds: [...operationIds],
   };
 }
 
-export function projectStoredMcpMetadata(messages, stored, authority) {
-  const permissions = new Map(
-    authority.tools.map((tool) => [`${tool.connectionId}:${tool.name}`, tool]),
+function publicConnection(value) {
+  const {
+    id,
+    name,
+    endpoint,
+    enabled,
+    disconnected,
+    discoveryState,
+    discoveryCode,
+  } = value;
+  return {
+    id,
+    name,
+    endpoint,
+    enabled,
+    disconnected,
+    discoveryState,
+    discoveryCode,
+  };
+}
+
+function fitMetadata(message, value, originalText) {
+  const text = JSON.stringify(value);
+  const [block, extra] = message.content;
+  if (!extra && block?.type === 'text' && block.text === originalText)
+    return text;
+  // Do not reconstruct text that compaction has already removed.
+  const budget = message.content.reduce(
+    (length, part) =>
+      length + (part.type === 'text' ? Buffer.byteLength(part.text) : 0),
+    0,
   );
-  const operations = new Set(authority.results);
-  const eligibleTools = (entry) =>
-    entry.tools.filter((old) => {
-      const current = permissions.get(`${entry.id}:${old.name}`);
-      return (
-        current &&
-        current.description === old.description &&
-        current.risk === old.risk &&
-        isDeepStrictEqual(current.inputSchema, old.inputSchema)
-      );
-    });
-  const allowed = (entry) =>
-    entry.action === 'operation'
-      ? operations.has(entry.id)
-      : entry.action !== 'unconfirmed' &&
-        eligibleTools(entry).length === entry.tools.length;
-  const removedCalls = new Map();
-  function removePair(result, message) {
-    if (!result.call) return;
-    const owner = result.call.owner;
-    if (!removedCalls.has(owner)) removedCalls.set(owner, new Set());
-    removedCalls.get(owner).add(message.toolCallId);
+  const shortened = '{"shortened":true}';
+  return Buffer.byteLength(shortened) <= budget ? shortened : null;
+}
+
+function safeCallArguments(action, value, connections) {
+  if (action === 'list') return { action };
+  if (action === 'describe')
+    return {
+      action,
+      connectionId: value.tool.connectionId,
+      tool: value.tool.name,
+    };
+  if (action === 'status') return { action, connectionId: value.connection.id };
+  const connection = connections.get(
+    value.connectionId ?? value.connection?.id,
+  );
+  return connection
+    ? {
+        action: 'connect',
+        name: connection.name,
+        endpoint: connection.endpoint,
+      }
+    : {};
+}
+
+export function projectStoredMcpMetadata(messages, stored, authority) {
+  const authorized = new Set(authority.results);
+  const connections = new Map(
+    authority.connections.map((item) => [item.id, item]),
+  );
+  const toolSources = new Set();
+  for (const tool of authority.tools) {
+    const pin = toolPin(tool.connectionId, tool);
+    if (pin.kind === 'tool') toolSources.add(JSON.stringify(pin));
+  }
+  function allowed(pin) {
+    if (pin.kind === 'operation') return authorized.has(pin.id);
+    if (pin.kind === 'tool') return toolSources.has(JSON.stringify(pin));
+    if (pin.kind !== 'connection') return false;
+    const current = connections.get(pin.id);
+    return (
+      current !== undefined &&
+      (pin.digest === undefined || connectionPin(current).digest === pin.digest)
+    );
   }
 
-  let derived = false;
-  let disclosure = false;
+  const dropped = new Set();
+  const droppedCalls = new Set();
+  const metadata = new Map();
+  const safeCalls = new Map();
   let withheldOperation = false;
-  const blockedDerivedCalls = new Set();
-  const history = messages.flatMap((message) => {
-    if (message.role === 'user' && humanSources.has(message.source?.kind)) {
-      derived = false;
-      blockedDerivedCalls.clear();
-    }
-    if (message.role === 'assistant' && derived) {
-      for (const block of message.content) {
-        if (block.type === 'tool-call') blockedDerivedCalls.add(block.id);
-      }
-      return [];
-    }
-    if (message.source?.kind === 'compact-checkpoint') {
-      const proof = stored.checkpoints.get(message);
-      if (derived || proof?.some((entry) => !allowed(entry))) {
-        derived = true;
-        return [];
-      }
-      if (proof?.length) disclosure = true;
-    }
-    if (message.role === 'tool' && blockedDerivedCalls.has(message.toolCallId))
-      return [];
+  let refusedOperation = false;
+  for (const message of messages) {
+    const inherited = stored.messages.get(message.id) ?? [];
     const result = stored.results.get(message);
-    if (!result) return [message];
-    if (result.proof.every(allowed)) {
-      disclosure ||= result.proof.some(
-        (entry) => entry.action === 'operation' || entry.tools?.length,
-      );
+    if (
+      message.role === 'assistant' &&
+      inherited.some((pin) => !allowed(pin))
+    ) {
+      dropped.add(message);
+      for (const block of message.content)
+        if (block.type === 'tool-call') droppedCalls.add(block.id);
+    } else if (result) {
+      const { call, source } = result;
+      const { action, value, pins } = source;
+      const refusal =
+        value?.status === 'blocked' &&
+        value.output === '' &&
+        definitiveRefusals.has(value.code);
+      if (
+        authority.enabled &&
+        action === 'operation' &&
+        call &&
+        pins.every(allowed)
+      ) {
+        if (dropped.has(call.owner)) {
+          dropped.add(message);
+          refusedOperation ||= refusal;
+          withheldOperation ||= !refusal;
+        }
+        continue;
+      }
+
+      if (authority.enabled && action === 'error' && call) {
+        if (pins.every(allowed) && !dropped.has(call.owner)) continue;
+        // Preserve a corrective error without sending an inaccessible target or
+        // the arguments of a call derived from revoked history.
+        safeCalls.set(message.toolCallId, {});
+        metadata.set(message, {
+          text: 'MCP_TOOL_UNAVAILABLE: this application request failed. Check current application permissions and arguments before trying again.',
+          pins: [],
+        });
+        continue;
+      }
+
+      let safe;
+      let used = pins;
+      if (authority.enabled && call && value && action === 'list') {
+        safe = {
+          connections: value.connections
+            .filter((item) => allowed(connectionPin(item)))
+            .map(publicConnection),
+        };
+        used = safe.connections.map(connectionPin);
+      } else if (
+        authority.enabled &&
+        call &&
+        value &&
+        ['status', 'connect'].includes(action) &&
+        allowed(pins[0])
+      ) {
+        const connection = value.connection;
+        const tools = connection.tools
+          .filter((tool) => allowed(toolPin(connection.id, tool)))
+          .map(describeTool);
+        safe = {
+          connection: { ...publicConnection(connection), tools },
+          needsLogin: value.needsLogin,
+          requestId: value.requestId,
+          managePath: value.managePath,
+          loginPath: value.loginPath,
+          instruction: value.instruction,
+        };
+        used = [pins[0], ...tools.map((tool) => toolPin(connection.id, tool))];
+      } else if (
+        authority.enabled &&
+        call &&
+        value &&
+        action === 'describe' &&
+        pins.every(allowed)
+      ) {
+        safe = {
+          tool: {
+            connectionId: value.tool.connectionId,
+            ...describeTool(value.tool),
+            schemaDigest: value.tool.schemaDigest,
+          },
+          instruction: value.instruction,
+        };
+      } else if (
+        authority.enabled &&
+        call &&
+        value &&
+        action === 'answer' &&
+        pins.every(allowed)
+      ) {
+        safe = {
+          ...value,
+          instruction: value.answer.pending
+            ? '用户还没确认连接。先继续不依赖它的工作，随后再查询状态。'
+            : applicationConnectionInstruction(value.answer),
+        };
+      }
+      const text = safe && fitMetadata(message, safe, source.originalText);
+      if (text) {
+        metadata.set(message, { text, pins: used });
+        if (dropped.has(call.owner))
+          safeCalls.set(
+            message.toolCallId,
+            safeCallArguments(action, value, connections),
+          );
+      } else {
+        dropped.add(message);
+        if (call) droppedCalls.add(message.toolCallId);
+        if (action === 'operation') {
+          refusedOperation ||= refusal;
+          withheldOperation ||= !refusal;
+        }
+      }
+    } else if (inherited.some((pin) => !allowed(pin))) {
+      dropped.add(message);
+      if (message.role === 'tool') droppedCalls.add(message.toolCallId);
+    }
+  }
+
+  const emitted = [];
+  const history = messages.flatMap((message) => {
+    if (dropped.has(message) && message.role !== 'assistant') return [];
+    if (
+      message.role === 'tool' &&
+      droppedCalls.has(message.toolCallId) &&
+      !safeCalls.has(message.toolCallId)
+    )
+      return [];
+    const safe = metadata.get(message);
+    const pins =
+      safe?.pins ??
+      stored.messages.get(message.id) ??
+      stored.results.get(message)?.source.pins ??
+      [];
+    if (safe) {
+      emitted.push(...pins);
+      const content = [{ type: 'text', text: safe.text }];
+      return [{ ...message, content }];
+    }
+    if (message.role !== 'assistant') {
+      emitted.push(...pins);
       return [message];
     }
-
-    derived = true;
-    const [entry] = result.proof;
-    if (
-      result.proof.length === 1 &&
-      ['status', 'connect'].includes(entry.action)
-    ) {
-      const tools = eligibleTools(entry);
-      if (tools.length) {
-        disclosure = true;
-        const { credentialReference: _credentialReference, ...connection } =
-          entry.value.connection;
+    const content = message.content.flatMap((block) => {
+      if (block.type === 'tool-call' && safeCalls.has(block.id))
         return [
-          {
-            ...message,
-            content: [
-              {
-                type: 'text',
-                text: JSON.stringify({
-                  ...entry.value,
-                  connection: { ...connection, tools },
-                }),
-              },
-            ],
-          },
+          { ...block, arguments: JSON.stringify(safeCalls.get(block.id)) },
         ];
-      }
-    }
-    if (result.call?.action === 'operation') withheldOperation = true;
-    removePair(result, message);
-    return [];
-  });
-  const projected = history.flatMap((message) => {
-    const removed = removedCalls.get(message);
-    if (!removed) return [message];
-    const content = message.content.filter(
-      (block) => block.type === 'tool-call' && !removed.has(block.id),
-    );
+      if (
+        dropped.has(message) ||
+        (block.type === 'tool-call' && droppedCalls.has(block.id))
+      )
+        return [];
+      return [block];
+    });
+    if (content.length && !dropped.has(message)) emitted.push(...pins);
+    if (
+      content.length === message.content.length &&
+      content.every((block, index) => block === message.content[index])
+    )
+      return [message];
     return content.length
       ? [
           {
@@ -256,5 +626,14 @@ export function projectStoredMcpMetadata(messages, stored, authority) {
         ]
       : [];
   });
-  return { messages: projected, disclosure, withheldOperation };
+  return {
+    messages: history,
+    pins: limitedPins(emitted.filter(allowed)),
+    withheldOperation,
+    refusedOperation,
+  };
+}
+
+export function mcpCatalogPins(tools) {
+  return limitedPins(tools.map((tool) => toolPin(tool.connectionId, tool)));
 }

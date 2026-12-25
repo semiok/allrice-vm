@@ -281,6 +281,30 @@ export async function readManagedMcpModelTools(
   }));
 }
 
+/** Model-facing connection identity, including applications still awaiting login. */
+export async function readMcpModelConnections(
+  input: { scope: McpScope; connectionIds: readonly string[] },
+  sql: Database = getDatabase(),
+) {
+  if (!input.connectionIds.length || !mcpDeploymentConfigured()) return [];
+  const scope = McpScopeSchema.parse(input.scope);
+  return sql<{ id: string; name: string; endpoint: string }[]>`
+    select c.binding_id as id,d.name,c.endpoint
+    from allrice_mcp_binding_config c
+    join allrice_connector_bindings b on b.id=c.binding_id
+      and b.organization_id=c.organization_id and b.workspace_id=c.workspace_id
+      and b.enabled and b.identity_mode='service'
+    join allrice_connector_definitions d on d.id=b.connector_id and d.enabled
+    where c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId}
+      and c.binding_id=any(${input.connectionIds}::uuid[]) and c.transport='streamable_http'
+      and (c.managed_by is null or c.managed_by=${scope.actorId})
+      and not exists(select 1 from allrice_mcp_member_connections m
+        where m.binding_id=c.binding_id and m.user_id=${scope.actorId} and not m.connected)
+      and ${installedMcpEndpoint(sql, sql`c.endpoint`)}
+      and exists(${workspaceMemberQuery(sql, scope, false)})
+    order by c.binding_id`;
+}
+
 function aad(scope: McpScope, bindingId: string, revision: number) {
   return Buffer.from(
     `${scope.organizationId}:${scope.workspaceId}:${bindingId}:${revision}`,

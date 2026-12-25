@@ -745,13 +745,16 @@ export function registerAccountMcp(input: {
         );
       }
 
-      const visible = declared.filter(({ name }) =>
-        toolCurrent(name, current.services),
-      );
+      const foreground = !requestOptions.purpose;
+      const visible = foreground
+        ? declared.filter(({ name }) => toolCurrent(name, current.services))
+        : [];
       const required = projected.pins;
-      const survivingHistory = historical(requestOptions).filter(({ name }) =>
-        isAccountMcpTool(name),
-      );
+      const survivingHistory = foreground
+        ? historical(requestOptions).filter(({ name }) =>
+            isAccountMcpTool(name),
+          )
+        : [];
 
       return {
         sources: (outgoing: GenerateOptions) =>
@@ -816,7 +819,7 @@ export function registerAccountMcp(input: {
           if (
             !required.length &&
             !visible.length &&
-            !mounted.length &&
+            !(foreground && mounted.length) &&
             !survivingHistory.some(({ name }) =>
               toolCurrent(name, current.services),
             )

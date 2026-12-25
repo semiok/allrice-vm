@@ -12,6 +12,7 @@ import {
   beginMcpOAuthAttempt,
   claimMcpOAuthAttempt,
   mcpOAuthStateHash,
+  mcpServicesDeploymentConfiguration,
   mcpServiceScope,
   readMcpConnection,
   readMcpRuntimeConnections,
@@ -323,6 +324,28 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         }
       },
     );
+
+    it('trims the Feishu fallback application credentials used by disclosure and Worker admission', () => {
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,feishu');
+      vi.stubEnv('ALLRICE_FEISHU_APP_ID', `  ${config.feishu.appId}  `);
+      vi.stubEnv('ALLRICE_FEISHU_APP_SECRET', ` ${config.feishu.secret} `);
+      try {
+        expect(mcpServicesDeploymentConfiguration().feishu).toMatchObject({
+          appId: config.feishu.appId,
+          secret: config.feishu.secret,
+        });
+        vi.stubEnv('ALLRICE_FEISHU_APP_ID', '  ');
+        vi.stubEnv('ALLRICE_FEISHU_APP_SECRET', '  ');
+        expect(mcpServicesDeploymentConfiguration().feishu).toMatchObject({
+          appId: undefined,
+          secret: undefined,
+        });
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    });
 
     it('hides Feishu for unconfigured companies and never falls back through a disabled or unreadable row', async () => {
       expect(

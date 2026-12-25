@@ -49,6 +49,7 @@ import {
   mcpExecutionEnabled,
   readAuthorizedMcpToolCatalog,
   readManagedMcpModelTools,
+  readMcpModelConnections,
   readMcpModelOperationIds,
   prepareEmployeeContentContext,
   readBrandMediaConversationHistory,
@@ -1634,6 +1635,13 @@ export async function executeEmployeeRun({
               readManagedMcpModelTools: (connectionIds) =>
                 mcpExecutionEnabled()
                   ? readManagedMcpModelTools({
+                      ...mcpCatalogInput,
+                      connectionIds,
+                    })
+                  : Promise.resolve([]),
+              readMcpModelConnections: (connectionIds) =>
+                mcpExecutionEnabled()
+                  ? readMcpModelConnections({
                       ...mcpCatalogInput,
                       connectionIds,
                     })

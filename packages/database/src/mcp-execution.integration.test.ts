@@ -239,7 +239,27 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
         'Synthetic installed service record',
       );
 
+      expect(
+        (await f.employeeBindings.list(f.context, f.workspace))
+          .flatMap(({ bindings }) => bindings)
+          .map(({ connectionId }) => connectionId),
+      ).toContain(installedConnectionId);
       vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+      expect(
+        (await f.employeeBindings.list(f.context, f.workspace))
+          .flatMap(({ bindings }) => bindings)
+          .map(({ connectionId }) => connectionId),
+      ).not.toContain(installedConnectionId);
+      await expect(
+        f.employeeBindings.bind(f.context, {
+          workspaceId: f.workspace,
+          connectionId: installedConnectionId,
+          employeeId: f.employee,
+          employeeVersionId: f.version,
+          expectedRevision: 1,
+          enabled: true,
+        }),
+      ).rejects.toMatchObject({ code: 'MCP_DENIED' });
       const after = await McpConnections.readAuthorizedMcpToolCatalog(
         readInput,
         db,
@@ -459,6 +479,25 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       (await store.memberConnection(context, f.workspace, connection.id))
         .discoveryCode,
     ).toBe('MCP_AUTH_REQUIRED');
+    expect(
+      await McpConnections.readMcpModelConnections(
+        {
+          scope: {
+            organizationId: f.org,
+            workspaceId: f.workspace,
+            actorId: f.user,
+          },
+          connectionIds: [connection.id],
+        },
+        db,
+      ),
+    ).toEqual([
+      {
+        id: connection.id,
+        name: connection.name,
+        endpoint: connection.endpoint,
+      },
+    ]);
     await store.rotate(context, {
       workspaceId: f.workspace,
       connectionId: connection.id,
@@ -491,6 +530,28 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     const tool = ready.tools.find(
       (t) => t.description === 'Append a synthetic record',
     )!;
+    const describe = (name: string) =>
+      describeMcpRuntimeTool(
+        {
+          context: f.execution,
+          arguments: {
+            action: 'describe',
+            connectionId: connection.id,
+            tool: name,
+          },
+        },
+        db,
+      );
+    await expect(describe(tool.name)).resolves.toMatchObject({
+      connectionId: connection.id,
+      name: tool.name,
+    });
+    await expect(describe('not_a_granted_tool')).rejects.toThrow(
+      'mcp_frozen_tool_not_allowed',
+    );
+    expect(
+      await db`select id from allrice_employee_mcp_bindings where connector_binding_id=${connection.id}`,
+    ).toEqual([]);
     const invalid = await f.create('managed-native-invalid-input', {
       connectionId: connection.id,
       tool: tool.name,
@@ -1264,6 +1325,26 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       status: 'blocked',
       code: 'MCP_APPROVAL_REJECTED',
     });
+    expect(
+      await readMcpModelOperationIds(
+        {
+          scope: {
+            organizationId: f.org,
+            workspaceId: f.workspace,
+            actorId: f.user,
+          },
+          employeeAssignmentId: f.assignment,
+          employeeVersionId: f.version,
+          sessionId: f.session,
+          operationIds: [c.snapshot.binding.attempt.operationId],
+        },
+        db,
+      ),
+    ).toEqual([c.snapshot.binding.attempt.operationId]);
+    expect(
+      await db`select operation_id from allrice_mcp_execution_attempts
+      where operation_id=${c.snapshot.binding.attempt.operationId}`,
+    ).toEqual([]);
     const other = await f.create('revoke'),
       req = await f.decide(other);
     await revokeRuntimeActionApproval(f.context, req.approvalId, db);
@@ -1699,6 +1780,25 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
         .status,
     ).toBe('unknown');
     expect(f.service.state.calls).toBe(0);
+    const [pending] = await db`select result from allrice_mcp_execution_attempts
+      where operation_id=${b.attempt.operationId}`;
+    expect(pending?.result).toBeNull();
+    expect(
+      await readMcpModelOperationIds(
+        {
+          scope: {
+            organizationId: f.org,
+            workspaceId: f.workspace,
+            actorId: f.user,
+          },
+          employeeAssignmentId: f.assignment,
+          employeeVersionId: f.version,
+          sessionId: f.session,
+          operationIds: [b.attempt.operationId],
+        },
+        db,
+      ),
+    ).toEqual([b.attempt.operationId]);
   });
   it('recovers a durable reply after receipt-write failure without reconnecting or resending', async () => {
     const f = await fixture(),

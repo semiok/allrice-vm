@@ -54,7 +54,7 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
       for await (const chunk of request) chunks.push(Buffer.from(chunk));
       requests.push(JSON.parse(Buffer.concat(chunks).toString()));
       const callsTool = requests.length === 2;
-      if (requests.length > 4)
+      if (requests.length > 5)
         throw Error('synthetic provider call budget exceeded');
       const delta = callsTool
         ? {
@@ -72,7 +72,11 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
           }
         : {
             content:
-              requests.length === 1 ? 'Preserve historical reply.' : 'Resumed.',
+              requests.length === 1
+                ? 'Old reply using withdrawn_legacy_tool.'
+                : requests.length === 3
+                  ? 'Resumed with authorized history.'
+                  : 'Resumed.',
           };
       response.setHeader('content-type', 'text/event-stream');
       const send = (value: unknown, finish: string | null) => {
@@ -170,8 +174,16 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
             ? [preserved, revokedBetweenCalls]
             : [preserved];
         return {
+          validUntil: Date.now() + 60_000 + modelCatalogReads * 10_000,
           catalog: mcpCatalogInstructions(current, false),
           tools: current,
+          connections: [
+            {
+              id: connectionId,
+              name: 'Fixture',
+              endpoint: 'https://app.example.test/mcp',
+            },
+          ],
           results: [],
         };
       }
@@ -192,6 +204,8 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
     await resumed.beginRun(session, run, undefined, undefined, true);
     await resumed.prompt(session, 'Resume the original conversation.');
     await resumed.wait(session);
+    await resumed.prompt(session, 'Follow up on the admitted reply.');
+    await resumed.wait(session);
     await resumed.endRun(session);
     await resumed.close();
 
@@ -211,16 +225,15 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
     await disabled.close();
 
     expect(failures).toEqual([]);
-    expect(requests).toHaveLength(4);
-    expect(modelCatalogReads).toBe(4);
-    for (const request of requests.slice(1, 3)) {
+    expect(requests).toHaveLength(5);
+    expect(modelCatalogReads).toBe(6);
+    for (const request of requests.slice(1, 4)) {
       const wire = JSON.stringify(request);
       expect(wire).not.toContain('withdrawn_legacy_tool');
       expect(wire).toContain('still_authorized_tool input');
       expect(wire).toContain('Preserve historical instructions.');
       expect(wire).toContain('Preserve trailing instructions.');
       expect(wire).toContain('Preserve historical input.');
-      expect(wire).toContain('Preserve historical reply.');
     }
     expect(JSON.stringify(requests[1])).toContain(
       'withdrawn_midturn_tool input',
@@ -229,10 +242,13 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
     expect(JSON.stringify(requests[2])).toContain(
       'Preserve paired tool result.',
     );
-    expect(JSON.stringify(requests[3])).not.toMatch(
-      /withdrawn_legacy_tool|still_authorized_tool/,
+    expect(JSON.stringify(requests[3])).toContain(
+      'Resumed with authorized history.',
     );
-    const disabledTools = (requests[3] as { tools?: unknown }).tools;
+    expect(JSON.stringify(requests[4])).not.toMatch(
+      /withdrawn_legacy_tool|still_authorized_tool|Resumed with authorized history/,
+    );
+    const disabledTools = (requests[4] as { tools?: unknown }).tools;
     expect(JSON.stringify(disabledTools ?? [])).not.toContain('cloud_mcp_call');
     const journalRoot = join(root, 'sessions');
     const journalFiles = (

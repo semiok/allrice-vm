@@ -1,44 +1,22 @@
 import { LlmRuntime } from '@deepseek-ai/dsh-llm';
 import { isDeepStrictEqual } from 'node:util';
 import {
+  mcpCatalogPins,
   projectStoredMcpMetadata,
+  readMcpCatalogText,
   readStoredMcpMetadata,
+  recordMcpModelDispatch,
 } from './allrice-mcp-model-history.mjs';
 import { withMcpModelSendFence } from './allrice-mcp-model-send.mjs';
 
-const legacyCatalogHeading = 'Frozen, explicitly granted MCP tool catalog (';
 const mcpWireTool = 'cloud_mcp_call';
-
-function withoutStoredCatalog(text) {
-  if (!text.includes(legacyCatalogHeading)) return text;
-  const sections = text.split('\n\n');
-  for (let start = 0; start < sections.length; start++) {
-    if (!sections[start].startsWith(legacyCatalogHeading)) continue;
-    let end = start + 1;
-    if (
-      sections[end]?.startsWith(
-        'This complete directory omits parameter schemas.',
-      )
-    ) {
-      if (!sections[end + 1]?.startsWith('Schema lookup is parent-only.'))
-        throw Error('MCP_MODEL_HISTORY_UNAVAILABLE');
-      end += 2;
-    }
-    const payload = sections[end]?.match(/^\[\{.+\}\]/)?.[0];
-    if (!payload) throw Error('MCP_MODEL_HISTORY_UNAVAILABLE');
-    const remainder = sections[end].slice(payload.length);
-    sections.splice(start, end - start + 1, ...(remainder ? [remainder] : []));
-    if (!remainder) start--;
-  }
-  return sections.join('\n\n');
-}
 
 function redactSystemMessage(message) {
   if (message.role !== 'system' || message.source?.kind !== 'system-prompt')
     return message;
   const content = message.content.map((block) => {
     if (block.type !== 'text') return block;
-    const text = withoutStoredCatalog(block.text);
+    const { text } = readMcpCatalogText(block.text);
     return text === block.text ? block : { ...block, text };
   });
   return content.some((block, index) => block !== message.content[index])
@@ -46,13 +24,12 @@ function redactSystemMessage(message) {
     : message;
 }
 
-/** The public adapter receives a request view after DSH middleware and resolved
- * adapter selection. Keep the native prepared route, log and retry ownership. */
+/** Keep DSH's resolved route, model retry, journal, and provider ownership. */
 export default class McpModelRuntime extends LlmRuntime {
-  setMcpModelAuthorization(authorize, mcpToolInstalled, mcpJournal) {
+  setMcpModelAuthorization(authorize, mcpToolInstalled, mcpSession) {
     this.mcpModelAuthorization = authorize;
     this.mcpToolInstalled = mcpToolInstalled;
-    this.mcpJournal = mcpJournal;
+    this.mcpSession = mcpSession;
   }
 
   registerAdapter(providers, adapter) {
@@ -82,9 +59,10 @@ export default class McpModelRuntime extends LlmRuntime {
 
   async *projectMcpRequest(request, prepared) {
     const toolInstalled = this.mcpToolInstalled();
+    const executable = toolInstalled && !request.purpose;
     const history = request.messages.flatMap((message) => {
       if (
-        toolInstalled ||
+        executable ||
         message.role !== 'developer' ||
         message.source?.kind !== 'tool-registry'
       )
@@ -95,18 +73,24 @@ export default class McpModelRuntime extends LlmRuntime {
       if (content.length === message.content.length) return [message];
       return content.length ? [{ ...message, content }] : [];
     });
-    const tools = toolInstalled
+    const tools = executable
       ? request.tools
       : request.tools?.filter(({ name }) => name !== mcpWireTool);
     const exposesCatalog =
-      toolInstalled &&
-      !request.purpose &&
-      tools?.some(({ name }) => name === mcpWireTool);
+      executable && tools?.some(({ name }) => name === mcpWireTool);
+    const previousDeclaration =
+      !executable &&
+      [
+        ...(request.toolHistory?.tools ?? []),
+        ...(request.toolHistory?.updates.flatMap(
+          ({ additions }) => additions,
+        ) ?? []),
+      ].some(({ name }) => name === mcpWireTool);
+    const session = this.mcpSession(request.sessionId);
     const stored = readStoredMcpMetadata(
       history,
       mcpWireTool,
-      this.mcpJournal(request.sessionId),
-      legacyCatalogHeading,
+      session?.snapshotEvents() ?? [],
     );
     const { connectionIds, operationIds } = stored;
     const readAuthority = () =>
@@ -115,43 +99,67 @@ export default class McpModelRuntime extends LlmRuntime {
       toolInstalled &&
       (exposesCatalog || connectionIds.length || operationIds.length)
         ? await readAuthority()
-        : { catalog: '', tools: [], results: [] };
+        : { catalog: '', tools: [], connections: [], results: [] };
     const catalog = exposesCatalog ? authority.catalog : '';
-    const { messages, disclosure, withheldOperation } =
-      projectStoredMcpMetadata(history, stored, authority);
+    const { messages, pins, withheldOperation, refusedOperation } =
+      projectStoredMcpMetadata(history, stored, {
+        ...authority,
+        enabled: toolInstalled,
+      });
     request.signal?.throwIfAborted();
-    const priorSystem =
-      request.system === undefined
-        ? undefined
-        : withoutStoredCatalog(request.system);
-    const receiptNotice = withheldOperation
-      ? 'Earlier application output was withheld. Preserve recorded outcomes and never repeat an operation whose effects are unknown.'
-      : '';
+    const priorSystem = readMcpCatalogText(request.system).text;
+    const notices = [
+      withheldOperation
+        ? 'Earlier application output was withheld. Preserve recorded outcomes and never repeat an operation whose effects are unknown.'
+        : '',
+      refusedOperation
+        ? 'An earlier application action was refused and was not executed. Do not treat the refusal as an approval.'
+        : '',
+    ];
     const system =
-      catalog || receiptNotice
-        ? [catalog, receiptNotice, priorSystem].filter(Boolean).join('\n\n')
+      catalog || notices.some(Boolean)
+        ? [catalog, ...notices, priorSystem].filter(Boolean).join('\n\n')
         : priorSystem;
     const redacted =
       messages.length !== request.messages.length ||
       messages.some((message, index) => message !== request.messages[index]);
-    const open = () =>
-      prepared.stream(
-        system !== request.system ||
-          redacted ||
-          tools?.length !== request.tools?.length
-          ? {
-              ...request,
-              ...(system !== undefined ? { system } : {}),
-              messages,
-              ...(tools ? { tools } : {}),
-            }
-          : request,
-      );
-    if (catalog || disclosure) {
+    const outgoing =
+      system !== request.system ||
+      redacted ||
+      tools?.length !== request.tools?.length ||
+      previousDeclaration
+        ? {
+            ...request,
+            ...(system !== undefined ? { system } : {}),
+            messages,
+            ...(tools ? { tools } : {}),
+          }
+        : request;
+    if (previousDeclaration) delete outgoing.toolHistory;
+    const sources = [
+      ...new Map(
+        [...pins, ...mcpCatalogPins(readMcpCatalogText(catalog).tools)].map(
+          (pin) => [JSON.stringify(pin), pin],
+        ),
+      ).values(),
+    ];
+    const record = () =>
+      recordMcpModelDispatch(session, request.purpose, sources);
+    const open = () => prepared.stream(outgoing);
+    if (catalog || pins.length) {
       yield* withMcpModelSendFence(open, async () => {
-        if (!isDeepStrictEqual(authority, await readAuthority()))
+        const fresh = await readAuthority();
+        const { validUntil, ...freshDisclosure } = fresh;
+        const { validUntil: _initialDeadline, ...initialDisclosure } =
+          authority;
+        if (!isDeepStrictEqual(initialDisclosure, freshDisclosure))
           throw Error('MCP_MODEL_AUTHORITY_CHANGED');
+        record();
+        return validUntil;
       });
-    } else yield* open();
+    } else {
+      if (stored.relevant) record();
+      yield* open();
+    }
   }
 }

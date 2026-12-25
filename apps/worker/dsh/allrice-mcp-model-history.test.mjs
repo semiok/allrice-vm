@@ -69,24 +69,29 @@ it('joins pruned descriptions and compacted results to native provenance', () =>
     },
   ];
   const messages = [request, pruned, execution, ordinary, checkpoint];
-  const facts = readStoredMcpMetadata(
-    messages,
-    'cloud_mcp_call',
-    events,
-    'legacy catalog',
-  );
+  const facts = readStoredMcpMetadata(messages, 'cloud_mcp_call', events);
   expect(facts).toMatchObject({
     connectionIds: [connectionId],
     operationIds: [operationId],
   });
   expect(
     projectStoredMcpMetadata(messages, facts, {
+      enabled: true,
       tools: [tool],
+      connections: [],
       results: [operationId],
     }).messages,
-  ).toEqual(messages);
+  ).toEqual([
+    request,
+    { ...pruned, content: [text('{"shortened":true}')] },
+    execution,
+    ordinary,
+    checkpoint,
+  ]);
   const revoked = projectStoredMcpMetadata(messages, facts, {
+    enabled: false,
     tools: [],
+    connections: [],
     results: [],
   });
   expect(revoked.messages).toEqual([
@@ -94,4 +99,193 @@ it('joins pruned descriptions and compacted results to native provenance', () =>
     ordinary,
   ]);
   expect(revoked.withheldOperation).toBe(true);
+});
+
+const toolName = 'cloud_mcp_call';
+const message = (role, id, data) => ({
+  role,
+  id,
+  content: [
+    {
+      type: 'text',
+      text: typeof data === 'string' ? data : JSON.stringify(data),
+    },
+  ],
+  source:
+    role === 'user'
+      ? { kind: 'user' }
+      : { kind: 'model', provider: 'fixture', model: 'fixture' },
+});
+const call = (id, args) => ({
+  ...message('assistant', `call-${id}`, ''),
+  content: [
+    { type: 'tool-call', id, name: toolName, arguments: JSON.stringify(args) },
+  ],
+});
+const result = (id, data, isError = false) => ({
+  ...message('tool', id, data),
+  toolCallId: id,
+  isError,
+});
+const event = (seq, message) => ({
+  type: message.role === 'tool' ? 'tool/result' : `${message.role}/message`,
+  seq,
+  data: message.role === 'user' ? message : { message },
+});
+
+it('retains confirmed connection answers, no-op approvals, uncertain receipts and corrective errors', () => {
+  const id = randomUUID();
+  const denied = randomUUID();
+  const uncertain = randomUUID();
+  const connections = [
+    {
+      id,
+      name: 'Authorized application',
+      endpoint: 'https://fixture.example/mcp',
+    },
+  ];
+  const messages = [
+    call('question', { action: 'connect', ...connections[0] }),
+    result('question', {
+      connectionId: id,
+      answer: { answers: [{ selected: ['取消连接'] }] },
+    }),
+    call('denied', { connectionId: id, tool: 'records.append', arguments: {} }),
+    result('denied', {
+      source: 'remote_mcp',
+      operationId: denied,
+      status: 'blocked',
+      code: 'MCP_APPROVAL_REJECTED',
+      output: '',
+    }),
+    call('unknown', {
+      connectionId: id,
+      tool: 'records.append',
+      arguments: {},
+    }),
+    result('unknown', {
+      source: 'remote_mcp',
+      operationId: uncertain,
+      status: 'unknown',
+      code: 'MCP_UNKNOWN',
+      output: '',
+    }),
+    call('error', {
+      connectionId: id,
+      tool: 'records.append',
+      arguments: { value: false },
+    }),
+    result('error', 'Error: value must be a string', true),
+  ];
+  const stored = readStoredMcpMetadata(messages, toolName, []);
+  const projected = projectStoredMcpMetadata(messages, stored, {
+    enabled: true,
+    tools: [],
+    connections,
+    results: [denied, uncertain],
+  });
+  expect(projected.messages).toHaveLength(messages.length);
+  expect(projected.messages[1].content[0].text).toContain('用户取消本次连接');
+  expect(projected.messages.slice(2)).toEqual(messages.slice(2));
+  expect(projected.withheldOperation).toBe(false);
+
+  const revoked = projectStoredMcpMetadata(messages, stored, {
+    enabled: false,
+    tools: [],
+    connections: [],
+    results: [],
+  });
+  expect(revoked.messages).toEqual([]);
+  expect(revoked.refusedOperation).toBe(true);
+  expect(revoked.withheldOperation).toBe(true);
+});
+
+it('filters listing and empty status metadata and follows actual dispatch pins across turns and checkpoints', () => {
+  const id = randomUUID();
+  const connection = {
+    id,
+    name: 'Revocable service',
+    endpoint: 'https://revocable.example/mcp',
+  };
+  const listing = call('list', { action: 'list' });
+  const listed = result('list', { connections: [connection] });
+  const status = call('status', { action: 'status', connectionId: id });
+  const statusResult = result('status', {
+    connection: {
+      ...connection,
+      tools: [],
+      credentialReference: 'private-vault-pointer',
+    },
+  });
+  const reply = message('assistant', 'a1', 'first derived output');
+  const next = message('user', 'next', 'please summarize');
+  const followup = message('assistant', 'a2', 'second derived output');
+  const sanitized = message(
+    'assistant',
+    'a3',
+    'new reply from authorized context',
+  );
+  const checkpoint = {
+    ...message('user', 'summary', 'checkpoint from authorized context'),
+    source: { kind: 'compact-checkpoint', compactionId: 'c' },
+  };
+  const events = [
+    event(0, listing),
+    event(1, listed),
+    event(2, status),
+    event(3, statusResult),
+    event(4, reply),
+    event(5, next),
+    event(6, followup),
+    { type: 'step/start', seq: 7, data: {} },
+    {
+      type: 'plugin:allrice/legacy-mcp-dispatch',
+      seq: 8,
+      ignorable: true,
+      data: { kind: 'step', anchor: 7, pins: [] },
+    },
+    event(9, sanitized),
+    { type: 'compaction/start', seq: 10, data: {} },
+    {
+      type: 'plugin:allrice/legacy-mcp-dispatch',
+      seq: 11,
+      ignorable: true,
+      data: { kind: 'compaction', anchor: 10, pins: [] },
+    },
+    {
+      type: 'compaction/summary',
+      seq: 12,
+      data: { compactionId: 'c', shadowedSeqs: [4, 6, 9] },
+    },
+    event(13, checkpoint),
+  ];
+  const messages = [
+    listing,
+    listed,
+    status,
+    statusResult,
+    reply,
+    next,
+    followup,
+    sanitized,
+    checkpoint,
+  ];
+  const stored = readStoredMcpMetadata(messages, toolName, events);
+  const positive = projectStoredMcpMetadata(messages, stored, {
+    enabled: true,
+    tools: [],
+    connections: [connection],
+    results: [],
+  });
+  expect(positive.messages).toHaveLength(messages.length);
+  expect(JSON.stringify(positive.messages)).not.toContain(
+    'private-vault-pointer',
+  );
+  const negative = projectStoredMcpMetadata(messages, stored, {
+    enabled: false,
+    tools: [],
+    connections: [],
+    results: [],
+  });
+  expect(negative.messages).toEqual([next, sanitized, checkpoint]);
 });

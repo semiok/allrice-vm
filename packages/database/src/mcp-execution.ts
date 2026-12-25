@@ -176,7 +176,8 @@ export async function readMcpModelConnectionTools(
   );
 }
 
-/** Join native result IDs to their immutable execution pins before display. */
+/** Native refusals and unknown outcomes may never persist an attempt result.
+ * Authorize the receipt by joining its original immutable execution pin. */
 export async function readMcpModelOperationIds(
   input: {
     scope: McpScope;
@@ -192,7 +193,6 @@ export async function readMcpModelOperationIds(
   const rows = await sql<{ operation_id: string; tool: FrozenMcpTool }[]>`
     select i.operation_id,i.payload->'tool' as tool
     from allrice_mcp_execution_inputs i
-    join allrice_mcp_execution_attempts a on a.operation_id=i.operation_id and a.result is not null
     join allrice_employee_runs e on e.run_id=i.run_id and e.owner_id=i.owner_id
       and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
       and e.session_id=${sessionId} and e.employee_assignment_id=${employeeAssignmentId}
@@ -250,10 +250,12 @@ export async function describeMcpRuntimeTool(
 ) {
   const args = McpDescribeInputSchema.parse(input.arguments);
   await managedMcpRunContext(input.context, database);
-  const { tool } = await resolveMcpRuntimeTool(
-    { context: input.context, ...args },
+  const tools = await readMcpModelConnectionTools(
+    { context: input.context, connectionId: args.connectionId },
     database,
   );
+  const tool = tools.find(({ name }) => name === args.tool);
+  if (!tool) throw new RuntimePolicyError('mcp_frozen_tool_not_allowed');
   await managedMcpRunContext(input.context, database);
   return {
     connectionId: tool.connectionId,

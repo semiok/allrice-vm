@@ -12,6 +12,7 @@ import {
   readScienceBundleSeries,
   reauthorizeScienceBoard,
   ScienceReviewBoardError,
+  ScienceCitationGateError,
 } from '@allrice/database';
 import { dEntryBearer, sendDEntryHttpProblem } from '../d-entry/http.js';
 import {
@@ -239,7 +240,10 @@ export function createScienceCitationRecheckHttp(
                 ? 'not_found'
                 : 'authorization_denied',
             )
-          : error,
+          : error instanceof ScienceCitationGateError &&
+              error.code === 'pack_not_enabled'
+            ? new DataAccessError('authorization_denied')
+            : error,
       );
     } finally {
       response.off('close', onClose);

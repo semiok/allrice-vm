@@ -29,8 +29,12 @@ export function mcpServicesDeploymentConfiguration() {
   return {
     callbackOrigin: process.env.ALLRICE_MCP_OAUTH_CALLBACK_ORIGIN,
     feishu: {
-      appId: feishu ? process.env.ALLRICE_FEISHU_APP_ID : undefined,
-      secret: feishu ? process.env.ALLRICE_FEISHU_APP_SECRET : undefined,
+      appId: feishu
+        ? process.env.ALLRICE_FEISHU_APP_ID?.trim() || undefined
+        : undefined,
+      secret: feishu
+        ? process.env.ALLRICE_FEISHU_APP_SECRET?.trim() || undefined
+        : undefined,
       credentialsKey,
     },
     hosted: {

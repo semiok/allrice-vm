@@ -552,39 +552,57 @@ export class DshHarnessAdapter implements HarnessAdapter {
       }
       if (method === 'allrice/mcp-model-catalog') {
         assertCurrentRun();
-        if (!authorizeRun) throw Error('DSH_RUN_SESSION_DENIED');
-        await authorizeRun();
-        assertCurrentRun();
         const connectionIds = UuidSchema.array()
           .max(128)
           .parse(params.connectionIds ?? []);
         const operationIds = UuidSchema.array()
           .max(128)
           .parse(params.operationIds ?? []);
-        const currentCatalog = await input.readMcpModelCatalog?.();
-        const managed = connectionIds.length
-          ? await input.readManagedMcpModelTools?.(connectionIds)
-          : undefined;
-        const results = operationIds.length
-          ? await input.readMcpModelOperationIds?.(operationIds)
-          : undefined;
-        assertCurrentRun();
-        return {
-          catalog: mcpCatalogInstructions(
-            currentCatalog,
-            runtime.deferredMcpSchemas === true,
-          ),
-          tools: [...(currentCatalog ?? []), ...(managed ?? [])].map(
-            ({ connectionId, name, description, inputSchema, risk }) => ({
-              connectionId,
-              name,
-              description,
-              inputSchema,
-              risk,
-            }),
-          ),
-          results: results ?? [],
-        };
+        try {
+          if (!authorizeRun) throw Error('DSH_RUN_SESSION_DENIED');
+          const validUntil = record(await authorizeRun())?.validUntil;
+          assertCurrentRun();
+          const currentCatalog = await input.readMcpModelCatalog?.();
+          const managed = connectionIds.length
+            ? await input.readManagedMcpModelTools?.(connectionIds)
+            : undefined;
+          const connections = connectionIds.length
+            ? await input.readMcpModelConnections?.(connectionIds)
+            : undefined;
+          const results = operationIds.length
+            ? await input.readMcpModelOperationIds?.(operationIds)
+            : undefined;
+          assertCurrentRun();
+          if (
+            typeof validUntil !== 'number' ||
+            !Number.isSafeInteger(validUntil) ||
+            validUntil <= Date.now()
+          )
+            throw Error('MCP_MODEL_AUTHORITY_EXPIRED');
+          return {
+            validUntil,
+            catalog: mcpCatalogInstructions(
+              currentCatalog,
+              runtime.deferredMcpSchemas === true,
+            ),
+            tools: [...(currentCatalog ?? []), ...(managed ?? [])].map(
+              ({ connectionId, name, description, inputSchema, risk }) => ({
+                connectionId,
+                name,
+                description,
+                inputSchema,
+                risk,
+              }),
+            ),
+            connections: connections ?? [],
+            results: results ?? [],
+          };
+        } catch (error) {
+          assertCurrentRun();
+          contentAuthorizationFailure ??= contentGuardFailure(error);
+          void runtime.client.interrupt(threadId).catch(() => {});
+          throw contentAuthorizationFailure;
+        }
       }
       if (method === 'allrice/personal-skill-check') {
         if (!input.contentGuard) throw Error('personal_skill_guard_unbound');

@@ -19,8 +19,10 @@ export function installMcpModelSendFence() {
       ) {
         const signal = init?.signal ?? request?.signal;
         signal?.throwIfAborted();
-        await verify();
+        const validUntil = await verify();
         signal?.throwIfAborted();
+        if (!Number.isSafeInteger(validUntil) || validUntil <= Date.now())
+          throw Error('MCP_MODEL_AUTHORITY_EXPIRED');
       }
     }
     return fetch(request, init);

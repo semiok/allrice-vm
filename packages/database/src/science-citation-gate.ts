@@ -922,6 +922,8 @@ export async function listScienceDeliveryReceiptsForThread(
   database: Db = getDatabase(),
 ): Promise<ScienceDeliveryReceiptDetail[]> {
   const ownerId = requireUserActorId(context);
+  if (!installationAllows('materialsScience'))
+    throw new ScienceCitationGateError('pack_not_enabled');
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
   const workspaceId = UuidSchema.parse(input.workspaceId).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
@@ -1005,6 +1007,8 @@ export async function getScienceDeliveryReceipt(
   database: Db = getDatabase(),
 ): Promise<ScienceDeliveryReceiptDetail> {
   const ownerId = requireUserActorId(context);
+  if (!installationAllows('materialsScience'))
+    throw new ScienceCitationGateError('pack_not_enabled');
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
   const workspaceId = UuidSchema.parse(input.workspaceId).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
@@ -1195,6 +1199,8 @@ export async function restoreScienceWarningDelivery(
   signal?: AbortSignal,
 ): Promise<void> {
   const ownerId = requireUserActorId(context);
+  if (!installationAllows('materialsScience'))
+    throw new ScienceCitationGateError('pack_not_enabled');
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
   const employeeInstanceId = UuidSchema.parse(
     selection.employeeInstanceId,
