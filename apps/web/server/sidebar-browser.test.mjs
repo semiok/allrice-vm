@@ -463,7 +463,7 @@ describe('sidebar browser Web host transport', () => {
             expiring.terminate();
           }
         }
-        expect(portalMethods).toEqual(Array(10).fill('HEAD'));
+        expect(portalMethods).toEqual(Array(11).fill('HEAD'));
       } finally {
         await gateway.close();
         for (const socket of carrier.clients) socket.terminate();

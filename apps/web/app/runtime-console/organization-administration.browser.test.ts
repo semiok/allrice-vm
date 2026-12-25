@@ -348,7 +348,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
             },
           });
           expect(invalid.status()).toBe(status);
-          expect(await invalid.json()).toMatchObject({ error: { code } });
+          expect(await invalid.json()).toEqual({ code });
         }
         expect(await (await context.request.get(endpoint)).json()).toEqual({
           appId: null,

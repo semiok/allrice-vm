@@ -123,6 +123,8 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       instanceId: randomUUID(),
       leaseEpoch: 1,
     };
+    await db`insert into allrice_users(id,email,display_name,password_hash)
+      values(${binding.personId},${binding.personId + '@example.test'},'Fixture','not-a-real-password')`;
     await db`insert into person_virtual_machines
       (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt)
       values (${binding.personId},${binding.organizationId},${binding.vmId},
@@ -241,8 +243,6 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
   ) {
     const { personId, organizationId, workspaceId } = f.origin;
     return db.begin(async (tx) => {
-      await tx`insert into allrice_users(id,email,display_name,password_hash)
-        values(${personId},${personId + '@example.test'},'Fixture','not-a-real-password')`;
       await tx`insert into allrice_organizations(id,slug,name)
         values(${organizationId},${organizationId},'Fixture')`;
       await tx`insert into allrice_workspaces(id,organization_id,slug,name)

@@ -1,5 +1,5 @@
 import { UuidSchema } from '@allrice/contracts';
-export { accountDisabledLoginId } from '../api-problem';
+import { accountDisabledLoginId } from '../api-problem';
 import {
   broadcastAuthEpoch,
   markAccountDisabledToastShown,
@@ -13,6 +13,8 @@ import {
 
 const intentKey = 'allrice:account-disabled-login';
 const exits = new Map<string, Promise<boolean>>();
+
+export { accountDisabledLoginId };
 
 export function takeAccountDisabledIntent() {
   try {

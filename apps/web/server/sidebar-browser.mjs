@@ -402,12 +402,13 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             if (
               signal.aborted ||
               binary ||
-              upstream.readyState !== WebSocket.OPEN ||
               upstream.bufferedAmount > sidebarBrowserPayloadBytes * 2
             ) {
               stop();
               return;
             }
+            if (upstream.readyState !== WebSocket.OPEN)
+              return release(false, true);
             upstream.send(message, { binary: false, compress: false });
           });
           const replies = [];
@@ -493,12 +494,14 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
           for (const peer of peers)
             peer.on('pong', () => waitingForPong.delete(peer));
           heartbeat = setInterval(() => {
-            if (waitingForPong.size) return stop();
+            if (waitingForPong.size)
+              return release(false, waitingForPong.has(upstream));
             for (const peer of peers) {
-              if (peer.readyState !== WebSocket.OPEN) return stop();
+              if (peer.readyState !== WebSocket.OPEN)
+                return release(false, peer === upstream);
               waitingForPong.add(peer);
               peer.ping(undefined, peer === upstream, (error) => {
-                if (error) stop();
+                if (error) release(false, peer === upstream);
               });
             }
           }, sidebarBrowserHeartbeatMs).unref();
