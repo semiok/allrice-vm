@@ -429,6 +429,7 @@ suite(
       function pauseDispatch() {
         const { entered, resume } = gate();
         const finished = deferred<boolean>();
+        const publishBy = deferred<AbortSignal>();
         dispatch.mockImplementationOnce(async (...args) => {
           entered.resolve();
           await resume.promise;
@@ -439,9 +440,11 @@ suite(
           } catch (error) {
             finished.resolve(false);
             throw error;
+          } finally {
+            publishBy.resolve(AbortSignal.timeout(1_000));
           }
         });
-        return { entered, resume, finished };
+        return { entered, resume, finished, publishBy: publishBy.promise };
       }
       function pauseCreate(when: 'before' | 'after') {
         const { entered, resume } = gate();
@@ -539,28 +542,29 @@ suite(
         return DEntryNativePrewarmAcceptedSchema.parse(await response.json())
           .ticket.operationId;
       }
-      function nextPrewarmCompletion(stage: 'worker' | 'vm' = 'worker') {
-        const operation = stage === 'vm' ? dispatch : startPrewarm;
-        const index = operation.mock.calls.length;
+      function nextPrewarmCompletion() {
+        const index = startPrewarm.mock.calls.length;
         return () =>
           vi.waitFor(
             () => {
-              const result = operation.mock.settledResults[index];
+              const result = startPrewarm.mock.settledResults[index];
               if (!result || result.type === 'incomplete')
-                throw Error(
-                  `Prewarm ${stage} operation ${index + 1} did not finish`,
-                );
+                throw Error(`Prewarm operation ${index + 1} did not finish`);
             },
             { timeout: 5_000, interval: 20 },
           );
       }
+      function nextColdPublication() {
+        const startup = pauseDispatch();
+        startup.resume.resolve();
+        return () => vi.waitFor(() => startup.publishBy, { timeout: 5_000 });
+      }
       async function openColdTicket(loginToken = login.token) {
-        // Join only physical startup. The editor proof and HTTP publication
-        // still have to finish under the original status deadline.
-        const complete = nextPrewarmCompletion('vm');
+        // Start the status deadline when physical startup finishes. The editor
+        // proof and HTTP publication still share the original one-second budget.
+        const publication = nextColdPublication();
         const operationId = await openTicket(loginToken);
-        await complete();
-        return operationId;
+        return { operationId, deadline: await publication() };
       }
       async function status(
         operationId: string,
@@ -579,13 +583,19 @@ suite(
         return { status: response.status, json: await response.json() };
       }
       async function ready(
-        operationId: string,
+        ticket: string | { operationId: string; deadline: AbortSignal },
         loginToken = login.token,
         timeout?: number,
       ) {
-        // Synchronize with asynchronous publication under the original login
-        // and ticket. Callers that test a deadline pass their own budget.
-        const deadline = AbortSignal.timeout(timeout ?? 5_000);
+        // Plain tickets allow asynchronous publication. Cold tickets carry
+        // the budget anchored to physical startup completion.
+        const { operationId, deadline } =
+          typeof ticket === 'string'
+            ? {
+                operationId: ticket,
+                deadline: AbortSignal.timeout(timeout ?? 5_000),
+              }
+            : ticket;
         let stage = 'status';
         let observed: Awaited<ReturnType<typeof status>> | undefined;
         try {
@@ -722,6 +732,7 @@ suite(
         openTicket,
         openColdTicket,
         nextPrewarmCompletion,
+        nextColdPublication,
         status,
         ready,
         row,
@@ -778,7 +789,10 @@ suite(
           expect(await f.status(originalTicket)).toEqual(expiredTicket);
           replacement.resume.resolve();
           expect(await replacement.finished.promise).toBe(true);
-          const binding = await f.ready(replacementTicket);
+          const binding = await f.ready({
+            operationId: replacementTicket,
+            deadline: await replacement.publishBy,
+          });
           expect(binding.vmId).not.toBe(predecessor.vmId);
           expect(binding.leaseEpoch).toBe(1);
           if (pending) {
@@ -831,7 +845,7 @@ suite(
         await f.purge(predecessor.vmId);
         expect(await f.deletionFence()).toBe(fence);
         const replacement = await f.openColdTicket();
-        expect(replacement).not.toBe(original);
+        expect(replacement.operationId).not.toBe(original);
         expect(await f.ready(replacement)).toMatchObject({
           vmId: expect.not.stringContaining(predecessor.vmId),
           leaseEpoch: 1,
@@ -858,7 +872,9 @@ suite(
         failImageCreation = true;
         const failed = await f.openColdTicket(independent);
         await vi.waitFor(async () =>
-          expect(await f.status(failed, independent)).toEqual(failedTicket),
+          expect(await f.status(failed.operationId, independent)).toEqual(
+            failedTicket,
+          ),
         );
         failImageCreation = false;
         const predecessor = await f.row();
@@ -904,7 +920,7 @@ suite(
         expect((await post(token, retain)).status).toBe(200);
         expect(await f.deletionFence()).toBe(fence);
         const restored = await f.openColdTicket();
-        expect(restored).not.toBe(original);
+        expect(restored.operationId).not.toBe(original);
         expect(await f.ready(restored)).toMatchObject({
           vmId: prior.vmId,
           leaseEpoch: 1,
@@ -1042,7 +1058,7 @@ suite(
       try {
         expect(await store.read(f.personId)).toBeNull();
         const paused = f.pauseCreate('after');
-        const complete = f.nextPrewarmCompletion('vm');
+        const publication = f.nextColdPublication();
         const original = await f.openTicket();
         await paused.entered.promise;
         const reserved = await f.row();
@@ -1065,8 +1081,12 @@ suite(
         expect(f.dispatch).toHaveBeenCalledOnce();
         expect(f.proof).not.toHaveBeenCalled();
         paused.resume.resolve();
-        await complete();
-        expect(await f.ready(original)).toMatchObject({
+        expect(
+          await f.ready({
+            operationId: original,
+            deadline: await publication(),
+          }),
+        ).toMatchObject({
           vmId: reserved.vmId,
           leaseEpoch: 1,
           instanceId: expect.any(String),
@@ -1183,7 +1203,7 @@ suite(
           });
           const hot = await f.openTicket();
           await proving.promise;
-          expect(hot).not.toBe(starter);
+          expect(hot).not.toBe(starter.operationId);
           expect(await f.status(hot)).toEqual({
             status: 200,
             json: { state: 'starting' },
@@ -1204,7 +1224,9 @@ suite(
           expect(await f.leaseRowVersion()).toEqual(healthy);
           resume.resolve();
           expect(await f.ready(hot)).toEqual(binding);
-          expect(await f.ready(starter, independent)).toEqual(binding);
+          expect(await f.ready(starter.operationId, independent)).toEqual(
+            binding,
+          );
           expect(f.dispatch).toHaveBeenCalledTimes(2);
           const [, employee, input] = f.dispatch.mock.calls[1]!;
           expect(employee).toEqual(f.identity);
@@ -1242,7 +1264,6 @@ suite(
               throw new PersonVmError('RUNTIME_NOT_READY');
             },
           );
-          const completeHot = f.nextPrewarmCompletion();
           const hot = await f.openTicket();
           await proving.promise;
           const threadChecks = vi.fn();
@@ -1300,7 +1321,6 @@ suite(
           }
           finish.resolve();
           if (waiting) {
-            await completeHot();
             await vi.waitFor(async () =>
               expect(await f.status(hot)).toEqual(failedTicket),
             );
@@ -1701,7 +1721,12 @@ suite(
         expect(
           await vi.waitFor(() => replacement.finished.promise, startupWait),
         ).toBe(true);
-        expect(await f.ready(next)).toMatchObject({
+        expect(
+          await f.ready({
+            operationId: next,
+            deadline: await replacement.publishBy,
+          }),
+        ).toMatchObject({
           vmId: expect.not.stringContaining(prior.vmId),
           leaseEpoch: 1,
         });
