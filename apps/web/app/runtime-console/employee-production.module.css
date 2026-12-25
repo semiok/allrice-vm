@@ -90,15 +90,6 @@
 .employee:disabled {
   cursor: default;
 }
-.avatar {
-  flex: none;
-  display: grid;
-  place-items: center;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  font-weight: 500;
-}
 .employeeCopy {
   display: grid;
   gap: 4px;
@@ -397,7 +388,7 @@
 }
 .colorOptions {
   display: grid;
-  grid-template-columns: repeat(5, minmax(0, 1fr));
+  grid-template-columns: repeat(6, minmax(0, 1fr));
   gap: 12px 8px;
   max-width: 520px;
 }
@@ -425,12 +416,7 @@
   cursor: pointer;
 }
 .colorSwatch {
-  display: grid;
-  place-items: center;
-  width: 28px;
-  height: 28px;
-  border: 1px solid var(--admin-control-border);
-  border-radius: 7px;
+  border-radius: 50%;
 }
 .colorOption input:checked + .colorSwatch {
   outline: 2px solid var(--admin-focus);
@@ -447,15 +433,6 @@
   margin-top: 16px;
   padding-top: 16px;
   border-top: 1px solid var(--admin-border);
-}
-.colorPreview > span {
-  display: grid;
-  place-items: center;
-  flex: none;
-  width: 32px;
-  height: 32px;
-  border-radius: 8px;
-  font-weight: 500;
 }
 .colorPreview small {
   display: block;
@@ -687,9 +664,6 @@
   }
   .actions {
     gap: 8px;
-  }
-  .colorOptions {
-    grid-template-columns: repeat(3, minmax(0, 1fr));
   }
   .audit > div {
     flex-direction: column;

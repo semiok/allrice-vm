@@ -28,9 +28,10 @@ export async function POST(
         context,
         (await params).id,
         await request.json(),
+        { requireArchiveSource: true },
       ),
     });
   } catch (error) {
-    return employeeHubErrorResponse(error);
+    return employeeHubErrorResponse(error, { lockUnavailable: true });
   }
 }

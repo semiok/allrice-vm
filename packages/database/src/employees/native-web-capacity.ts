@@ -1,12 +1,12 @@
 import type postgres from 'postgres';
 import type { DEntryRolloutPolicy, RequestContext } from '@allrice/contracts';
+import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
 import { readDEntryReleasePolicy } from '../d-entry-release-policy.ts';
 import { readServicePersonVmEmployeePortSlots } from '../service-build-identity.ts';
 import { EmployeeAccessBusyError } from './employee-access-cancellation.ts';
 import { EmployeeInstanceError } from './employee-instances.ts';
 import {
-  readNativeWebEmployeeIds,
   readNativeWebEmployeeIdsBatch,
   rosterOwnerKey,
   type NativeWebCapacityEntry,
@@ -15,11 +15,48 @@ import {
 type Tx = postgres.TransactionSql;
 type Owner = DEntryRolloutPolicy['selections'][number];
 
+type PreparedNativeWebSlots = () => number;
+
+/** Prepare the sealed default only when the unlocked VM snapshot needs it.
+ * Admission reads the current VM under lock and refuses a stale preparation
+ * if that read needs a default that was not prepared. */
+export async function prepareNativeWebSlots(
+  context: RequestContext,
+): Promise<PreparedNativeWebSlots> {
+  if (context.actor.type !== 'user') return requirePreparedDefaultSlots;
+
+  try {
+    const vm = await getDatabase().begin('read only', async (tx) => {
+      await tx`set local lock_timeout='500ms'`;
+      return readVm(tx, context.actor.id);
+    });
+    if (
+      vm &&
+      (vm.organization_id !== context.organizationId.toLowerCase() ||
+        vm.verified_web_slot_capacity !== null ||
+        isUnsettledVm(vm))
+    )
+      return requirePreparedDefaultSlots;
+
+    const slots = await readServicePersonVmEmployeePortSlots();
+    return () => slots;
+  } catch (error) {
+    // A committed receipt or a newly verified VM can still settle the write.
+    return () => {
+      throw error;
+    };
+  }
+}
+
 const rosterRefusals = new WeakSet<Error>();
 
 function refuseRoster(error: Error): never {
   rosterRefusals.add(error);
   throw error;
+}
+
+function requirePreparedDefaultSlots(): never {
+  return refuseRoster(new EmployeeAccessBusyError());
 }
 
 /** Background refresh may defer only the original errors from this gate. */
@@ -51,6 +88,13 @@ type VmCapacityRow = {
   verified_web_slot_capacity: number | null;
 };
 
+function isUnsettledVm(vm: VmCapacityRow): boolean {
+  return (
+    vm.lease_owner !== null ||
+    !['stopped', 'cold', 'deleted'].includes(vm.phase)
+  );
+}
+
 function rethrowLockError(error: unknown): never {
   if (
     error &&
@@ -63,15 +107,14 @@ function rethrowLockError(error: unknown): never {
 }
 
 async function readVm(
-  tx: Tx,
+  sql: Tx,
   personId: string,
-  lock = true,
 ): Promise<VmCapacityRow | undefined> {
   try {
-    const [row] = await tx<
+    const [row] = await sql<
       VmCapacityRow[]
     >`select person_id,organization_id,phase,lease_owner,verified_web_slot_capacity
-      from person_virtual_machines where person_id=${personId} ${lock ? tx`for share nowait` : tx``}`;
+      from person_virtual_machines where person_id=${personId}`;
     return row;
   } catch (error) {
     rethrowLockError(error);
@@ -101,6 +144,7 @@ async function assertCapacities(
   tx: Tx,
   items: readonly { owner: Owner; after: number }[],
   enrolling: boolean,
+  preparedDefaultSlots?: number | PreparedNativeWebSlots,
 ) {
   if (!items.length) return;
   const personIds = items.map(({ owner }) => owner.personId.toLowerCase());
@@ -126,9 +170,13 @@ async function assertCapacities(
       for (const [id, row] of await readVms(tx, missing)) vms.set(id, row);
     }
   }
-  let defaultSlots: number | undefined;
+  let defaultSlots =
+    typeof preparedDefaultSlots === 'number' ? preparedDefaultSlots : undefined;
   const readDefaultSlots = async () =>
-    (defaultSlots ??= await readServicePersonVmEmployeePortSlots());
+    (defaultSlots ??=
+      typeof preparedDefaultSlots === 'function'
+        ? preparedDefaultSlots()
+        : await readServicePersonVmEmployeePortSlots());
   for (const { owner, after } of items) {
     const refusal = await nativeWebCapacityRefusal(
       vms.get(owner.personId.toLowerCase()),
@@ -139,15 +187,6 @@ async function assertCapacities(
     );
     if (refusal) refuseRoster(refusal);
   }
-}
-
-async function assertCapacity(
-  tx: Tx,
-  owner: Owner,
-  after: number,
-  enrolling: boolean,
-) {
-  await assertCapacities(tx, [{ owner, after }], enrolling);
 }
 
 async function nativeWebCapacityRefusal(
@@ -161,12 +200,7 @@ async function nativeWebCapacityRefusal(
     if (enrolling) return new DataAccessError('authorization_denied');
     vm = undefined;
   }
-  if (
-    enrolling &&
-    vm?.verified_web_slot_capacity === null &&
-    (vm.lease_owner !== null ||
-      !['stopped', 'cold', 'deleted'].includes(vm.phase))
-  )
+  if (enrolling && vm?.verified_web_slot_capacity === null && isUnsettledVm(vm))
     return new EmployeeInstanceError(
       'employee_port_slots_full',
       '当前工作台还没确认停机，停机后可以创建更多员工。',
@@ -184,22 +218,34 @@ export async function hasNativeWebEmployeeRestoreCapacity(
   owner: Owner,
   tx: Tx,
 ) {
-  const vm = await readVm(tx, owner.personId, false);
-  const roster = await readNativeWebEmployeeIds(tx, owner, true);
-  return !(await nativeWebCapacityRefusal(vm, owner, roster.size + 1, true));
+  const vm = await readVm(tx, owner.personId);
+  const roster = await readNativeWebEmployeeIdsBatch(tx, [owner], true);
+  return !(await nativeWebCapacityRefusal(
+    vm,
+    owner,
+    roster.get(rosterOwnerKey(owner))!.size + 1,
+    true,
+  ));
 }
 
 /** Self-service already holds the current user's identity and rollout locks. */
 export async function assertNativeWebEmployeeCapacity(
   context: RequestContext,
   tx: Tx,
+  additions = 1,
+  defaultSlots: number | PreparedNativeWebSlots = requirePreparedDefaultSlots,
 ) {
   const owner = {
     personId: context.actor.id.toLowerCase(),
     organizationId: context.organizationId.toLowerCase(),
   };
-  const roster = await readNativeWebEmployeeIds(tx, owner, true);
-  await assertCapacity(tx, owner, roster.size + 1, true);
+  const rosters = await readNativeWebEmployeeIdsBatch(tx, [owner], true);
+  await assertCapacities(
+    tx,
+    [{ owner, after: rosters.get(rosterOwnerKey(owner))!.size + additions }],
+    true,
+    defaultSlots,
+  );
 }
 
 type ChangeScope =

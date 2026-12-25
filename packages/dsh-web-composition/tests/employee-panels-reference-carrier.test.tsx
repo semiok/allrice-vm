@@ -533,6 +533,22 @@ it('keeps the three real component constructors and original synthetic state pro
   }
 });
 
+it('keeps the selected employee accent in the capabilities header', () => {
+  const panel = renderToStaticMarkup(
+    <EmployeeCapabilitiesPanel
+      employeeName="Rice"
+      accentColor="rose"
+      scopeKey="employee-rice"
+      active
+      onRead={() => {}}
+      showSkills={false}
+    >
+      <span>能力列表</span>
+    </EmployeeCapabilitiesPanel>,
+  );
+  expect(panel).toContain('data-employee-avatar="rose"');
+});
+
 it('registers a callable contribution in real Cordis/slot lifetimes and releases its native session hold', async () => {
   const ctx = new Context();
   contexts.push(ctx);

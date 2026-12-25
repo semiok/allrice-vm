@@ -10,7 +10,6 @@ import {
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
-  IconUserOutlineRegular,
   IconUsersOutlineRegular,
   StateDot,
   Tag,
@@ -23,15 +22,16 @@ import {
   resolveEmployeeAccent,
   type DEntryDelegationTeam,
   type DEntryTaskQueueState,
-  type EmployeeAccentColor,
 } from '@allrice/contracts';
 import type { EmployeeTeamTaskDock } from './employee-team-display';
+import type { ReadonlyEmployeeDirectory } from './workbench-features/scope';
 import type { EmployeeAccountActiveRoot } from './employee-account-workbench';
 import type { bindEmployeeDelegationSidebar } from './employee-delegation-sidebar';
 import { DelegationTaskActions } from './employee-delegation-card';
 import { DelegationTeamPopover } from './employee-delegation-popover';
 import { sessionHistoryDenied } from './employee-sidebar-history';
 import { durationText } from '../../../apps/web/lib/chatflow/cloud-operation-presenter';
+import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
 import css from './employee-delegation-team.module.css';
 
 const header = 'conversation.session.header.actions';
@@ -54,6 +54,15 @@ const status: Record<DEntryTaskQueueState, [string, StateDotState]> = {
 
 type Member = DEntryDelegationTeam['lead'];
 type Task = DEntryDelegationTeam['tasks'][number];
+
+function useMemberAccent(directory: ReadonlyEmployeeDirectory, member: Member) {
+  return useSyncExternalStore(directory.subscribe, () => {
+    const employee = directory.get(member.employeeInstanceId);
+    return employee?.workspaceId === member.workspaceId
+      ? employee.accentColor
+      : undefined;
+  });
+}
 
 function teamMembers(view: DEntryDelegationTeam, threadId: string) {
   const colleagues = new Map<string, Task>();
@@ -87,7 +96,7 @@ function MemberCard({
   dot,
   current,
   highlight,
-  accent,
+  directory,
   disabled,
   onOpen,
 }: {
@@ -96,10 +105,11 @@ function MemberCard({
   dot?: StateDotState;
   current: boolean;
   highlight: boolean;
-  accent?: EmployeeAccentColor;
+  directory: ReadonlyEmployeeDirectory;
   disabled: boolean;
   onOpen(): void;
 }) {
+  const accent = useMemberAccent(directory, member);
   const currentStyle = current
     ? ({
         '--dsw-alias-state-business-primary':
@@ -129,11 +139,12 @@ function MemberCard({
         onClick={onOpen}
       >
         <span className={css.memberDot}>
-          {dot ? (
-            <StateDot state={dot} />
-          ) : (
-            <IconUserOutlineRegular size={14} className={css.inactiveIcon} />
-          )}
+          <EmployeeAvatar
+            name={member.employeeName}
+            accentColor={accent ?? member.accentColor}
+            working={dot === 'ongoing'}
+            size={18}
+          />
         </span>
         <span className={css.memberText}>
           <span className={css.memberName}>
@@ -192,6 +203,12 @@ export function DelegationTeamTaskCard({
   return (
     <article className={css.task}>
       <div className={css.taskTitle}>
+        <EmployeeAvatar
+          name={task.employeeName}
+          accentColor={task.accentColor}
+          working={dot === 'ongoing'}
+          size={24}
+        />
         <strong>{task.employeeName}</strong>
         <span className={css.taskState}>
           <StateDot state={dot} /> {task.state === 'running' ? '进行中' : label}
@@ -224,9 +241,7 @@ export function bindEmployeeDelegationTeam(
   dock: EmployeeTeamTaskDock,
   sidebar: ReturnType<typeof bindEmployeeDelegationSidebar>,
   isTeamSession: (threadId: string) => boolean,
-  employeeAccent: (
-    employeeInstanceId: string,
-  ) => EmployeeAccentColor | undefined,
+  employeeDirectory: ReadonlyEmployeeDirectory,
 ) {
   // The upstream TeamAction is registered as a closed component and jumps
   // between native child sessions. Use its public primitives and layout for
@@ -488,11 +503,7 @@ export function bindEmployeeDelegationTeam(
                     highlight={
                       member.threadId === threadId && members.length > 1
                     }
-                    accent={
-                      member.threadId === threadId
-                        ? employeeAccent(member.employeeInstanceId)
-                        : undefined
-                    }
+                    directory={employeeDirectory}
                     disabled={!sidebar.canOpen(member)}
                     onOpen={() => openConversation(member)}
                   />
@@ -544,6 +555,8 @@ export function bindEmployeeDelegationTeam(
   }: Omit<Parameters<typeof DelegationTeamTaskCard>[0], 'stop'> & {
     owner: EmployeeAccountActiveRoot;
   }) {
+    const accentColor =
+      useMemberAccent(employeeDirectory, task) ?? task.accentColor;
     const stopStatus = useSyncExternalStore(sidebar.subscribe, () =>
       sidebar.canCancelTask(owner, task)
         ? (sidebar.stopStatus(owner, task) ?? 'ready')
@@ -552,7 +565,7 @@ export function bindEmployeeDelegationTeam(
     return (
       <DelegationTeamTaskCard
         {...actions}
-        task={task}
+        task={{ ...task, accentColor }}
         stop={
           stopStatus
             ? {

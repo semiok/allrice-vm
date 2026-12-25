@@ -1,0 +1,48 @@
+.avatar {
+  display: inline-block;
+  vertical-align: middle;
+  flex: none;
+}
+
+.seed,
+.arc {
+  transform-origin: 64px 64px;
+}
+
+.avatar[data-working] .seed {
+  animation: floatSeed 2.4s ease-in-out infinite;
+  animation-delay: var(--dew-phase);
+}
+
+.arc {
+  animation: turn 2.4s linear infinite;
+  animation-delay: var(--dew-phase);
+}
+
+@keyframes floatSeed {
+  0%,
+  100% {
+    transform: translate(0, 6px) rotate(7deg) scale(0.92);
+  }
+
+  50% {
+    transform: translate(0, -7px) rotate(-9deg) scale(0.92);
+  }
+}
+
+@keyframes turn {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .avatar[data-working] .seed,
+  .arc {
+    animation: none;
+  }
+
+  .arc {
+    display: none;
+  }
+}

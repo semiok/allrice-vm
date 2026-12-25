@@ -1,16 +1,9 @@
 'use client';
 
-import {
-  Children,
-  Fragment,
-  useLayoutEffect,
-  useRef,
-  type ReactNode,
-} from 'react';
+import { Children, Fragment, useLayoutEffect, type ReactNode } from 'react';
 import { DisclosureRow } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useProcessDisclosure } from './work-process-reading-state';
 import styles from './dsh-saas.module.css';
-import { useWorkProcessPulse } from './work-process-pulse';
 
 /** Shared main/child process chrome. The caller supplies authorized facts;
  * this view owns only disclosure and container-responsive layout. */
@@ -46,8 +39,6 @@ export function WorkProcessStepView({
   details?: readonly { label: string; value: ReactNode }[];
   children?: ReactNode;
 }) {
-  const root = useRef<HTMLDivElement>(null);
-  useWorkProcessPulse(root);
   const keys = [...new Set([id, ...disclosureIds])].map((id) => `step:${id}`);
   const [manualOpen, setOpen] = useProcessDisclosure(
     disclosureIds.length ? keys : keys[0]!,
@@ -72,7 +63,6 @@ export function WorkProcessStepView({
       : status;
   return (
     <div
-      ref={root}
       className={styles.processStep}
       data-step-id={id}
       data-status={status}

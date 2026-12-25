@@ -2,6 +2,7 @@
 import { randomUUID } from 'node:crypto';
 import { expect } from 'vitest';
 import type {
+  EmployeeAccentColor,
   PlatformEmployeeDefinition,
   SkillBundle,
 } from '@allrice/contracts';
@@ -15,7 +16,7 @@ import { approveSyntheticCurrentEmployeeExecution } from './current-execution.fi
 import type { getDatabase } from './core/client.ts';
 export async function createEmployeeAdministrationFixture(
   db: ReturnType<typeof getDatabase>,
-  options: { name?: string } = {},
+  options: { name?: string; accentColor?: EmployeeAccentColor } = {},
 ) {
   // Synthetic database-only approval, not a measured executable artifact.
   // Real native acceptance supplies its own independently measured exact ID.
@@ -37,7 +38,11 @@ export async function createEmployeeAdministrationFixture(
     key,
     name: options.name ?? 'Synthetic publication',
     description: 'Only synthetic package authority checks',
-    appearance: { avatarType: 'initials', avatarValue: 'P' },
+    appearance: {
+      avatarType: 'initials',
+      avatarValue: 'P',
+      ...(options.accentColor && { accentColor: options.accentColor }),
+    },
     identity: {
       role: 'Reviewer',
       mission: 'Test',

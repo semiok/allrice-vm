@@ -72,15 +72,6 @@
   gap: var(--ar-space-1);
   vertical-align: middle;
 }
-.deliveryAuthor .employeeAvatar {
-  display: inline-grid;
-  place-items: center;
-  flex: none;
-  width: 18px;
-  height: 18px;
-  border-radius: var(--ar-radius-xs);
-  font: var(--ar-font-caption);
-}
 .metadata {
   display: grid;
   align-items: baseline;

@@ -21,6 +21,7 @@ import {
 import { createBrowserArtifacts } from './browser-artifacts';
 import {
   nativeConversation,
+  clickSidebarNewSession,
   timeIdleNewSessionClick,
 } from './new-session-guide.browser-cases';
 import {
@@ -42,6 +43,15 @@ const controls = '/api/v1/d-entry/account/';
 const title = { a: '内部工作计划', b: '季度数据分析', c: '采购交接清单' };
 const name = { a: '产品策划', b: '数据分析', c: '采购协调' };
 const pendingPlugin = '[data-allrice-plugin-pending]';
+
+async function openSidebarEmployeeDetails(page: Page, employee: string) {
+  const sidebar = page.locator('#chat-sidebar');
+  await sidebar.getByRole('treeitem', { name: employee, exact: true }).hover();
+  await sidebar
+    .getByRole('button', { name: `${employee}的员工操作`, exact: true })
+    .click();
+  await page.getByRole('menuitem', { name: '员工详情', exact: true }).click();
+}
 
 declare global {
   interface Window {
@@ -1045,9 +1055,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             first.root.nativeSessionId,
           ),
         ).toBe(false);
-        await page
-          .getByRole('button', { name: '查看' + name.b + '详情', exact: true })
-          .click({ timeout: 7_000 });
+        await openSidebarEmployeeDetails(page, name.b);
         const brand = page
           .getByRole('dialog', {
             name: name.b + '员工详情',
@@ -1217,7 +1225,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               name: '和 ' + name.a + ' 开新会话',
               exact: true,
             })
-            .click();
+            .press('Enter');
           await draftCard.waitFor();
           await setWidth(1700);
           await expectAligned(draftCard, dragged);
@@ -1240,15 +1248,20 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const toggle = draft.getByRole('switch', {
           name: '当前会话的团队任务',
         });
-        const colors = ['blue', 'amber', 'coral', 'blue'] as const;
-        const names = ['小蓝哥', '小明哥', '小红妹', '小蓝哥'];
-        for (const [index, color] of colors.entries()) {
+        const choices = [
+          ['小蓝哥', 'blue'],
+          ['小红妹', 'coral'],
+          ['小明哥', 'blue'],
+          ['小红妹', 'coral'],
+          ['小蓝哥', 'blue'],
+        ] as const;
+        for (const [index, [employeeName, color]] of choices.entries()) {
           await sidebar
             .getByRole('button', {
-              name: '和 ' + names[index] + ' 开新会话',
+              name: '和 ' + employeeName + ' 开新会话',
               exact: true,
             })
-            .click();
+            .press('Enter');
           await editor.fill('草稿主题色');
           expect(await toggle.count()).toBe(0);
           const expected = await send.evaluate((node, accent) => {
@@ -1530,12 +1543,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             name: name.a + '员工详情',
             exact: true,
           });
-          await sidebar
-            .getByRole('button', {
-              name: '查看' + name.a + '详情',
-              exact: true,
-            })
-            .click();
+          await openSidebarEmployeeDetails(page, name.a);
           const brand = detail.getByRole('button', {
             name: '品牌自媒体',
             exact: true,
@@ -1952,6 +1960,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await row.getAttribute('aria-selected')).toBe('false');
         expect(await loading.count()).toBe(0);
         await sidebar
+          .getByRole('treeitem', { name: name.a, exact: true })
+          .hover();
+        await sidebar
           .getByRole('button', {
             name: '和 ' + name.a + ' 开新会话',
           })
@@ -2047,6 +2058,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       async (sidebarState) => {
         const { page, bootstrap, first, next, calls, interceptSelect } =
           await open();
+        page.setDefaultTimeout(7_000);
         const allowSelection = Promise.withResolvers<void>();
         const allowDirectory = Promise.withResolvers<void>();
         let directoryReads = 0;
@@ -2073,11 +2085,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             });
           });
           const sidebar = page.locator('#chat-sidebar');
+          const drawer = sidebar.and(page.locator('[aria-modal="true"]'));
+          const hiddenDrawer = sidebar.and(
+            page.locator('[data-mobile-hidden]:not([aria-modal])'),
+          );
           const expand = page.getByRole('button', {
             name: '展开侧边栏',
             exact: true,
           });
-          if (await expand.isVisible()) await expand.click();
+          await drawer.or(hiddenDrawer).waitFor({ state: 'attached' });
+          if (await hiddenDrawer.count()) await expand.click();
+          await drawer.waitFor();
           const colleague = sidebar.getByRole('region', {
             name: name.b,
             exact: true,
@@ -2086,17 +2104,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await sidebar
             .getByRole('button', { name: '自动化任务', exact: true })
             .click();
+          await hiddenDrawer.waitFor({ state: 'attached' });
           await expect.poll(() => directoryReads).toBeGreaterThan(0);
           const tasks = page.getByTestId('task-manager-page');
           const create = tasks
             .getByRole('button', { name: /^新建(?:任务)?$/ })
             .first();
-          const reading = tasks
-            .getByRole('button', { name: '正在读取员工…' })
-            .first();
+          // The open drawer can obscure the manager. Verify the pending label
+          // in the DOM so its cancellation is independent of accessibility.
+          const reading = tasks.locator('button', {
+            hasText: /^正在读取员工…$/,
+          });
           await create.click();
-          await reading.waitFor();
+          await reading.first().waitFor();
           await expand.click();
+          await drawer.waitFor();
           await colleague
             .getByRole('treeitem')
             .filter({ hasText: title.b })
@@ -2104,30 +2126,28 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await expect
             .poll(() => calls.at(-1)?.threadId)
             .toBe(next.root.threadId);
-          await sidebar.getByRole('button', { name: '收起侧边栏' }).click();
-          if (sidebarState === 'reopened') await expand.click();
+          await drawer.getByRole('button', { name: '收起侧边栏' }).click();
+          await hiddenDrawer.waitFor({ state: 'attached' });
+          if (sidebarState === 'reopened') {
+            await expand.click();
+            await drawer.waitFor();
+          }
           allowDirectory.resolve();
-          await reading.waitFor({ state: 'detached' });
+          await expect.poll(() => reading.count()).toBe(0);
           expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
           expect(
-            await page.getByRole('dialog', { name: '选择员工' }).count(),
+            await page
+              .getByRole('dialog', { name: '选择员工', includeHidden: true })
+              .count(),
           ).toBe(0);
           allowSelection.resolve();
           await expect
             .poll(() => page.evaluate(() => window.__f0.selection().thread))
             .toBe(next.root.threadId);
           if (sidebarState === 'reopened') {
-            await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
+            await drawer.getByRole('button', { name: '收起侧边栏' }).waitFor();
           } else {
-            await expect
-              .poll(() =>
-                sidebar.evaluate(
-                  (node) =>
-                    node.hasAttribute('data-mobile-hidden') &&
-                    node.getAttribute('aria-modal') === null,
-                ),
-              )
-              .toBe(true);
+            await hiddenDrawer.waitFor({ state: 'attached' });
             await sidebar
               .getByRole('button', { name: '收起侧边栏' })
               .waitFor({ state: 'hidden' });
@@ -2174,6 +2194,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           });
         });
+        await page.getByRole('treeitem', { name: name.b, exact: true }).hover();
         await page
           .getByRole('button', {
             name: '和 ' + name.b + ' 开新会话',
@@ -2318,7 +2339,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             name: '和 ' + name.b + ' 开新会话',
             exact: true,
           });
-          await plus.click();
+          await clickSidebarNewSession(plus);
           const retry = page.getByRole('button', { name: '重试', exact: true });
           await retry.waitFor({ timeout: 7_000 });
           await expect
@@ -2383,7 +2404,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await page.waitForFunction(previousSelectionConfirmed, first.root, {
               timeout: 7_000,
             });
-            await plus.click();
+            await clickSidebarNewSession(plus);
             await expect.poll(() => replacement).toBeDefined();
             const newRoot = replacement!;
             await page
@@ -2518,7 +2539,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         name: '和 ' + name.b + ' 开新会话',
       });
       try {
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await expect.poll(() => blankRoots.size).toBe(1);
         const first = [...blankRoots.values()][0]!;
         await page
@@ -2526,7 +2547,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           .getByRole('textbox')
           .waitFor();
         await pauseAutomation(first);
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await expect.poll(() => blankRoots.size).toBe(2);
         const next = [...blankRoots.values()][1]!;
         await page
@@ -2576,7 +2597,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             },
           });
         });
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await entered.promise;
         const group = sidebar.getByRole('region', {
           name: name.c,
@@ -2597,7 +2618,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
           third.root.threadId,
         );
-        await plus.click();
+        await clickSidebarNewSession(plus);
         await page.waitForFunction(
           (thread) => window.__f0.selection().thread === thread,
           operationId,
@@ -2654,7 +2675,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await sidebar.locator(`[data-row-key="session:${hidden}"]`).count(),
         ).toBe(0);
         await editor.fill('这段文字只存在于切走前的草稿。');
-        await plus.click();
+        await clickSidebarNewSession(plus);
         expect(await editor.innerText()).toBe('这段文字只存在于切走前的草稿。');
         expect(blankRoots.size).toBe(1);
         const group = sidebar.getByRole('region', {
@@ -3143,12 +3164,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await page.evaluate(() => window.__f0Document.startFocusCheck());
           await focus.promise;
 
-          await page
-            .getByRole('button', {
-              name: '查看' + name.b + '详情',
-              exact: true,
-            })
-            .click();
+          await openSidebarEmployeeDetails(page, name.b);
           const details = page.getByRole('dialog', {
             name: name.b + '员工详情',
             exact: true,

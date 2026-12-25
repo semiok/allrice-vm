@@ -28,7 +28,7 @@ import type {
 import type { Session, SessionActivity, Workspace } from './chatflow-types';
 import { EmployeeSidebarView } from './employee-sidebar-view';
 import { EmployeeSidebar } from './employee-sidebar';
-import { EmployeeAvatar } from './employee-persona-card';
+import { EmployeeAvatar } from './employee-avatar';
 import {
   employeeChoiceId,
   employeeChoiceProfile,
@@ -333,7 +333,9 @@ export function EmployeeArchiveDialog({
                             },
                             instance.id,
                           );
+                          const identity = archive.identities?.get(instance.id);
                           const name =
+                            identity?.name ??
                             profile?.name ??
                             (instance.kind === 'custom'
                               ? instance.profile.name
@@ -352,8 +354,11 @@ export function EmployeeArchiveDialog({
                             <article className={css.employee} key={instance.id}>
                               <EmployeeAvatar
                                 name={name}
-                                accentColor={appearance?.accentColor}
-                                className={css.avatar}
+                                accentColor={
+                                  identity?.accentColor ??
+                                  appearance?.accentColor
+                                }
+                                size={28}
                               />
                               <h3 className={css.identity}>{name}</h3>
                               <div className={css.employeeActions}>

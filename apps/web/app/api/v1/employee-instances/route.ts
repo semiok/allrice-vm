@@ -9,6 +9,7 @@ import { sameOriginBrowserWrite } from '../../../../lib/identity/request-origin'
 import { employeeHubErrorResponse } from '../../../../lib/employeehub/responses';
 
 export const runtime = 'nodejs';
+const headers = { 'cache-control': 'private, no-store' };
 export async function GET(request: Request) {
   try {
     const context = await getRequestContext(request);
@@ -32,7 +33,7 @@ export async function GET(request: Request) {
           workspaceId ?? context.workspaceId ?? '',
           query.get('beforeId') ?? undefined,
         ),
-        { headers: { 'cache-control': 'private, no-store' } },
+        { headers },
       );
     }
     const hub = await listEmployeeHub(context, workspaceId);
@@ -58,9 +59,11 @@ export async function POST(request: Request) {
       throw new DataAccessError('authentication_required');
     return Response.json(
       { instance: await createEmployeeInstance(context, await request.json()) },
-      { status: 201 },
+      { status: 201, headers },
     );
   } catch (error) {
-    return employeeHubErrorResponse(error);
+    const response = employeeHubErrorResponse(error, { lockUnavailable: true });
+    response.headers.set('cache-control', headers['cache-control']);
+    return response;
   }
 }

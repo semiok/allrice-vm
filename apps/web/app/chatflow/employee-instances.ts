@@ -61,6 +61,15 @@ export function employeeChoices(workspace: Workspace): Employee[] {
   );
 }
 
+export function employeeColorsByInstance(workspace: Workspace) {
+  return Object.fromEntries(
+    employeeChoices(workspace).map((employee) => [
+      employeeChoiceId(employee),
+      employee.currentVersion.manifest.appearance?.accentColor,
+    ]),
+  );
+}
+
 export function employeeChoice(workspace: Workspace, id: string) {
   return employeeChoices(workspace).find(
     (employee) => employeeChoiceId(employee) === id,

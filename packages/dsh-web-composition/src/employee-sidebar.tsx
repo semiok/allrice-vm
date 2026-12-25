@@ -1,6 +1,7 @@
 import { StatusNotice } from '../../../apps/web/app/chatflow/workbench-panel-alert';
 import {
   createElement,
+  memo,
   useEffect,
   useLayoutEffect,
   useRef,
@@ -30,6 +31,7 @@ import {
   type EmployeeSidebarManagement,
 } from '../../../apps/web/app/chatflow/4.0/employee-sidebar-management';
 import { EmployeeCreateDialog } from '../../../apps/web/app/chatflow/employee-create-dialog';
+import { EmployeeMarket } from '../../../apps/web/app/chatflow/employee-market';
 import { ChatSidebarFrame } from '../../../apps/web/app/chatflow/chat-sidebar-frame';
 import { EmployeeSidebarView } from '../../../apps/web/app/chatflow/employee-sidebar-view';
 import {
@@ -39,6 +41,9 @@ import {
 import '@allrice/ui/tokens.css';
 import '../../../apps/web/app/styles/sidebar-palette.css';
 import mobileCss from './employee-mobile-shell.module.css';
+import { subscribeIndustryPackChanges } from './employee-science-pack-http';
+
+const employeeMarketPanel = 'allrice.employee-market' as MainPanelId;
 
 const compactQuery = '(max-width: 767.98px)';
 export const employeeHistoryLoadingPanel =
@@ -79,6 +84,7 @@ export interface EmployeeSidebarSnapshot {
       ): void | Promise<boolean>;
     };
   nativeSessionIds?: ReadonlyMap<string, SidebarNativeSessionId>;
+  activeNativeEmployee?: { sessionId: string; employeeInstanceId: string };
   archive?: NonNullable<Frame['archive']>;
   employeeArchiveOpen?: boolean;
   settingsOpen: boolean;
@@ -106,6 +112,7 @@ export interface EmployeeSidebarPort {
     openManagement: () => void;
   }>;
   management?: EmployeeSidebarManagement;
+  employeeMarket?: boolean;
   /** MET-279 supplies the employee settings surface; never an admin route. */
   openEmployeeSettings: () => void;
 }
@@ -117,16 +124,16 @@ declare module '@deepseek-ai/cordis' {
 }
 
 /** The owner must supply live commands. No product fixture/default port exists. */
-export function EmployeeSidebar({
+export const EmployeeSidebar = memo(function EmployeeSidebar({
   ctx,
   collapsed,
   renderSlot,
 }: SidebarOwnerProps & PropsRenderSlots<SidebarSlots> & { ctx: Context }) {
   const port = ctx.allriceEmployeeSidebar;
   const snapshot = useSyncExternalStore(port.subscribe, port.getSnapshot);
-  const panel = useSyncExternalStore(
+  const activePanelId = useSyncExternalStore(
     ctx.layout.panelInfo.subscribe,
-    ctx.layout.panelInfo.getSnapshot,
+    () => ctx.layout.panelInfo.getSnapshot().activePanelId,
   );
   const hasSchedules = () =>
     ctx.slots
@@ -247,10 +254,10 @@ export function EmployeeSidebar({
   useEffect(() => {
     if (!mobilePage && openedFromPanelMenu.current) {
       openedFromPanelMenu.current = false;
-      if (mobileHidden && panel.activePanelId !== null)
+      if (mobileHidden && activePanelId !== null)
         panelMenuTriggerRef.current?.focus();
     }
-  }, [mobilePage, mobileHidden, panel.activePanelId]);
+  }, [mobilePage, mobileHidden, activePanelId]);
   if (!snapshot) return null;
   const archive = management?.archive ?? snapshot.archive;
   const creation = port.createEmployee;
@@ -297,17 +304,31 @@ export function EmployeeSidebar({
               }
             : undefined)
         }
-        automationsActive={panel.activePanelId === 'schedules'}
+        automationsActive={activePanelId === 'schedules'}
+        onOpenEmployeeMarket={
+          port.employeeMarket && port.management
+            ? () => {
+                cancelAutomationsNavigation?.();
+                ctx.layout.selectPanel(employeeMarketPanel);
+                closeMobile();
+              }
+            : undefined
+        }
+        employeeMarketActive={activePanelId === employeeMarketPanel}
+        employeeCount={workspace?.employees.length}
         onOpenVocationalSkills={openManagement}
         onPrefetchVocationalSkills={port.prefetchVocationalSkills}
-        vocationalSkillsActive={
-          panel.activePanelId === port.vocationalSkillsPanel
-        }
+        vocationalSkillsActive={activePanelId === port.vocationalSkillsPanel}
         employeeTree={
           mobileHidden ? null : (
             <>
               {snapshot.error && (
                 <StatusNotice tone="danger">{snapshot.error}</StatusNotice>
+              )}
+              {(management?.actionError || management?.order?.notice) && (
+                <StatusNotice tone="danger">
+                  {management.actionError || management.order?.notice}
+                </StatusNotice>
               )}
               {management?.archive.error && (
                 <StatusNotice tone="danger">
@@ -317,6 +338,7 @@ export function EmployeeSidebar({
               <EmployeeSidebarView
                 {...snapshot.tree}
                 archive={archive}
+                directoryPages={management?.directoryPages}
                 collapsed={collapsed}
                 renderSessionLeading={(id) => {
                   const sessionId = snapshot.nativeSessionIds?.get(id);
@@ -326,8 +348,8 @@ export function EmployeeSidebar({
                     });
                 }}
                 showSelection={
-                  panel.activePanelId === null ||
-                  panel.activePanelId === employeeHistoryLoadingPanel ||
+                  activePanelId === null ||
+                  activePanelId === employeeHistoryLoadingPanel ||
                   !!snapshot.tree.pendingEmployeeAssignmentId
                 }
                 onDetails={
@@ -338,6 +360,21 @@ export function EmployeeSidebar({
                       }
                     : undefined
                 }
+                onRename={
+                  management &&
+                  ((id, opener) => {
+                    cancelAutomationsNavigation?.();
+                    management.openRename(id, opener);
+                  })
+                }
+                onArchiveEmployee={
+                  management &&
+                  ((id, opener) => {
+                    cancelAutomationsNavigation?.();
+                    void management.openArchiveConfirmation(id, opener);
+                  })
+                }
+                order={management?.order}
                 onNewSession={(id) => {
                   if (!snapshot.tree.pendingEmployeeAssignmentId) closePanel();
                   archive?.setFilter('default');
@@ -368,7 +405,7 @@ export function EmployeeSidebar({
         settings={renderSlot('sidebar.settings', { wide: !collapsed })}
       />
       {compact &&
-        panel.activePanelId !== null &&
+        activePanelId !== null &&
         typeof document !== 'undefined' &&
         createPortal(
           <div
@@ -409,7 +446,7 @@ export function EmployeeSidebar({
       )}
     </>
   );
-}
+});
 
 /** Registers only after the real owner port and native layout are available. */
 export function apply(ctx: Context) {
@@ -467,6 +504,39 @@ export function apply(ctx: Context) {
 /** Called by the authenticated owner plugin in its own Cordis lifetime. */
 export function bindEmployeeSidebar(ctx: Context, port: EmployeeSidebarPort) {
   ctx.provide('allriceEmployeeSidebar', port);
+  const management = port.management;
+  if (management && port.employeeMarket)
+    ctx.slots.inject('main', () =>
+      ctx.slots.register(
+        { name: 'main', key: employeeMarketPanel },
+        function EmployeeMarketPanel() {
+          const snapshot = useSyncExternalStore(
+            port.subscribe,
+            port.getSnapshot,
+          );
+          const workspace = snapshot?.tree.workspace;
+          if (!workspace?.viewerId || management.lifetime?.aborted) return null;
+          const roster = workspace.employees
+            .map(({ instanceId }) => instanceId)
+            .sort()
+            .join(',');
+          return (
+            <EmployeeMarket
+              key={management.scopeId + '/' + workspace.workspaceId}
+              workspaceId={workspace.workspaceId}
+              organizationId={workspace.organizationId}
+              viewerId={workspace.viewerId}
+              rosterFingerprint={roster}
+              materialsScienceEnabled={workspace.materialsScienceEnabled}
+              writable={workspace.writable}
+              management={management}
+              subscribeIndustryPackChanges={subscribeIndustryPackChanges}
+              onBack={() => ctx.layout.selectPanel(null)}
+            />
+          );
+        },
+      ),
+    );
 }
 
 /** Native SettingsRoot supplies the row and the authoritative open/state. */

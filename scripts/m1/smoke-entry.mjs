@@ -38,11 +38,9 @@ export async function startSmokeWork(page, base) {
         JSON.stringify('workspace:' + selected.employeeInstanceId) +
         ']',
     );
-    await sidebar
-      .getByRole('region')
-      .filter({ has: row })
-      .getByRole('button', { name: /^和 .+ 开新会话$/ })
-      .click();
+    const employee = sidebar.getByRole('region').filter({ has: row });
+    await employee.hover();
+    await employee.getByRole('button', { name: /^和 .+ 开新会话$/ }).click();
     await page.waitForFunction(
       ({ selected, selector, previousNativeId }) => {
         const params = new URL(globalThis.location.href).searchParams;

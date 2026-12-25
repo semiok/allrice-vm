@@ -26,9 +26,9 @@ import {
 import {
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
-  IconUserOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-schedule/client';
+import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
 import {
   type getScheduleDirectory,
   getScheduleSnapshot,
@@ -614,7 +614,13 @@ function wrapSchedule(
                     ref={index === 0 ? firstChoice : undefined}
                     variant="outline"
                     className={styles.choice}
-                    startIcon={<IconUserOutlineRegular />}
+                    startIcon={
+                      <EmployeeAvatar
+                        name={employee.name}
+                        accentColor={employee.accentColor}
+                        size={20}
+                      />
+                    }
                     endIcon={<IconChevronRightOutlineRegular />}
                     onClick={() => {
                       const intent = choosingIntent.current;

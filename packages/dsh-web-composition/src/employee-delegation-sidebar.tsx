@@ -40,6 +40,7 @@ import type {
   EmployeeAccountWorkbenchPort,
 } from './employee-account-workbench';
 import type { EmployeeTeamTaskDock } from './employee-team-display';
+import { EmployeeDelegationAvatar } from './employee-chat-avatar';
 import {
   sessionHistoryDenied,
   latestSessionTurn,
@@ -1645,12 +1646,14 @@ export function bindEmployeeDelegationSidebar(
               <ConversationStatus retry={retry}>
                 {unavailableText}
               </ConversationStatus>
-            ) : history?.phase === 'open' ? (
-              <Conversation
-                {...slots}
-                reference={history.reference}
-                retry={retry}
-              />
+            ) : history?.phase === 'open' && member && !authority.aborted ? (
+              <EmployeeDelegationAvatar.Provider value={member.member}>
+                <Conversation
+                  {...slots}
+                  reference={history.reference}
+                  retry={retry}
+                />
+              </EmployeeDelegationAvatar.Provider>
             ) : (
               <ConversationStatus loading>{loadingText}</ConversationStatus>
             )}

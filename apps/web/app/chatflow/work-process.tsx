@@ -56,7 +56,6 @@ import {
 } from '../../lib/chatflow/work-process';
 import reasoning from './dsh-upstream/ReasoningRow.module.css';
 import { RunElapsedTime } from './run-timing';
-import { useWorkProcessPulse } from './work-process-pulse';
 import { WorkProcessStepView } from './work-process-step';
 import {
   UserQuestionReceipt,
@@ -158,7 +157,6 @@ export function WorkProcess({
   presentation?: WorkProcessPresentation;
 }) {
   const root = useRef<HTMLDivElement>(null);
-  useWorkProcessPulse(root);
   const processId = useId();
   const [disclosure, setDisclosure] = useState<WorkProcessDisclosure>();
   const [settledOnMount] = useState(!running);

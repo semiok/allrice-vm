@@ -207,7 +207,7 @@ export const teamFeature: WorkbenchFeature<TeamPorts> = {
         teamDock,
         teamSidebar,
         isTeamSession,
-        (id) => scope.employees.get(id)?.accentColor,
+        scope.employees,
       );
     }
     port.bindNavigation(teamSidebar);

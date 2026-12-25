@@ -3572,7 +3572,7 @@ suite(
           { active: false },
         ]);
         cookie.token = f.login.token;
-        let last!: { id: string; revision: number };
+        let last!: contracts.EmployeeInstance;
         for (let count = 1; count < slots; count++) {
           const created = await createPersonalThroughRoute(f);
           expect(created.status).toBe(201);
@@ -3619,6 +3619,7 @@ suite(
                   workspaceId: f.workspace,
                   operation: 'archive',
                   expectedRevision: last.revision,
+                  expectedSource: last.source,
                   requestId: randomUUID(),
                 },
               ),
@@ -3996,6 +3997,7 @@ suite(
           workspaceId: b.workspace,
           expectedRevision: firstB.revision,
           operation: 'archive',
+          expectedSource: firstB.source,
           requestId: randomUUID(),
         });
         expect(archivedB.status).toBe(200);

@@ -8,6 +8,7 @@ import type { ConnectionHandle } from '@deepseek-ai/dsh-client-connection/client
 import type { Workspace } from '../../../apps/web/app/chatflow/chatflow-types';
 import {
   employeeChoice,
+  employeeColorsByInstance,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
 import { unreadKeys } from '../../../apps/web/app/chatflow/workbench-modules';
@@ -317,6 +318,12 @@ export function installEmployeeProductOwner(ctx: Context) {
     if (previous?.tree && previous.tree.activeId !== thread)
       sidebar.update({
         ...previous,
+        activeNativeEmployee: activeNativeSession
+          ? {
+              sessionId: activeNativeSession,
+              employeeInstanceId: selection.employeeInstanceId,
+            }
+          : undefined,
         tree: { ...previous.tree, activeId: thread },
       });
     reflectNativeTitle?.();
@@ -843,6 +850,10 @@ export function installEmployeeProductOwner(ctx: Context) {
       );
       const initial: EmployeeSidebarSnapshot = {
         settingsOpen: false,
+        activeNativeEmployee: {
+          sessionId: activeNativeSession ?? nativeSessionId,
+          employeeInstanceId: selection.employeeInstanceId,
+        },
         tree: {
           workspace,
           sessions,
@@ -969,6 +980,7 @@ export function installEmployeeProductOwner(ctx: Context) {
             if (session.archivedAt && session.id === activeThreadId)
               navigate(selection.employeeInstanceId, undefined, true);
           },
+          onDirectoryChanged: directoryChanged,
           onEmployeeChanged(instance) {
             const current = sidebar.getSnapshot();
             if (
@@ -1005,7 +1017,12 @@ export function installEmployeeProductOwner(ctx: Context) {
                   name:
                     instance.profile.name ??
                     employee.currentVersion.manifest.name,
-                  appearance: instance.profile.appearance,
+                  appearance: instance.profile.appearance
+                    ? {
+                        ...employee.currentVersion.manifest.appearance,
+                        ...instance.profile.appearance,
+                      }
+                    : employee.currentVersion.manifest.appearance,
                 },
               };
               return [
@@ -1022,14 +1039,17 @@ export function installEmployeeProductOwner(ctx: Context) {
                   (row) => sessionEmployeeKey(row) !== instance.id,
                 )
               : current.tree.sessions;
+            const nextWorkspace = { ...workspace, employees, sessions };
             sidebar.update({
               ...current,
-              tree: {
-                ...current.tree,
-                sessions,
-                workspace: { ...workspace, employees, sessions },
-              },
+              tree: { ...current.tree, sessions, workspace: nextWorkspace },
             });
+            const currentPanels = panels.getSnapshot();
+            if (currentPanels)
+              panels.update({
+                ...currentPanels,
+                employeeColors: employeeColorsByInstance(nextWorkspace),
+              });
           },
         },
         openEmployeeSettings: () => notice('当前入口暂无法打开员工设置。'),
@@ -1105,6 +1125,9 @@ export function installEmployeeProductOwner(ctx: Context) {
         },
         filesUnread: null,
         filesUnreadSource: unread,
+        employeeColors: employeeColorsByInstance(
+          sidebar.getSnapshot()?.tree.workspace ?? workspace,
+        ),
         materials: { ...common, readOnly: true },
         files: {
           ...common,

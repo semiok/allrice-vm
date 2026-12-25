@@ -37,11 +37,6 @@
   border-radius: var(--dsw-radius-md);
   background: var(--dsw-alias-bg-layer-1);
 }
-.employee .avatar {
-  inline-size: 28px;
-  block-size: 28px;
-  font: var(--ar-font-label);
-}
 .identity {
   margin: 0;
   font: var(--ar-font-body);

@@ -1,3 +1,4 @@
+import { EmployeeAccentColorSchema } from '@allrice/contracts';
 import { z } from 'zod';
 
 const schema = z.object({
@@ -6,6 +7,7 @@ const schema = z.object({
       id: z.uuid(),
       workspaceId: z.uuid(),
       name: z.string(),
+      accentColor: EmployeeAccentColorSchema.optional(),
       available: z.boolean(),
       snapshotTooLarge: z.boolean().optional(),
     }),

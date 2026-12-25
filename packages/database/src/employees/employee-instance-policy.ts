@@ -1,4 +1,5 @@
 import {
+  EmployeeAccentColorSchema,
   isBaseRiceInstanceDefinition,
   type EmployeeInstanceSnapshot,
 } from '@allrice/contracts';
@@ -54,6 +55,12 @@ export async function isBaseRiceInstance(
       definition: row.manifest,
     })
   );
+}
+
+/** Effective display color for the owner-scoped instance `i` and version `v`. */
+export function employeeDisplayAccentSql(sql: ContentSql) {
+  const color = sql`coalesce(i.profile#>>'{appearance,accentColor}',v.manifest#>>'{appearance,accentColor}')`;
+  return sql`case when ${color}=any(${sql.array(EmployeeAccentColorSchema.options)}::text[]) then ${color} end`;
 }
 
 /** Display-only predicate for an instance aliased `i`. The enclosing query

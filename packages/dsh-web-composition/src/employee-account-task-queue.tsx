@@ -144,6 +144,48 @@ function readNativeFirstPrompt(
   if (received) return turn === 1 ? 'first-turn-open' : 'received';
 }
 
+function waitForFreshDraftHistory(
+  history: NonNullable<
+    ReturnType<
+      NonNullable<EmployeeAccountActiveRoot['captureFreshDraftHistory']>
+    >
+  >,
+  selection: EmployeeAccountSelection,
+  signal: AbortSignal,
+) {
+  const { session } = history.binding;
+  return new Promise<boolean>((resolve) => {
+    let published: boolean | undefined;
+    let settled = false;
+    const check = () => {
+      if (settled) return;
+      const state = session.getSnapshot();
+      const current = !signal.aborted && history.current() && !state.removed;
+      const ready = published === true && state.openState === 'open';
+      if (
+        current &&
+        !ready &&
+        published !== false &&
+        state.openState !== 'error'
+      )
+        return;
+      settled = true;
+      offHistory();
+      offSelection();
+      signal.removeEventListener('abort', check);
+      resolve(current && ready);
+    };
+    const offHistory = session.subscribe(check);
+    const offSelection = selection.subscribe(check);
+    signal.addEventListener('abort', check, { once: true });
+    void history.confirmPublication().then((ready) => {
+      published = ready;
+      check();
+    });
+    check();
+  });
+}
+
 /**
  * Silently converge user-cancelled queued prompts (`gateway/cancelled` /
  * `ENTRY_TASK_CANCELLED`) so DSH retires the optimistic submission echo and
@@ -252,6 +294,37 @@ export function bindCancelledQueuedPromptConvergence(
         view && view.root.target.nativeSessionId === sessionId
           ? view.root
           : undefined;
+      const captureHistory =
+        root && view && !first?.tracker.wasAccepted(root)
+          ? view.captureFreshDraftHistory
+          : undefined;
+      const history = captureHistory?.();
+      const canSend = () =>
+        !signal?.aborted &&
+        (!captureHistory ||
+          (!!history?.current() &&
+            history.binding.session === session &&
+            history.binding.session.getSnapshot().openState === 'open'));
+      let admissionSignal = signal;
+      if (captureHistory && first && view && root) {
+        admissionSignal = AbortSignal.any([
+          view.signal,
+          first.tracker.readAuthority(root),
+          AbortSignal.timeout(6_000),
+          ...(signal ? [signal] : []),
+        ]);
+        if (
+          !history ||
+          !history.current() ||
+          history.binding.session !== session ||
+          !(await waitForFreshDraftHistory(
+            history,
+            first.selection,
+            admissionSignal,
+          ))
+        )
+          return { kind: 'error', text: '暂时无法确认会话历史，请重试。' };
+      }
       let previous = root && first?.tracker.read(root);
       if (
         first &&
@@ -283,13 +356,14 @@ export function bindCancelledQueuedPromptConvergence(
       if (root && view && first) {
         const authority = first.tracker.readAuthority(root);
         const ready =
-          !track ||
+          (!track && !captureHistory) ||
           !first.waitForQueue ||
-          (await first.waitForQueue(view, signal));
+          (await first.waitForQueue(view, admissionSignal));
         if (
           authority.aborted ||
           view.signal.aborted ||
-          first.selection.getSnapshot() !== view
+          first.selection.getSnapshot() !== view ||
+          !canSend()
         )
           return { kind: 'error', text: '当前会话的发送权限已变化。' };
         if (!ready)
@@ -298,10 +372,10 @@ export function bindCancelledQueuedPromptConvergence(
         const verified =
           typeof verification === 'object' ? await verification : verification;
         if (
-          signal?.aborted ||
           authority.aborted ||
           view.signal.aborted ||
-          first.selection.getSnapshot() !== view
+          first.selection.getSnapshot() !== view ||
+          !canSend()
         )
           return { kind: 'error', text: '当前会话的发送权限已变化。' };
         if (typeof verified === 'string')
@@ -327,6 +401,8 @@ export function bindCancelledQueuedPromptConvergence(
         get(target, prop) {
           if (prop === 'beginSubmission') {
             return (input: unknown) => {
+              if (captureHistory && !canSend())
+                throw new DOMException('Session unavailable', 'AbortError');
               const handle = target.beginSubmission(input);
               submissionHandle = handle;
               if (
@@ -368,6 +444,10 @@ export function bindCancelledQueuedPromptConvergence(
           }
           if (prop === 'prompt') {
             return async (...promptArgs: unknown[]) => {
+              if (captureHistory && !canSend()) {
+                submissionHandle?.abandon();
+                throw new DOMException('Session unavailable', 'AbortError');
+              }
               const requestId =
                 typeof promptArgs[3] === 'string'
                   ? promptArgs[3]
@@ -963,6 +1043,9 @@ export function bindEmployeeAccountTaskQueue(
     ),
   );
   return {
+    isReady(view: EmployeeAccountActiveRoot) {
+      return queueStates.get(view) === 'ready';
+    },
     observeFirstTurnStop(view: EmployeeAccountActiveRoot) {
       if (
         view.signal.aborted ||

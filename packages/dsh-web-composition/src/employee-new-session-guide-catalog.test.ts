@@ -11,6 +11,7 @@ import {
   createGuideCatalogCache,
   newSessionGuidePages,
   watchGuideBrandMedia,
+  watchGuideIndustry,
 } from './employee-new-session-guide-catalog';
 import {
   employeePluginDirectoryChanged,
@@ -18,6 +19,8 @@ import {
   readEmployeePluginGrant,
 } from './employee-plugin-carrier-http';
 import type * as pluginDirectory from './employee-plugin-carrier-http';
+import { readIndustryPackCatalog } from './employee-science-pack-http';
+import type * as industryCatalog from './employee-science-pack-http';
 
 vi.mock('./employee-brand-media', () => ({ observeBrandMediaGrant: vi.fn() }));
 vi.mock('./employee-brand-media-shelf', () => ({
@@ -26,6 +29,11 @@ vi.mock('./employee-brand-media-shelf', () => ({
 vi.mock('./employee-plugin-carrier-http', async (load) => ({
   ...(await load<typeof pluginDirectory>()),
   readEmployeePluginGrant: vi.fn(),
+}));
+
+vi.mock('./employee-science-pack-http', async (load) => ({
+  ...(await load<typeof industryCatalog>()),
+  readIndustryPackCatalog: vi.fn(),
 }));
 
 afterEach(() => {
@@ -240,4 +248,53 @@ it('keeps a warm guide catalog across views and rejects an old employee grant', 
   });
   expect(watch).toHaveBeenCalledTimes(2);
   cache.dispose();
+});
+
+it('rechecks the industry catalog when a read finishes between preload and guide mount', async () => {
+  vi.stubGlobal('document', new EventTarget());
+  const scope = {
+    organizationId: 'org',
+    personId: 'viewer',
+    workspaceId: 'space',
+    employeeInstanceId: 'employee',
+  };
+  const response = {
+    organizationId: scope.organizationId,
+    viewerId: scope.personId,
+    workspaceId: scope.workspaceId,
+    packs: [],
+  };
+  const firstRead = Promise.withResolvers<typeof response>();
+  const read = vi.mocked(readIndustryPackCatalog);
+  read.mockReturnValueOnce(firstRead.promise).mockResolvedValueOnce(response);
+  const authority = new AbortController();
+  const cache = createGuideCatalogCache((target, signal, update, visibility) =>
+    watchGuideIndustry(
+      target,
+      signal,
+      (industry, industryStatus) => update({ industry, industryStatus }),
+      visibility,
+    ),
+  );
+  try {
+    const releasePreload = cache.watch('industry', authority.signal, scope);
+    expect(read).toHaveBeenCalledOnce();
+    releasePreload?.();
+    firstRead.resolve(response);
+    await firstRead.promise;
+    expect(
+      cache.get('industry', authority.signal).industryStatus,
+    ).toBeUndefined();
+
+    const releaseGuide = cache.watch('industry', authority.signal, scope);
+    await vi.waitFor(() =>
+      expect(cache.get('industry', authority.signal).industryStatus).toBe(
+        'ready',
+      ),
+    );
+    expect(read).toHaveBeenCalledTimes(2);
+    releaseGuide?.();
+  } finally {
+    cache.dispose();
+  }
 });

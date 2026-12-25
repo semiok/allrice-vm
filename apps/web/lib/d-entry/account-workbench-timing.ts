@@ -145,7 +145,15 @@ type WorkbenchClientTimingPhase =
   | 'selection'
   | 'action';
 
-type SelectionCheckpoint = 'intent' | 'navigation' | 'receipt' | 'directory';
+type SelectionCheckpoint =
+  | 'intentClaimStart'
+  | 'intentClaimEnd'
+  | 'blankLeaseStart'
+  | 'blankLeaseEnd'
+  | 'intent'
+  | 'navigation'
+  | 'receipt'
+  | 'directory';
 type SelectionOutcome = 'committed' | 'failed' | 'cancelled';
 
 type RpcEndpointTiming = {
@@ -855,7 +863,7 @@ function recordNewSessionClick(event: MouseEvent) {
 function watchRootEditable(
   signal: AbortSignal,
   nativeSessionId: string,
-  mark: (checkpoint: 'nativeMount' | 'editable') => void,
+  mark: (checkpoint: 'nativeMount' | 'editable' | 'focusin') => void,
 ) {
   if (
     typeof document === 'undefined' ||
@@ -868,10 +876,32 @@ function watchRootEditable(
   const app = mount;
   const observer = new MutationObserver(check);
   const timeout = setTimeout(stop, COMPOSER_OBSERVER_MAX_WAIT_MS);
+  let editable = false;
+  let focused = false;
   function stop() {
     clearTimeout(timeout);
     observer.disconnect();
+    app.removeEventListener('focusin', onFocus);
     signal.removeEventListener('abort', stop);
+  }
+  function onFocus(event: FocusEvent) {
+    const target = event.target;
+    if (
+      !(target instanceof HTMLElement) ||
+      !target.matches('[data-composer-input][contenteditable="true"]')
+    )
+      return;
+    const content = target.closest<HTMLElement>(
+      '[data-conversation-content][data-conversation-session]',
+    );
+    if (
+      content?.dataset.conversationSession !== nativeSessionId ||
+      content.closest('[data-sidebar-right-panel]')
+    )
+      return;
+    focused = true;
+    mark('focusin');
+    if (editable) stop();
   }
   const observed: MutationObserverInit = {
     childList: true,
@@ -904,11 +934,14 @@ function watchRootEditable(
     if (!content) return;
     mark('nativeMount');
     if (isComposerEditableInApp(content)) {
+      editable = true;
       mark('editable');
-      stop();
+      observer.disconnect();
+      if (focused) stop();
     }
   }
   observer.observe(app, observed);
+  app.addEventListener('focusin', onFocus);
   signal.addEventListener('abort', stop, { once: true });
   check();
 }
@@ -919,6 +952,10 @@ export function markAccountRootTiming(
     | 'nativeSessionSeen'
     | 'workspaceMemberSeen'
     | 'retainStart'
+    | 'flushStart'
+    | 'flushEnd'
+    | 'nativeOpenStart'
+    | 'nativeOpenEnd'
     | 'historyOpen'
     | 'queueReady'
     | 'guide-prefetch',

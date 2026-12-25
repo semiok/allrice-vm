@@ -18631,7 +18631,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       );
       active.throwIfAborted();
       getDatabase.mockReturnValue(pool);
-      async function provePoolFree(checking: AbortSignal) {
+      async function provePoolFree(
+        checking: AbortSignal,
+        observe?: () => Promise<void>,
+      ) {
         checking.throwIfAborted();
         const entered = deferred();
         const release = deferred();
@@ -18657,6 +18660,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             checking,
           );
           expect(backends.size).toBe(poolSize);
+          await observe?.();
         } finally {
           release.resolve();
           await Promise.allSettled(readers);
@@ -18700,29 +18704,41 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       // MET-304 real-PG quantification: remote Guest schedule/catalog, inspect-session,
       // and begin-first-write I/O ALL run completely outside PG transactions and locks.
       async function assertZeroPgLocksAndIdleTx(checking: AbortSignal) {
-        await provePoolFree(checking);
+        // Keep the slots reserved through both samples. A peer may renew its
+        // delivery authority on a freed connection while its write is gated.
         const appNames = [
           String(db.options.connection.application_name),
           String(pool.options.connection.application_name),
         ];
-        const idleTransactions = await db<{ pid: number; query: string }[]>`
-          select pid, query
-          from pg_stat_activity
-          where datname = current_database()
-            and application_name = any(${appNames}::text[])
-            and state = 'idle in transaction'
-            and pid <> pg_backend_pid()`;
-        expect(idleTransactions).toEqual([]);
-        const [lockStats] = await db<{ advisory: string }[]>`
-          select count(*)::text as advisory
-          from pg_locks l
-          join pg_stat_activity a on a.pid = l.pid
-          where l.locktype = 'advisory'
-            and l.granted = true
-            and a.datname = current_database()
-            and a.application_name = any(${appNames}::text[])
-            and l.pid <> pg_backend_pid()`;
-        expect(Number(lockStats!.advisory)).toBe(0);
+        await provePoolFree(checking, () =>
+          database.withDatabaseShortRead(
+            checking,
+            async (observer, active) => {
+              const idleTransactions = await observer<
+                { pid: number; query: string }[]
+              >`
+                select pid, query
+                from pg_stat_activity
+                where datname = current_database()
+                  and application_name = any(${appNames}::text[])
+                  and state = 'idle in transaction'
+                  and pid <> pg_backend_pid()`;
+              expect(idleTransactions).toEqual([]);
+              active.throwIfAborted();
+              const [lockStats] = await observer<{ advisory: string }[]>`
+                select count(*)::text as advisory
+                from pg_locks l
+                join pg_stat_activity a on a.pid = l.pid
+                where l.locktype = 'advisory'
+                  and l.granted = true
+                  and a.datname = current_database()
+                  and a.application_name = any(${appNames}::text[])
+                  and l.pid <> pg_backend_pid()`;
+              expect(Number(lockStats!.advisory)).toBe(0);
+            },
+            db,
+          ),
+        );
         // Concurrent exclusive schedule lock acquires immediately with 0 wait.
         await db.begin(async (tx) => {
           await tx`set local lock_timeout = '50ms'`;

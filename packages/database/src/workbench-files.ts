@@ -46,7 +46,10 @@ import {
 } from './workbench-file-personal.ts';
 import { assertWorkbenchSession } from './artifact-review.ts';
 import { readOwnedReferencePublications } from './reference-publication-projections.ts';
-import { personalInstanceNameSql } from './employees/employee-instance-policy.ts';
+import {
+  employeeDisplayAccentSql,
+  personalInstanceNameSql,
+} from './employees/employee-instance-policy.ts';
 import { allocateWorkbenchFileName } from './workbench-file-name.ts';
 import {
   readWorkbenchFilePolicy,
@@ -630,7 +633,8 @@ function deliverableDirectory(
   ), sources as (
     select r.object_id,s.id as session_id,s.title as session_title,s.employee_assignment_id,s.updated_at as session_updated_at,
       coalesce(s.employee_instance_id,s.employee_assignment_id) as employee_instance_id,
-      coalesce(case when ${personalInstanceNameSql(db)} then i.profile->>'name' end,v.name) as employee_name
+      coalesce(case when ${personalInstanceNameSql(db)} then i.profile->>'name' end,v.name) as employee_name,
+      ${employeeDisplayAccentSql(db)} as accent
     from source_ids r join allrice_chat_sessions s on s.id=r.session_id
       and s.organization_id=${context.organizationId} and s.workspace_id=${filter.workspaceId} and s.owner_id=${context.actor.id}
     join allrice_employee_versions v on v.id=s.employee_version_id
@@ -639,9 +643,9 @@ function deliverableDirectory(
   ), eligible as (
     select o.*,exists(select 1 from allrice_workbench_file_favorites f where f.organization_id=${context.organizationId}
       and f.workspace_id=${filter.workspaceId} and f.user_id=${context.actor.id} and f.object_id=o.id) as favorite,
-      coalesce((select jsonb_agg(jsonb_build_object(
+      coalesce((select jsonb_agg(jsonb_strip_nulls(jsonb_build_object(
       'sessionId',s.session_id,'sessionTitle',s.session_title,'employeeAssignmentId',s.employee_assignment_id,
-      'employeeInstanceId',s.employee_instance_id,'employeeName',s.employee_name) order by s.session_id)
+      'employeeInstanceId',s.employee_instance_id,'employeeName',s.employee_name,'accentColor',s.accent)) order by s.session_id)
       from sources s where s.object_id=o.id),'[]'::jsonb) as sources
     from origins o
   ), filtered as (

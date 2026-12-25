@@ -153,6 +153,7 @@ export async function readProductionAccountSchedule(
             id: instanceId,
             workspaceId: workspace.workspaceId,
             name: currentVersion.manifest.name,
+            accentColor: currentVersion.manifest.appearance?.accentColor,
             available: true,
           }),
         ),

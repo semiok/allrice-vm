@@ -1818,9 +1818,21 @@ async function assertTeamRestored(
       expect(
         await menu.getByRole('heading', { name: /^成员/ }).isVisible(),
       ).toBe(true);
+      const colleagueCard = menu.getByRole('button', { name: /^数据分析/ });
+      expect(await colleagueCard.isVisible()).toBe(true);
       expect(
-        await menu.getByRole('button', { name: /^数据分析/ }).isVisible(),
-      ).toBe(true);
+        await colleagueCard
+          .locator('svg[data-employee-avatar]')
+          .getAttribute('data-employee-avatar'),
+      ).toBe('teal');
+      const sharedTask = menu
+        .getByRole('article')
+        .filter({ hasText: '数据分析' });
+      expect(
+        await sharedTask
+          .locator('svg[data-employee-avatar]')
+          .getAttribute('data-employee-avatar'),
+      ).toBe('teal');
       const failedSize = (await menu.boundingBox())!;
       expect(failedSize.width).toBeCloseTo(size.width, 0);
       expect(failedSize.height).toBeCloseTo(size.height, 0);
@@ -1839,6 +1851,8 @@ async function assertTeamRestored(
     await tab.waitFor();
     await reply.waitFor();
     await message.waitFor();
+    const avatar = pane.locator('[data-allrice-chat-avatar] svg').first();
+    expect(await avatar.getAttribute('data-employee-avatar')).toBe('teal');
     expect(await pane.locator('[contenteditable="true"]').count()).toBe(0);
     expect(await pane.getByText(unavailable, { exact: true }).count()).toBe(0);
     expect(await editor.textContent()).toBe(draft);
@@ -2889,7 +2903,7 @@ suite(
                   );
                   if (!(await targetThread.isVisible()))
                     await page
-                      .getByRole('treeitem', { name: /数据分析.*个工作/ })
+                      .getByRole('treeitem', { name: '数据分析', exact: true })
                       .click();
                   await page.evaluate(() =>
                     window.__delegationNavigation.failNextPromotion(),
@@ -3471,7 +3485,7 @@ suite(
                 );
                 if (!(await targetThread.isVisible()))
                   await page
-                    .getByRole('treeitem', { name: /数据分析.*个工作/ })
+                    .getByRole('treeitem', { name: '数据分析', exact: true })
                     .click();
                 await targetThread.click();
                 try {

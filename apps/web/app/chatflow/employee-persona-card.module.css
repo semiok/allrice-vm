@@ -24,21 +24,6 @@
   min-width: 0;
 }
 
-.avatar {
-  composes: initial from './employee-sidebar.module.css';
-  /* The composed shape shares the sidebar class. Keep the contrast of the
-     original profile avatar, regardless of CSS Modules emission order. */
-  color: var(--employee-avatar-foreground) !important;
-}
-
-span.avatar {
-  flex: none;
-  width: 44px;
-  height: 44px;
-  corner-shape: round;
-  font: var(--ar-font-heading);
-}
-
 .card .name {
   flex: 1 1 4em;
   min-width: 0;
@@ -78,11 +63,6 @@ span.avatar {
     border-radius: var(--ar-radius-md);
   }
 
-  span.avatar {
-    width: 40px;
-    height: 40px;
-  }
-
   .persona {
     gap: var(--ar-space-3);
     margin-top: var(--ar-space-4);
@@ -99,11 +79,6 @@ span.avatar {
   padding: 0;
   border: 0;
   background: transparent;
-}
-
-.flat .avatar {
-  inline-size: 40px;
-  block-size: 40px;
 }
 
 .flat .persona {

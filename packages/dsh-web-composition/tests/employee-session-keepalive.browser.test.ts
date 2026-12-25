@@ -1922,7 +1922,10 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         });
         try {
           await page
-            .getByRole('button', { name: /验收员工.*开新会话/ })
+            .getByRole('treeitem', { name: '验收员工', exact: true })
+            .hover();
+          await page
+            .getByRole('button', { name: '和 验收员工 开新会话', exact: true })
             .click();
           await expect
             .poll(() => fromHistory.evaluate((gate) => gate.status()))

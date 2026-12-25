@@ -362,6 +362,8 @@ export function createAccountBlankIntents(
         legacyId?: string;
         legacyPublished?: boolean;
         onPublished?: (id: string, restoringOwnedDraft?: boolean) => void;
+        onUnpublishedRestore?: () => void;
+        onCreated?: (id: string) => void;
         onUnavailablePrompt?: (
           intent: BlankIntent & { requestId: string },
         ) => void;
@@ -396,6 +398,7 @@ export function createAccountBlankIntents(
           );
         }
         const retired = new Set(reserved.keys());
+        let created: string | undefined;
         return await access(key, signal, (entries, replace) => {
           if (draft) {
             if (draft.onUnavailablePrompt) {
@@ -421,10 +424,19 @@ export function createAccountBlankIntents(
               );
             const eligible = (intent: BlankIntent) => {
               const preferred = intent.id === draft.preferred;
+              // History can remember the acknowledged UUID before its
+              // publication mark commits. Reclaim only that existing UUID
+              // after the live-owner check below. The caller must read it
+              // back exactly before recording publication.
+              const exactUnpublished =
+                preferred &&
+                !!intent.viewOwners &&
+                !intent.requestId &&
+                (intent.phase === 'empty' || intent.phase === 'draft');
               return (
                 (!draft.preferred || preferred) &&
                 !intent.unavailable &&
-                (!draft.restoreOnly || intent.published) &&
+                (!draft.restoreOnly || intent.published || exactUnpublished) &&
                 (intent.employeeVersionId === draft.employeeVersionId ||
                   (!intent.employeeVersionId &&
                     intent.id === draft.legacyId)) &&
@@ -465,6 +477,7 @@ export function createAccountBlankIntents(
                 ]);
               if (found.published)
                 draft.onPublished?.(found.id, restoresOwnDraft(found));
+              else if (draft.restoreOnly) draft.onUnpublishedRestore?.();
               return found.id;
             }
             if (
@@ -536,6 +549,7 @@ export function createAccountBlankIntents(
             }
           }
           const id = crypto.randomUUID();
+          created = id;
           replace([
             {
               id,
@@ -549,6 +563,7 @@ export function createAccountBlankIntents(
           return id;
         }).then((intent) => {
           if (lease && intent && intent !== 'checking') viewLeases.add(lease);
+          if (created) draft?.onCreated?.(created);
           return intent;
         });
       } finally {
@@ -596,6 +611,33 @@ export function createAccountBlankIntents(
           ),
         );
       }).catch(() => {});
+    },
+    confirmPublication(
+      scope: string,
+      id: string,
+      lease: string,
+      signal: AbortSignal,
+    ) {
+      return access(storageKey(scope), signal, (entries, replace) => {
+        const current = entries.find((intent) => intent.id === id);
+        const owners = current?.viewOwners;
+        if (
+          !current ||
+          (current.phase !== 'empty' && current.phase !== 'draft') ||
+          current.requestId ||
+          owners?.length !== 1 ||
+          owners[0]?.writer !== viewWriter ||
+          owners[0]?.lease !== lease
+        )
+          return false;
+        if (!current.published)
+          replace(
+            entries.map((intent) =>
+              intent === current ? { ...intent, published: true } : intent,
+            ),
+          );
+        return true;
+      }).catch(() => false);
     },
     readIntent(
       scope: string,
@@ -1106,6 +1148,11 @@ function directoryMateriallyChanged(
 ) {
   if (!previous) return true;
   if (previous.workspace.writable !== next.workspace.writable) return true;
+  if (
+    previous.workspace.employeeOrderRevision !==
+    next.workspace.employeeOrderRevision
+  )
+    return true;
   if (previous.roots.length !== next.roots.length) return true;
   for (let i = 0; i < previous.roots.length; i++) {
     if (
@@ -1125,7 +1172,10 @@ function directoryMateriallyChanged(
     if (
       a.id !== b.id ||
       a.instanceId !== b.instanceId ||
+      a.workCount !== b.workCount ||
       a.currentVersion?.id !== b.currentVersion?.id ||
+      a.currentVersion?.manifest.appearance?.accentColor !==
+        b.currentVersion?.manifest.appearance?.accentColor ||
       a.currentVersion?.manifest.name !== b.currentVersion?.manifest.name
     )
       return true;
@@ -1570,6 +1620,10 @@ export function createAccountWorkbenchBrowser(
   let directoryRevision = bootstrap.directory.revision;
   let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
+  const freshDraftPrompts = new WeakMap<
+    AccountWorkbenchRoot,
+    { view: AbortSignal; ready(): boolean }
+  >();
   let catalogSelection = accountStartupTarget(bootstrap.initial);
   let pendingAddress:
     | {
@@ -2195,6 +2249,8 @@ export function createAccountWorkbenchBrowser(
   function markSessionOpened(root: AccountWorkbenchRoot) {
     if (signal.aborted || knownRoot(root.target) !== root) return;
     openedRoots.add(root);
+    if (freshDraftPrompts.get(root)?.view.aborted)
+      freshDraftPrompts.delete(root);
     publishOpenedThread(root);
   }
 
@@ -3468,10 +3524,14 @@ export function createAccountWorkbenchBrowser(
       (options.restoreOnly ? historyHandoff?.threadId : undefined) ??
       savedDraft ??
       legacy?.operationId;
+    if (options.restoreOnly && preferred)
+      options.onCreationClaimed?.(preferred);
     const lease = scope && crypto.randomUUID();
     let reusedRoot: AccountWorkbenchRoot | undefined;
     let publishedDraftId: string | undefined;
+    let newDraftId: string | undefined;
     let restoringOwnedDraft = false;
+    let restoringUnpublishedDraft = false;
     const claim = async () => {
       if (!scope) return;
       for (;;) {
@@ -3535,6 +3595,15 @@ export function createAccountWorkbenchBrowser(
                 preferred,
                 employeeVersionId,
                 legacyId: legacy?.operationId,
+                ...(!preferred &&
+                  !historyHandoff &&
+                  !renewedDraft &&
+                  !legacy &&
+                  options.onDraftViewLease && {
+                    onCreated(id) {
+                      newDraftId = id;
+                    },
+                  }),
                 legacyPublished: Boolean(
                   legacy?.receivedCreation ||
                   legacy?.requestId ||
@@ -3543,6 +3612,9 @@ export function createAccountWorkbenchBrowser(
                 onPublished: (id, ownDraft = false) => {
                   publishedDraftId = id;
                   restoringOwnedDraft = ownDraft;
+                },
+                onUnpublishedRestore() {
+                  restoringUnpublishedDraft = true;
                 },
                 ...(!options.restoreOnly && {
                   onUnavailablePrompt: (
@@ -3558,7 +3630,20 @@ export function createAccountWorkbenchBrowser(
         await resolvePreviousPrompt(scope, blocked.prompt);
       }
     };
-    let intent = scope ? await claim() : undefined;
+    if (scope) selectTiming.mark('intentClaimStart');
+    let intent = scope
+      ? await claim().catch((error: unknown) => {
+          active.throwIfAborted();
+          if (
+            options.restoreOnly &&
+            preferred &&
+            error instanceof DOMException &&
+            error.name === 'AbortError'
+          )
+            throw new TemporarySelectionFailure('Draft recovery unavailable');
+          throw error;
+        })
+      : undefined;
     if (intent === 'checking') {
       await options.waitForBlankReuse?.(active);
       intent = await claim();
@@ -3568,6 +3653,7 @@ export function createAccountWorkbenchBrowser(
           'InvalidStateError',
         );
     }
+    if (scope) selectTiming.mark('intentClaimEnd');
     const operationId = intent;
     const reusedDraft = !!operationId && publishedDraftId === operationId;
     if (options.create && !operationId)
@@ -3576,9 +3662,20 @@ export function createAccountWorkbenchBrowser(
         'InvalidStateError',
       );
     selectTiming.mark('intent');
+    let transferBlankLease:
+      | ((
+          root: AccountWorkbenchRoot,
+          view: AbortSignal,
+          ready: () => boolean,
+          confirmPublication: () => Promise<boolean>,
+        ) => (() => Promise<boolean>) | undefined)
+      | undefined;
     if (scope && operationId && lease) {
+      let lifetime = active;
+      let released = false;
       const release = () => {
-        active.removeEventListener('abort', release);
+        released = true;
+        lifetime.removeEventListener('abort', release);
         if (typeof window !== 'undefined')
           window.removeEventListener('pagehide', release);
         void blankIntents.occupy(
@@ -3594,6 +3691,30 @@ export function createAccountWorkbenchBrowser(
         active.addEventListener('abort', release, { once: true });
         if (typeof window !== 'undefined')
           window.addEventListener('pagehide', release, { once: true });
+      }
+      if (newDraftId === operationId || restoringUnpublishedDraft) {
+        transferBlankLease = (root, view, ready, confirmPublication) => {
+          if (
+            released ||
+            lifetime !== active ||
+            active.aborted ||
+            view.aborted ||
+            root !== hostRoot ||
+            knownRoot(root.target) !== root ||
+            blankScope(root.target) !== scope ||
+            root.target.threadId !== operationId ||
+            !awaitingFirstPrompt(operationId)
+          )
+            return;
+          // Keep the same persisted owner while changing which lifetime
+          // releases it. Ending the create must not relinquish this view.
+          lifetime.removeEventListener('abort', release);
+          lifetime = view;
+          lifetime.addEventListener('abort', release, { once: true });
+          freshDraftPrompts.set(root, { view, ready });
+          return () =>
+            view.aborted ? Promise.resolve(false) : confirmPublication();
+        };
       }
     }
     if (operationId) {
@@ -3612,13 +3733,31 @@ export function createAccountWorkbenchBrowser(
     const createId = exact ? undefined : operationId;
     const observed = observeSelection(selection, threadId);
     async function retireRejectedBlank(unavailable = false) {
-      if (reusedDraft && scope && operationId)
+      if ((reusedDraft || unavailable) && scope && operationId)
         await blankIntents.change(
           scope,
           operationId,
           unavailable ? 'retire-unavailable' : 'retire-empty',
           active,
         );
+    }
+    async function recordBlankLease(lifetime: AbortSignal) {
+      if (!scope || !operationId || !lease) return;
+      selectTiming.mark('blankLeaseStart');
+      if (restoringUnpublishedDraft) {
+        const published = await blankIntents.confirmPublication(
+          scope,
+          operationId,
+          lease,
+          lifetime,
+        );
+        selectTiming.mark('blankLeaseEnd');
+        if (!published)
+          throw new TemporarySelectionFailure('Draft publication unavailable');
+      } else {
+        await blankIntents.occupy(scope, operationId, lease, true, lifetime);
+        selectTiming.mark('blankLeaseEnd');
+      }
     }
     let committed = false;
     let selectDraftNavigation: typeof pendingDraftNavigation;
@@ -3697,7 +3836,7 @@ export function createAccountWorkbenchBrowser(
           .catch(() => undefined);
         active.throwIfAborted();
         if (missingThreadReply.safeParse(problem).success) {
-          await retireRejectedBlank(true);
+          if (target.threadId === operationId) await retireRejectedBlank(true);
           throw new AccountThreadDataUnavailable(target.threadId);
         }
       }
@@ -3775,12 +3914,14 @@ export function createAccountWorkbenchBrowser(
         },
       );
       active.throwIfAborted();
-      if (receipt.directory.revision < directoryRevision) {
+      // Exact-root readback confirms authority but does not recreate the Guest
+      // session or repeat the native catalog from its creation receipt.
+      const createdNativeDraft = receipt.nativeDraft;
+      async function confirmCurrentReceipt() {
         // A newer catalog might omit an intervening withdrawal. Ask the Host
         // to confirm this exact root again without repeating session creation.
-        const current = knownRoot(confirmed);
-        if (!current || !sameAccountWorkbenchRoot(current.target, confirmed))
-          throw Error('Session unavailable');
+        const current = observed.confirms(confirmed);
+        if (!current) throw Error('Session unavailable');
         const exact = { ...selection, threadId: receipt.threadId };
         ({ receipt, confirmed } = await readSelection(exact));
         active.throwIfAborted();
@@ -3790,10 +3931,29 @@ export function createAccountWorkbenchBrowser(
         )
           throw Error('Session unavailable');
       }
-      // The claim already holds a lease for a previously published draft.
-      if (scope && operationId && lease && !reusedDraft)
-        await blankIntents.occupy(scope, operationId, lease, true, active);
-      active.throwIfAborted();
+      if (receipt.directory.revision < directoryRevision)
+        await confirmCurrentReceipt();
+      const freshNative = receipt.nativeDraft ?? createdNativeDraft;
+      const freshCatalog =
+        transferBlankLease &&
+        freshNative &&
+        createId &&
+        publishNativeDraft &&
+        receipt.directory.workspace.sessions.some(
+          (row) => row.id === receipt.threadId && row.awaitingFirstPrompt,
+        )
+          ? options.readNativeDraftCatalog?.(freshNative)
+          : undefined;
+      // The new UUID already has an exclusive, durable view owner from
+      // claim(). Its publication write can overlap the native editor mount.
+      // Recovery and other selections still confirm the existing lease here.
+      if (!freshCatalog && scope && operationId && lease && !reusedDraft) {
+        await recordBlankLease(active);
+        active.throwIfAborted();
+        // A projection can arrive while IndexedDB records the new lease.
+        if (receipt.directory.revision < directoryRevision)
+          await confirmCurrentReceipt();
+      }
       if (receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       publishDirectory(receipt.directory);
@@ -3826,12 +3986,69 @@ export function createAccountWorkbenchBrowser(
         }
       }
       hostRoot = current;
-      if (receipt.nativeDraft && createId) {
-        const liveCatalog = options.readNativeDraftCatalog?.(
-          receipt.nativeDraft,
+      let publishing: Promise<boolean> | undefined;
+      let published = false;
+      const publicationCurrent = () =>
+        current === hostRoot &&
+        knownRoot(current.target) === current &&
+        blankScope(current.target) === scope;
+      const confirmPublication = () => {
+        if (!scope || !operationId || !lease || !publicationCurrent())
+          return Promise.resolve(false);
+        if (published) return Promise.resolve(true);
+        if (publishing) return publishing;
+        selectTiming.mark('blankLeaseStart');
+        publishing = blankIntents
+          // Record the acknowledged UUID even if this root is removed
+          // before the write completes. Admission still checks the live root.
+          .confirmPublication(scope, operationId, lease, signal)
+          .then((confirmed) => {
+            selectTiming.mark('blankLeaseEnd');
+            published = confirmed && publicationCurrent();
+            publishing = undefined;
+            return published;
+          });
+        return publishing;
+      };
+      if (freshCatalog) void confirmPublication();
+      const nativeDraft = receipt.nativeDraft ?? createdNativeDraft;
+      if (
+        nativeDraft &&
+        createId &&
+        awaitingFirstPrompt(current.target.threadId)
+      ) {
+        const liveCatalog =
+          freshCatalog ?? options.readNativeDraftCatalog?.(nativeDraft);
+        if (liveCatalog && publishNativeDraft) {
+          publishNativeDraft(current, nativeDraft, liveCatalog);
+          if (freshCatalog && transferBlankLease) {
+            const transfer = transferBlankLease;
+            options.onDraftViewLease?.(
+              current,
+              (view, ready) =>
+                transfer(
+                  current,
+                  view,
+                  () => published && ready(),
+                  confirmPublication,
+                ),
+              'fresh',
+            );
+          }
+        }
+      }
+      if (
+        restoringUnpublishedDraft &&
+        transferBlankLease &&
+        awaitingFirstPrompt(current.target.threadId)
+      ) {
+        const transfer = transferBlankLease;
+        options.onDraftViewLease?.(
+          current,
+          (view, ready) =>
+            transfer(current, view, ready, () => Promise.resolve(true)),
+          'restored',
         );
-        if (liveCatalog)
-          publishNativeDraft?.(current, receipt.nativeDraft, liveCatalog);
       }
       if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
@@ -4988,6 +5205,11 @@ export function createAccountWorkbenchBrowser(
   const sidebarListeners = new Set<() => void>();
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
+    selectionDiagnostics: () => ({
+      directoryRevision,
+      navigationSequence: navigationPeer.sequence,
+      hostThreadId: hostRoot?.target.threadId,
+    }),
     subscribeDirectory(listener) {
       const stop = directory.subscribeDirectory(listener);
       sidebarListeners.add(listener);
@@ -5517,6 +5739,10 @@ export function createAccountWorkbenchBrowser(
         onSessionChanged() {
           if (signal.aborted) return;
           invalidateStartupReadRpcs();
+          void refreshDirectory();
+        },
+        marketReceiptStorage: draftStorage,
+        onDirectoryChanged: () => {
           void refreshDirectory();
         },
         onEmployeeChanged: () => {
@@ -6184,6 +6410,16 @@ export function createAccountWorkbenchBrowser(
                 )
                   return rejected();
               }
+              const freshDraft = freshDraftPrompts.get(root);
+              const navigation = currentNavigation.signal;
+              const freshReady = () =>
+                !freshDraft ||
+                (!navigation.aborted &&
+                  navigation === currentNavigation.signal &&
+                  root === hostRoot &&
+                  root === knownRoot(catalogSelection) &&
+                  (firstPrompt.wasAccepted(root) || freshDraft.ready()));
+              if (!freshReady()) return rejected();
               const tracked = firstPrompt.read(root);
               const { requestId } = prompt;
               const selection = draftSelections.get(root.signal);
@@ -6238,7 +6474,9 @@ export function createAccountWorkbenchBrowser(
               async function requestPromptReceipt() {
                 if (!prompt.requestId)
                   return runMutatingWrite(() =>
-                    requestRpc(submittedEnvelope, active),
+                    freshReady()
+                      ? requestRpc(submittedEnvelope, active)
+                      : Promise.resolve(rejected()),
                   );
                 const originalRequestId = prompt.requestId;
                 const mountedPromptRoot =
@@ -6353,6 +6591,23 @@ export function createAccountWorkbenchBrowser(
                   [502, 503, 504, 524].includes(reply.status);
                 try {
                   const reply = await runMutatingWrite(() => {
+                    if (!freshReady()) {
+                      finishRpcTiming('local-error');
+                      return Promise.resolve(
+                        Response.json({
+                          type: 'server-response',
+                          rpcId: envelope.rpcId,
+                          result: {
+                            ok: false,
+                            error: {
+                              code: 'gateway/unavailable',
+                              message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+                              details: {},
+                            },
+                          },
+                        }),
+                      );
+                    }
                     promptTiming?.mark('submit');
                     return requestRpc(submittedEnvelope, active);
                   });
@@ -6442,6 +6697,17 @@ export function createAccountWorkbenchBrowser(
               return Promise.resolve(new Response(null, { status: 403 }));
             }
           })();
+        }
+        if (endpoint.data === 'commands/execute' && hostRoot) {
+          const freshDraft = freshDraftPrompts.get(hostRoot);
+          if (
+            freshDraft &&
+            !firstPrompt.wasAccepted(hostRoot) &&
+            !freshDraft.ready()
+          ) {
+            finishRpcTiming('local-error');
+            return Promise.resolve(new Response(null, { status: 409 }));
+          }
         }
         let envelope = init.body;
         if (nativePage) {
@@ -7045,8 +7311,21 @@ export function createAccountWorkbenchBrowser(
             )
               return;
             const header = event.data.slice(0, 128);
-            if (publishedDraft?.root !== hostRoot || hostRoot?.signal.aborted)
-              publishedDraft = undefined;
+            if (publishedDraft) {
+              const publishedRoot = publishedDraft.root;
+              if (
+                !hostRoot ||
+                hostRoot.signal.aborted ||
+                publishedRoot.signal.aborted ||
+                (hostRoot !== publishedRoot &&
+                  !sameAccountWorkbenchRoot(
+                    publishedRoot.target,
+                    hostRoot.target,
+                  ))
+              )
+                publishedDraft = undefined;
+              else publishedDraft.root = hostRoot;
+            }
             const reconcileWorkspace = publishedDraft?.streams.some((stream) =>
               header.includes(stream),
             );

@@ -1,11 +1,15 @@
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-locale/client';
-import { employeeColorPalette } from '@allrice/contracts';
+import {
+  employeeColorPalette,
+  resolveEmployeeAccent,
+} from '@allrice/contracts';
 import logo from '../../../apps/web/public/brand/allrice-icon-v1.svg';
 import {
   employeeChoice,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
+import { bindEmployeeChatAvatar } from './employee-chat-avatar';
 import './employee-brand.css';
 
 const brand = '@allrice/dsh-web-composition/employee-brand';
@@ -54,15 +58,17 @@ function bindAccent(ctx: Context) {
       'data-allrice-outer-sidebar',
     )
       ? tree?.workspace.employees[0]
-      : tree && session
-        ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
-        : undefined;
-    const accent = employee?.currentVersion.manifest.appearance?.accentColor;
-    const color = (
-      employeeColorPalette[
-        accent === 'indigo' ? 'blue' : (accent ?? 'amber')
-      ] ?? employeeColorPalette.amber
-    ).value;
+      : tree?.activeEmployeeAssignmentId
+        ? employeeChoice(tree.workspace, tree.activeEmployeeAssignmentId)
+        : tree && session
+          ? employeeChoice(tree.workspace, sessionEmployeeKey(session))
+          : undefined;
+    const manifest = employee?.currentVersion.manifest;
+    const accent = resolveEmployeeAccent(
+      manifest?.name ?? session?.employeeName ?? '',
+      manifest?.appearance?.accentColor,
+    );
+    const color = employeeColorPalette[accent].value;
     if (color === previous) return;
     release?.();
     previous = color;
@@ -174,6 +180,9 @@ export function apply(ctx: Context) {
   });
   ctx.inject(['allriceEmployeeSidebar'], (scope) => {
     scope.effect(() => bindAccent(scope), 'AllRice current employee accent');
+  });
+  ctx.inject(['allriceEmployeeSidebar', 'slots'], (scope) => {
+    bindEmployeeChatAvatar(scope);
   });
 
   ctx.effect(() => {

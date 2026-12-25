@@ -194,6 +194,15 @@ export const EmployeeInstanceSchema = EmployeeInstanceSnapshotSchema.extend({
 }).strict();
 export type EmployeeInstance = z.infer<typeof EmployeeInstanceSchema>;
 
+export const ArchivedEmployeeIdentitySchema = z.strictObject({
+  id: UuidSchema,
+  name: z.string().min(1),
+  accentColor: EmployeeAccentColorSchema.optional(),
+});
+export type ArchivedEmployeeIdentity = z.infer<
+  typeof ArchivedEmployeeIdentitySchema
+>;
+
 export const CreateEmployeeInstanceInputSchema = z
   .object({
     workspaceId: UuidSchema,
@@ -239,7 +248,11 @@ export const EmployeeInstanceLifecycleInputSchema = z.discriminatedUnion(
   'operation',
   [
     z
-      .object({ ...instanceLifecycleFields, operation: z.literal('archive') })
+      .object({
+        ...instanceLifecycleFields,
+        operation: z.literal('archive'),
+        expectedSource: EmployeeVersionSourceSchema.optional(),
+      })
       .strict(),
     z
       .object({

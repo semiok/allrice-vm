@@ -1,4 +1,5 @@
 import { nativeSessionVersionCompatible } from '../conversation/current-execution-binding.ts';
+import { updateEmployeeSidebarMembership } from './employee-sidebar-order.ts';
 import { notifyNativeRosterInsert } from './native-roster-notification.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { isDeepStrictEqual } from 'node:util';
@@ -23,6 +24,7 @@ import {
   PlatformEmployeeDefinitionSchema,
   PlatformEmployeeRuntimeProfileSchema,
   UuidSchema,
+  type EmployeeAccentColor,
   type EmployeeInstance,
   type EmployeeInstanceSnapshot,
   type RequestContext,
@@ -41,6 +43,7 @@ import {
 } from '../content-maintenance.ts';
 import {
   activeAssignmentPredicate,
+  employeeDisplayAccentSql,
   isBaseRiceInstance,
 } from './employee-instance-policy.ts';
 export { activeAssignmentPredicate } from './employee-instance-policy.ts';
@@ -58,6 +61,7 @@ import { runtimePolicyDigest } from '../runtime-policy-digest.ts';
 import {
   assertNativeWebEmployeeCapacity,
   hasNativeWebEmployeeRestoreCapacity,
+  prepareNativeWebSlots,
 } from './native-web-capacity.ts';
 import { frozenPackageSkills } from '../skill-bundles.ts';
 import {
@@ -1155,6 +1159,24 @@ export async function getEmployeeInstanceHistory(
   };
 }
 
+type HistoricalEmployeeRow = InstanceRow & {
+  display_name: string | null;
+  display_accent: EmployeeAccentColor | null;
+};
+
+function historicalEmployeeColumns(tx: Tx) {
+  return tx`i.*,a.employee_version_id current_version_id,
+    coalesce(i.profile->>'name',v.name) as display_name,
+    ${employeeDisplayAccentSql(tx)} as display_accent`;
+}
+
+function historicalEmployeeIdentities(rows: readonly HistoricalEmployeeRow[]) {
+  return rows.flatMap(
+    ({ id, display_name: name, display_accent: accentColor }) =>
+      name ? [{ id, name, ...(accentColor && { accentColor }) }] : [],
+  );
+}
+
 /** Owner history includes withdrawn instances. The final page also carries
  * one snapshot of restore authority for the whole owner/workspace. */
 export async function listHistoricalEmployeeInstances(
@@ -1165,36 +1187,48 @@ export async function listHistoricalEmployeeInstances(
   const scope = { ...context, workspaceId: UuidSchema.parse(workspaceId) };
   const cursor =
     beforeId === undefined ? undefined : UuidSchema.parse(beforeId);
-  return getDatabase().begin(
+  const database = getDatabase();
+  const history = await database.begin(
     'isolation level repeatable read read only',
     async (tx) => {
       const principal = await authority(scope, tx);
-      const rows = await tx<
-        InstanceRow[]
-      >`select i.*,a.employee_version_id current_version_id
+      const rows = await tx<HistoricalEmployeeRow[]>`
+      select ${historicalEmployeeColumns(tx)}
       from allrice_employee_instances i join allrice_employee_assignments a on a.id=i.assignment_id
+      left join allrice_employee_versions v on v.id=a.employee_version_id
+        and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
       where i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
         and i.owner_id=${actorId(scope)} ${cursor ? tx`and i.id<${cursor}` : tx``}
       order by i.id desc limit 101`;
       const page = rows.slice(0, 100);
       const nextBeforeId = rows.length > 100 ? page.at(-1)!.id : null;
+      const instances = await mapInstances(page, tx);
+      const restorable =
+        nextBeforeId === null && principal.writable
+          ? await tx
+              .savepoint((snapshot) =>
+                readRestorableEmployeeInstances(scope, snapshot),
+              )
+              .catch(() => undefined)
+          : undefined;
+      const identities = [
+        ...historicalEmployeeIdentities(page),
+        ...(restorable?.identities ?? []),
+      ];
       return {
-        instances: await mapInstances(page, tx),
+        instances,
         nextBeforeId,
-        ...(nextBeforeId === null
-          ? {
-              restorableInstances: principal.writable
-                ? await tx
-                    .savepoint((snapshot) =>
-                      readRestorableEmployeeInstances(scope, snapshot),
-                    )
-                    .catch(() => [])
-                : [],
-            }
-          : {}),
+        ...(identities.length && { identities }),
+        ...(nextBeforeId === null && {
+          restorableInstances: restorable?.instances ?? [],
+        }),
       };
     },
   );
+  const current = await authority(scope, database);
+  if (!current.writable && history.restorableInstances?.length)
+    return { ...history, restorableInstances: [] };
+  return history;
 }
 
 async function readRestorableEmployeeInstances(scope: Identity, tx: Tx) {
@@ -1204,24 +1238,29 @@ async function readRestorableEmployeeInstances(scope: Identity, tx: Tx) {
     organizationId: scope.organizationId.toLowerCase(),
     personId: actorId(scope).toLowerCase(),
   };
-  const rows = await tx<InstanceRow[]>`
-    select i.*,a.employee_version_id current_version_id
+  const rows = await tx<HistoricalEmployeeRow[]>`
+    select ${historicalEmployeeColumns(tx)}
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
     join allrice_employees e on e.id=a.employee_id and e.organization_id=a.organization_id and e.workspace_id=a.workspace_id
+    left join allrice_employee_versions v on v.id=a.employee_version_id
+      and v.organization_id=i.organization_id and v.workspace_id=i.workspace_id
     where i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
       and i.owner_id=${owner.personId} and i.archived_at is not null
       and ${activeAssignmentPredicate(tx)}
       and exists(select 1 from allrice_employee_instance_revisions r
         where r.instance_id=i.id and r.revision=i.revision)
     order by i.id desc`;
-  if (!rows.length) return [];
+  if (!rows.length) return;
   if (
     (await readDEntryOrganizationRelease(owner, tx)).released &&
     !(await hasNativeWebEmployeeRestoreCapacity(owner, tx))
   )
-    return [];
-  return mapInstances(rows, tx);
+    return;
+  return {
+    instances: await mapInstances(rows, tx),
+    identities: historicalEmployeeIdentities(rows),
+  };
 }
 
 export async function createEmployeeInstance(
@@ -1241,10 +1280,12 @@ export async function createEmployeeInstance(
   )
     throw new DataAccessError('authorization_denied');
 
+  const defaultSlots =
+    !assigned && !transaction ? await prepareNativeWebSlots(scope) : undefined;
   const create = async (tx: Tx) => {
     // A personal instance starts from the authenticated member, without a
     // pre-existing assignment. Keep the legacy path's assignment lock.
-    await authority(scope, tx, assigned ? true : 'update_user');
+    await authority(scope, tx, 'update_user');
     const ownerId = actorId(scope);
     if (!assigned && value.expectedOwnerId !== ownerId)
       throw new DataAccessError('authorization_denied');
@@ -1286,12 +1327,19 @@ export async function createEmployeeInstance(
     }
     if (released) {
       if (existingAssignment) throw new DataAccessError('authorization_denied');
-      await assertNativeWebEmployeeCapacity(scope, tx);
+      await assertNativeWebEmployeeCapacity(scope, tx, 1, defaultSlots);
     }
     const id = randomUUID();
     const current = assigned
       ? existingAssignment!
-      : await createPersonalEmployeeSource(tx, scope, ownerId, id);
+      : (
+          await createPersonalEmployeeSources(
+            tx,
+            { ...scope, workspaceId: value.workspaceId },
+            ownerId,
+            [id],
+          )
+        )[0]!;
     const profile = assigned
       ? value.profile
       : {
@@ -1320,19 +1368,33 @@ export async function createEmployeeInstance(
       workspaceId: scope.workspaceId,
       personId: ownerId,
     });
-    if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
-      throw new DataAccessError('authorization_denied');
-    if (released)
+    if (released) {
+      await updateEmployeeSidebarMembership(
+        tx,
+        {
+          organizationId: scope.organizationId,
+          workspaceId: value.workspaceId,
+          personId: ownerId,
+        },
+        [id],
+        'prepend',
+      );
       await prepareTenantCloudGrants(tx, {
         organizationId: scope.organizationId,
         workspaceId: scope.workspaceId,
         personIds: [ownerId],
         kinds: ['browser'],
       });
+    }
+    if (!assigned && !(await readContentPrincipal(scope, tx))?.writable)
+      throw new DataAccessError('authorization_denied');
     return { result, released, ownerId };
   };
   if (transaction) return (await create(transaction)).result;
-  const created = await getDatabase().begin(create);
+  const created = await employeeAccessTransaction(getDatabase(), async (tx) => {
+    await tx`set local lock_timeout='500ms'`;
+    return create(tx);
+  });
   if (created.released)
     await ensureWorkspaceManagedBrowserReady(
       {
@@ -1347,40 +1409,107 @@ export async function createEmployeeInstance(
 /** Persist the ownership and version expected by existing readers. Using the
  * instance id as its private assignment id keeps general materialization
  * idempotent: this single custom instance is the assignment's root instance. */
-async function createPersonalEmployeeSource(
+async function createPersonalEmployeeSources(
+  tx: Tx,
+  scope: Pick<RequestContext, 'organizationId'> & { workspaceId: string },
+  ownerId: string,
+  ids: readonly string[],
+) {
+  const modelPolicy = await platformEmployeeModelPolicy(tx);
+  const sources = ids.map((id) => {
+    const employeeId = randomUUID();
+    const versionId = randomUUID();
+    const key = `personal-${employeeId}`;
+    const manifest = employeeManifest({
+      key,
+      // Company administration reads this generic version. The owner's
+      // personal profile is written only to the instance and revisions.
+      name: '自定义员工',
+      description: '个人自定义员工',
+      applicableScenarios: [],
+      behaviorRules: [],
+      toolNames: [],
+      runtimePolicy: { harness: 'dsh', ...modelPolicy },
+    });
+    return {
+      id,
+      employee_id: employeeId,
+      employee_version_id: versionId,
+      key,
+      manifest,
+      checksum: employeeManifestChecksum(manifest),
+    };
+  });
+  const payload = tx.json(sources);
+  await tx`insert into allrice_employees (id,organization_id,workspace_id,employee_key,name)
+    select s.employee_id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,s.key,s.manifest->>'name'
+    from jsonb_to_recordset(${payload}) s(employee_id uuid,key text,manifest jsonb)
+    order by s.employee_id`;
+  await tx`insert into allrice_employee_versions
+    (id,organization_id,workspace_id,employee_id,version,name,description,model,system_prompt,capabilities,manifest,provider_snapshot,skill_version_ids,config_checksum)
+    select s.employee_version_id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,s.employee_id,1,
+      s.manifest->>'name',s.manifest->>'description',s.manifest#>>'{provider,model}',
+      s.manifest->>'systemPrompt',s.manifest->'capabilities',s.manifest,s.manifest->'provider',
+      s.manifest->'skillVersionIds',s.checksum
+    from jsonb_to_recordset(${payload}) s(employee_id uuid,employee_version_id uuid,manifest jsonb,checksum text)
+    order by s.employee_version_id`;
+  await tx`insert into allrice_employee_assignments
+    (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default,active,assigned_by)
+    select s.id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,s.employee_id,
+      s.employee_version_id,${ownerId}::uuid,false,true,${ownerId}::uuid
+    from jsonb_to_recordset(${payload}) s(id uuid,employee_id uuid,employee_version_id uuid)
+    order by s.id`;
+  return sources;
+}
+
+/** Persist a pre-authorized personal batch, using the same source and first
+ * revision representation as personal creation. The caller owns admission. */
+export async function createPersonalEmployeeBatch(
   tx: Tx,
   scope: RequestContext & { workspaceId: string },
   ownerId: string,
-  id: string,
+  profiles: readonly EmployeeInstanceProfile[],
 ) {
-  const employeeId = randomUUID();
-  const versionId = randomUUID();
-  const key = `personal-${employeeId}`;
-  const manifest = employeeManifest({
-    key,
-    // Company administration can read the source version. The owner's
-    // personal profile is written only to their instance and its revisions.
-    name: '自定义员工',
-    description: '个人自定义员工',
-    applicableScenarios: [],
-    behaviorRules: [],
-    toolNames: [],
-    runtimePolicy: {
-      harness: 'dsh',
-      ...(await platformEmployeeModelPolicy(tx)),
-    },
+  const ids = profiles.map(() => randomUUID());
+  const sources = await createPersonalEmployeeSources(tx, scope, ownerId, ids);
+  const inputs = sources.map((source, index) => ({
+    id: source.id,
+    version: source.employee_version_id,
+    request_id: randomUUID(),
+    profile: profiles[index]!,
+  }));
+  const rows = await tx<InstanceRow[]>`insert into allrice_employee_instances
+    (id,organization_id,workspace_id,owner_id,assignment_id,kind,creation_version_id,profile,creation_request_id,creation_input)
+    select r.id,${scope.organizationId}::uuid,${scope.workspaceId}::uuid,${ownerId}::uuid,r.id,'custom',
+      r.version,r.profile,r.request_id,jsonb_build_object(
+        'workspaceId',${scope.workspaceId}::text,'expectedOwnerId',${ownerId}::text,
+        'requestId',r.request_id,'profile',r.profile
+      )
+    from jsonb_to_recordset(${tx.json(inputs)}) r(id uuid, version uuid, request_id uuid, profile jsonb)
+    order by r.id returning *, creation_version_id current_version_id`;
+  const instances = await mapInstances(rows, tx);
+  const byId = new Map(instances.map((instance) => [instance.id, instance]));
+  const result = ids.map((id) => byId.get(id)!);
+  const revisionRows = result.map((instance) => ({
+    id: instance.id,
+    profile: instance.profile,
+    response: instance,
+  }));
+  await tx`insert into allrice_employee_instance_revisions(instance_id,revision,profile,operation,response)
+    select r.id,1,r.profile,'create',r.response
+    from jsonb_to_recordset(${tx.json(revisionRows)}) r(id uuid,profile jsonb,response jsonb)
+    order by r.id`;
+  await tx`insert into allrice_audit_events
+    (organization_id,workspace_id,actor_id,action,resource_type,resource_id,decision,reason,request_id)
+    select ${scope.organizationId}::uuid,${scope.workspaceId}::uuid,${ownerId}::uuid,
+      'employee.instance.create','employee_instance',r.id,'allowed','employee_market_hire',${scope.requestId}
+    from unnest(${tx.array(ids)}::uuid[]) r(id) order by r.id`;
+  await notifyNativeRosterInsert(tx, 'allrice_employee_instances', {
+    organizationId: scope.organizationId,
+    workspaceId: scope.workspaceId,
+    personId: ownerId,
   });
-  await tx`insert into allrice_employees (id,organization_id,workspace_id,employee_key,name)
-    values(${employeeId},${scope.organizationId},${scope.workspaceId},${key},${manifest.name})`;
-  await tx`insert into allrice_employee_versions
-    (id,organization_id,workspace_id,employee_id,version,name,description,model,system_prompt,capabilities,manifest,provider_snapshot,skill_version_ids,config_checksum)
-    values(${versionId},${scope.organizationId},${scope.workspaceId},${employeeId},1,${manifest.name},${manifest.description},
-      ${manifest.provider.model},${manifest.systemPrompt},${tx.json(manifest.capabilities)},${tx.json(manifest)},
-      ${tx.json(manifest.provider)},${tx.json(manifest.skillVersionIds)},${employeeManifestChecksum(manifest)})`;
-  await tx`insert into allrice_employee_assignments
-    (id,organization_id,workspace_id,employee_id,employee_version_id,user_id,is_default,active,assigned_by)
-    values(${id},${scope.organizationId},${scope.workspaceId},${employeeId},${versionId},${ownerId},false,true,${ownerId})`;
-  return { id, employee_version_id: versionId };
+  return result;
 }
 
 export async function updateEmployeeInstance(
@@ -1599,17 +1728,19 @@ export async function changeEmployeeInstanceLifecycle(
   contextInput: RequestContext,
   idInput: string,
   raw: unknown,
+  { requireArchiveSource = false }: { requireArchiveSource?: boolean } = {},
 ) {
   const value = EmployeeInstanceLifecycleInputSchema.parse(raw),
     id = UuidSchema.parse(idInput),
     context = { ...contextInput, workspaceId: value.workspaceId };
+  const defaultSlots =
+    value.operation === 'restore'
+      ? await prepareNativeWebSlots(context)
+      : undefined;
   const database = getDatabase();
   const mutate = async (tx: Tx) => {
-    await authority(
-      context,
-      tx,
-      value.operation === 'restore' ? 'update_user' : true,
-    );
+    await tx`set local lock_timeout='500ms'`;
+    await authority(context, tx, 'update_user');
     const before = await getEmployeeInstanceForHistory(context, id, tx);
     const restoresNativeEmployee =
       value.operation === 'restore' &&
@@ -1624,7 +1755,12 @@ export async function changeEmployeeInstanceLifecycle(
           true,
         )
       ).released;
-    await assignment(context, before.assignmentId, tx, true);
+    const currentAssignment = await assignment(
+      context,
+      before.assignmentId,
+      tx,
+      true,
+    );
     const [row] = await tx<
       InstanceRow[]
     >`select * from allrice_employee_instances where id=${id} for update`;
@@ -1639,10 +1775,22 @@ export async function changeEmployeeInstanceLifecycle(
       if (!prior.matches) throw new EmployeeInstanceError('instance_conflict');
       return EmployeeInstanceSchema.parse(prior.response);
     }
-    if (!row || row.revision !== value.expectedRevision)
+    const expectedSource =
+      value.operation === 'archive' ? value.expectedSource : undefined;
+    if (
+      !row ||
+      row.revision !== value.expectedRevision ||
+      (value.operation === 'archive' &&
+        requireArchiveSource &&
+        !expectedSource) ||
+      (expectedSource &&
+        (currentAssignment.employee_version_id !==
+          expectedSource.employeeVersionId ||
+          !isDeepStrictEqual(before.source, expectedSource)))
+    )
       throw new EmployeeInstanceError('instance_conflict');
     if (restoresNativeEmployee)
-      await assertNativeWebEmployeeCapacity(context, tx);
+      await assertNativeWebEmployeeCapacity(context, tx, 1, defaultSlots);
     const revision = row.revision + 1;
     let profile = row.profile;
     if (value.operation === 'restore') {
@@ -1692,7 +1840,20 @@ export async function changeEmployeeInstanceLifecycle(
         context,
       );
     const result = await getEmployeeInstanceForHistory(context, id, tx);
+    if (expectedSource && !isDeepStrictEqual(result.source, expectedSource))
+      throw new EmployeeInstanceError('instance_conflict');
     await tx`update allrice_employee_instance_revisions set response=${tx.json(result)} where instance_id=${id} and revision=${revision}`;
+    if (value.operation === 'archive' || restoresNativeEmployee)
+      await updateEmployeeSidebarMembership(
+        tx,
+        {
+          organizationId: context.organizationId,
+          workspaceId: value.workspaceId,
+          personId: actorId(context),
+        },
+        [id],
+        value.operation === 'archive' ? 'remove' : 'prepend',
+      );
     await auditInstance(tx, context, id, value.operation);
     return result;
   };

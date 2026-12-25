@@ -461,9 +461,17 @@ suite('installed AllRice native Web composition', () => {
           }
         }
       await writeFile(join(host.root, 'fixture-plugin', 'finish-turn'), '');
-      await page
-        .getByText('R2 浏览器收到原生回合结果。', { exact: true })
-        .waitFor();
+      const reply = page.getByText('R2 浏览器收到原生回合结果。', {
+        exact: true,
+      });
+      await reply.waitFor();
+      const avatar = page
+        .locator(
+          '[data-allrice-chat-avatar] svg[data-employee-avatar="orange"]',
+        )
+        .last();
+      await avatar.waitFor();
+      expect((await avatar.boundingBox())?.width).toBe(24);
       await running.waitFor({ state: 'hidden' });
 
       const activity = page

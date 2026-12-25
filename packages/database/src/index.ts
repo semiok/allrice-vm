@@ -606,3 +606,12 @@ export {
   projectNativePlatformSkills,
   readNativePlatformSkillRows,
 } from './employees/native-skill-catalog.ts';
+
+export { reorderEmployeeSidebar } from './employees/employee-sidebar-order.ts';
+export {
+  EmployeeMarketPackUnavailableError,
+  EmployeeMarketReceiptPendingError,
+  readEmployeeMarket,
+  readEmployeeMarketReceipt,
+  hireFromEmployeeMarket,
+} from './employees/employee-market.ts';

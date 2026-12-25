@@ -449,6 +449,11 @@ export async function verifyDraftComposerParity(
   }
 }
 
+export async function clickSidebarNewSession(button: Locator) {
+  await button.locator('xpath=ancestor::*[@data-employee-heading][1]').hover();
+  await button.click();
+}
+
 export async function timeIdleNewSessionClick(
   page: Page,
   plus: Locator,
@@ -505,7 +510,7 @@ export async function timeIdleNewSessionClick(
     return { ready: () => measured.promise };
   }, options.differentFrom);
   try {
-    await plus.click();
+    await clickSidebarNewSession(plus);
     const elapsed = await measurement.evaluate((value) => value.ready());
     if (!options.measureDistribution) expect(elapsed).toBeLessThan(200);
     expect(

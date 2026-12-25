@@ -1,4 +1,4 @@
-import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
+import { useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react';
 import { createPortal } from 'react-dom';
 import type { Context } from '@deepseek-ai/cordis';
 import type { PropsRuntime } from '@deepseek-ai/dsh-client-ui-slots';
@@ -43,6 +43,28 @@ function NoProgressNotice() {
         <IconCloseOutlineRegular size={16} aria-hidden />
       </Button>
     </StatusNotice>
+  );
+}
+
+function HistoryOpenNotice({ retry }: { retry(): void }) {
+  const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
+  const flow = anchor
+    ?.closest('[data-conversation-scroll]')
+    ?.querySelector('[data-chat-flow]:not([data-chat-flow] [data-chat-flow])');
+  return (
+    <>
+      <span hidden ref={setAnchor} />
+      {flow &&
+        createPortal(
+          <ToolFlowStatus as="div" className={css.openNotice}>
+            暂时无法打开会话
+            <Button size="sm" variant="outline" onClick={retry}>
+              重试
+            </Button>
+          </ToolFlowStatus>,
+          flow,
+        )}
+    </>
   );
 }
 
@@ -105,38 +127,14 @@ export function bindEmployeeSessionDisplay(
           active?.root.target.nativeSessionId === sessionId
             ? active.root
             : undefined;
-        const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
         const noProgressStop = useNoProgressStop(
           root && ctx.sessions.binding(sessionId),
         );
         if (!root) return null;
-        const scroll = anchor?.closest('[data-conversation-scroll]');
-        const flow = scroll?.querySelector(
-          '[data-chat-flow]:not([data-chat-flow] [data-chat-flow])',
-        );
-        const failed = session.openState === 'error';
-        return (
-          <>
-            <span hidden ref={setAnchor} />
-            {!failed && noProgressStop !== undefined && (
-              <NoProgressNotice key={sessionId + ':' + noProgressStop} />
-            )}
-            {failed &&
-              flow &&
-              createPortal(
-                <ToolFlowStatus as="div" className={css.openNotice}>
-                  暂时无法打开会话
-                  <Button
-                    size="sm"
-                    variant="outline"
-                    onClick={() => reopen(root)}
-                  >
-                    重试
-                  </Button>
-                </ToolFlowStatus>,
-                flow,
-              )}
-          </>
+        if (session.openState === 'error')
+          return <HistoryOpenNotice retry={() => reopen(root)} />;
+        return noProgressStop === undefined ? null : (
+          <NoProgressNotice key={sessionId + ':' + noProgressStop} />
         );
       },
     ),
@@ -156,18 +154,19 @@ export function bindEmployeeSessionDisplay(
         const opening = useSession(
           (session) => session.openState === 'loading' && !session.blank,
         );
-        const [anchor, setAnchor] = useState<HTMLSpanElement | null>(null);
+        const anchor = useRef<HTMLSpanElement>(null);
         useLayoutEffect(() => {
-          const conversation = anchor?.closest(
+          if (!opening) return;
+          const conversation = anchor.current?.closest(
             '[data-slot="main.conversation"]',
           );
           const className = css.historyOpening;
-          if (!opening || !conversation || !className) return;
+          if (!conversation || !className) return;
           conversation.classList.add(className);
           return () => conversation.classList.remove(className);
-        }, [anchor, opening]);
+        }, [opening]);
         useLayoutEffect(() => {
-          const nav = anchor
+          const nav = anchor.current
             ?.closest('[data-slot="conversation.session.header"]')
             ?.querySelector('nav');
           if (!nav) return;
@@ -185,8 +184,8 @@ export function bindEmployeeSessionDisplay(
             observer.disconnect();
             off();
           };
-        }, [anchor, sessionId]);
-        return <span hidden ref={setAnchor} />;
+        }, [sessionId]);
+        return <span hidden ref={anchor} />;
       },
     ),
   );

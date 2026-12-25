@@ -153,6 +153,10 @@ suite(
         const history = hasHistory && url.searchParams.size === 0;
         const previous = conversation('<p>历史会话</p>');
         const employeePicker = `
+          <style>
+            #chat-sidebar section button { pointer-events: none; }
+            #chat-sidebar section:hover button { pointer-events: auto; }
+          </style>
           <div id="chat-sidebar">
             <section aria-label="其他员工">
               <span data-row-key="workspace:${id(4)}"></span>

@@ -510,7 +510,7 @@ async function hasDiskPreparationVersionProvenance(
           or
           (v.version=1 and audit.action='employee.instance.create' and audit.resource_type='employee_instance'
             and audit.resource_id=${identity.employeeInstanceId} and audit.actor_id=${identity.personId}
-            and audit.reason='d_entry_personal_employee_create'
+            and audit.reason in ('d_entry_personal_employee_create', 'employee_market_hire')
             and exists (select 1 from allrice_employee_instances i
               where i.id=audit.resource_id and i.assignment_id=i.id and i.kind='custom'
                 and i.organization_id=v.organization_id and i.workspace_id=v.workspace_id

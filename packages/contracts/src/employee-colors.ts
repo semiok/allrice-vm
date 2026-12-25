@@ -12,6 +12,8 @@ export const employeeColorPalette = {
   rose: { label: '玫瑰粉', value: '#EC4899' },
   violet: { label: '鸢尾紫', value: '#8B5CF6' },
   gray: { label: '石墨灰', value: '#64748B' },
+  slate: { label: '暖石板', value: '#A08D7C' },
+  plum: { label: '梅紫', value: '#B580AC' },
 } as const;
 
 export type EmployeePaletteColor = keyof typeof employeeColorPalette;

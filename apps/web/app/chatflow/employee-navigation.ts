@@ -179,9 +179,13 @@ export function employeeGroups(
   );
   const counts = new Map(summaries.map((g) => [sessionEmployeeKey(g), g]));
   const ids = [...new Set([...assignments.keys(), ...counts.keys()])];
-  for (const session of sessions)
-    if (!ids.includes(sessionEmployeeKey(session)))
-      ids.push(sessionEmployeeKey(session));
+  const sessionColors = new Map<string, EmployeeAccentColor>();
+  for (const session of sessions) {
+    const id = sessionEmployeeKey(session);
+    if (!ids.includes(id)) ids.push(id);
+    if (session.employeeAccentColor && !sessionColors.has(id))
+      sessionColors.set(id, session.employeeAccentColor);
+  }
   const nativeGroups: WorkspaceView[] = ids.map((id) => {
     const employee = assignments.get(id);
     const history = sessions.filter(
@@ -237,7 +241,33 @@ export function employeeGroups(
   const activeGroup = activeSession
     ? sessionEmployeeKey(activeSession)
     : undefined;
-  const byId = new Map(sessions.map((session) => [session.id, session]));
+  const nativeChildCounts = new Map(
+    sessions.map((session) => {
+      const summary = nativeSummaries[session.id];
+      return [
+        session.id,
+        session.runningSubagentCount ??
+          (summary && summary !== 'error'
+            ? summary.descendants.filter(
+                (child) =>
+                  child.kind === 'child' &&
+                  child.parentId === summary.rootId &&
+                  child.running === true,
+              ).length
+            : 0),
+      ];
+    }),
+  );
+  const working = new Set(
+    sessions
+      .filter(
+        (session) =>
+          !session.archivedAt &&
+          !session.teamSession &&
+          (session.running || (nativeChildCounts.get(session.id) ?? 0) > 0),
+      )
+      .map(sessionEmployeeKey),
+  );
   return deriveGroups(
     list,
     nativeGroups,
@@ -256,26 +286,19 @@ export function employeeGroups(
     },
   ).map((group) => ({
     ...group,
-    sessions: group.sessions.map((session) => {
-      // Native child ids belong to this parent's storage namespace.
-      const summary = nativeSummaries[session.id];
-      return {
-        ...session,
-        runningSubagentCount:
-          byId.get(session.id)?.runningSubagentCount ??
-          (summary && summary !== 'error'
-            ? summary.descendants.filter(
-                (child) =>
-                  child.kind === 'child' &&
-                  child.parentId === summary.rootId &&
-                  child.running === true,
-              ).length
-            : 0),
-      };
-    }),
+    working: working.has(group.key),
+    historicalAccent:
+      counts.get(group.key)?.accentColor ?? sessionColors.get(group.key),
+    sessions: group.sessions.map((session) => ({
+      ...session,
+      runningSubagentCount: nativeChildCounts.get(session.id) ?? 0,
+    })),
     sessionCount: Math.max(
       group.sessionCount,
       counts.get(group.key)?.count ?? 0,
+      archivedFilter === 'default'
+        ? (assignments.get(group.key)?.workCount ?? 0)
+        : 0,
     ),
     createdAt: undefined,
   }));

@@ -1,3 +1,26 @@
+import {
+  EmployeeMarketReceiptPendingError,
+  hireFromEmployeeMarket,
+  readEmployeeMarket,
+  readEmployeeMarketReceipt,
+} from './employee-market.ts';
+import * as nativeWebCapacity from './native-web-capacity.ts';
+import {
+  readNativeWebEmployeeIdsBatch,
+  rosterOwnerKey,
+} from './native-web-roster.ts';
+import {
+  active,
+  current,
+  readSelections,
+} from './vocational-skill-selection.ts';
+import { manageOfficialVocationalSkill } from './vocational-skill-state.ts';
+import { readSealedOfficialSkillSources } from '../platform-content/vocational-skill-sources.ts';
+import {
+  MATERIALS_SCIENCE_PACK_ID,
+  vocationalManagedTools,
+} from '@allrice/contracts';
+import * as sidebarOrder from './employee-sidebar-order.ts';
 import { assembleEmployeeKernel } from '../../../../apps/worker/src/employee-kernel.js';
 import { resolveEmployeeExecution } from './employeehub.ts';
 
@@ -53,6 +76,7 @@ import {
   DefaultPartnerProfile,
   EmployeeInstanceProfileSchema,
   type DEntryEmployeeSessionBinding,
+  type EmployeeAccentColor,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import { spawn } from 'node:child_process';
@@ -62,15 +86,28 @@ import * as queue from '../execution/queue.ts';
 import * as accessCancellation from './employee-access-cancellation.ts';
 import * as instances from './employee-instances.ts';
 import * as tenantAccess from '../tenant-employee-access.ts';
+import * as cloudGrants from './development-cloud-grants.ts';
+import * as serviceBuildIdentity from '../service-build-identity.ts';
+import {
+  closeDEntryAuthorityFeeds,
+  subscribeDEntryEmployeeArchive,
+} from '../d-entry-authority.ts';
 import { updateEmployeeRelease } from './employee-quality.ts';
 import * as folderTriggers from '../folder-triggers.ts';
 import { lockSchedulePrincipal } from '../native-schedule-authority.ts';
 import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import { seedLegacy3xRolloutPolicy } from '../d-entry-release-policy.fixture.ts';
 import { readPersonVmEmployeeInstructions } from '../capabilities/person-vm-scheduled-wake.ts';
-import { dEntryReleasePolicyKey } from '../d-entry-release-policy.ts';
+import {
+  dEntryReleasePolicyKey,
+  readPersonVmDiskPreparationTarget,
+} from '../d-entry-release-policy.ts';
 import { createDEntryAccountHostStore } from '../d-entry-account-host.ts';
-import { createDEntryCutoverGateStore } from '../d-entry-account-cutover.ts';
+import {
+  createDEntryCutoverGateStore,
+  readDEntryCutoverState,
+} from '../d-entry-account-cutover.ts';
+import { lockDEntryVocationalInputSkills } from '../d-entry-vocational-input.ts';
 import {
   assertDEntryA2WriteOpen,
   finishDEntryA2Write,
@@ -149,6 +186,7 @@ const suite =
 suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   beforeAll(async () => {
+    vi.stubEnv('DATABASE_URL', process.env.ALLRICE_TEST_DATABASE_URL);
     // Synthetic SQL approval only; production must provide a measured artifact.
     vi.stubEnv('ALLRICE_DSH_NEW_ROOT_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
@@ -160,6 +198,7 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     await seedLegacy3xRolloutPolicy(fixture.db);
   });
   afterAll(async () => {
+    await closeDEntryAuthorityFeeds();
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     if (fixture) await fixture.close();
@@ -188,13 +227,19 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     if (!context) throw Error('fixture_login');
     return { ...p, login, context };
   }
-  async function setup(profileWrite = false, basicRice = false) {
+  async function setup(
+    profileWrite = false,
+    basicRice = false,
+    accentColor?: EmployeeAccentColor,
+  ) {
     const slug = `instance-${randomUUID()}`;
     const admin = await principal(undefined, 'admin'),
       a = await principal(slug),
       b = await principal(slug);
     vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', admin.user.email);
-    const original = await createEmployeeAdministrationFixture(fixture.db);
+    const original = await createEmployeeAdministrationFixture(fixture.db, {
+      accentColor,
+    });
     const [rice] = basicRice
       ? await fixture.db`select id from allrice_platform_employees where employee_key='rice'`
       : [];
@@ -1799,6 +1844,101 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     30_000,
   );
 
+  it('projects inherited employee identity for automation and both archive listings', async () => {
+    const f = await setup(false, false, 'plum');
+    await preparePersonNativeWebRoster(f.a.context);
+    const employee = (
+      await listEmployeeInstances(f.a.context, f.a.workspaceId)
+    ).find(
+      ({ assignmentId, kind }) =>
+        assignmentId === f.assignment.id && kind === 'general',
+    )!;
+    const chat = await f.session(employee.id);
+    const name = f.source.definition.name;
+    const display = { id: employee.id, name, accentColor: 'plum' };
+    await expect(
+      readPersonAutomationRoster(f.a.context, new AbortController().signal),
+    ).resolves.toContainEqual({ ...display, workspaceId: f.a.workspaceId });
+    const archived = await changeEmployeeInstanceLifecycle(
+      f.a.context,
+      employee.id,
+      {
+        workspaceId: f.a.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: employee.revision,
+        operation: 'archive',
+      },
+    );
+    const history = await listHistoricalEmployeeInstances(
+      f.a.context,
+      f.a.workspaceId,
+    );
+    expect(history.instances).toContainEqual(archived);
+    expect(history.identities).toContainEqual(display);
+    const page = await listChatSessions(f.a.context, f.a.workspaceId, {
+      archivedOnly: true,
+      includeArchivedEmployeeHistory: true,
+      includeEmployeeGroups: true,
+    });
+    expect(page.sessions).toContainEqual(
+      expect.objectContaining({
+        id: chat.id,
+        employeeName: name,
+        employeeAccentColor: 'plum',
+      }),
+    );
+    expect(page.employeeGroups).toContainEqual(
+      expect.objectContaining({
+        employeeInstanceId: employee.id,
+        employeeName: name,
+        accentColor: 'plum',
+      }),
+    );
+  });
+
+  it('withholds archive identities when the login is revoked during the historical read', async () => {
+    const f = await setup();
+    const employee = await f.custom('保留归档身份');
+    await changeEmployeeInstanceLifecycle(f.a.context, employee.id, {
+      workspaceId: f.a.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: employee.revision,
+      operation: 'archive',
+    });
+    const held = gate<number>();
+    const release = gate();
+    const database = fixture.db;
+    const blocking = database.begin(async (tx) => {
+      await tx`lock table allrice_employee_instances in access exclusive mode`;
+      const [server] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      held.resolve(server!.pid);
+      await release.promise;
+    });
+    void blocking.catch(held.reject);
+    const pid = await held.promise;
+    const reading = listHistoricalEmployeeInstances(
+      f.a.context,
+      f.a.workspaceId,
+    );
+    void reading.catch(() => {});
+    try {
+      await vi.waitFor(async () => {
+        expect(
+          await database`select 1 from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))`,
+        ).not.toHaveLength(0);
+      });
+      await revokeSession(f.a.login.token);
+    } finally {
+      release.resolve();
+      await blocking;
+    }
+    await expect(reading).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+  });
+
   it('archives only the selected instance and restores a source profile into a new immutable revision', async () => {
     const f = await setup(),
       i = await f.custom('Original'),
@@ -2161,6 +2301,1250 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
         .restorableInstances,
     ).toContainEqual(expect.objectContaining({ id: i.id }));
   });
+
+  it('denies sidebar order changes without a user session or writable membership', async () => {
+    const f = await principal();
+    const input = {
+      workspaceId: f.workspaceId,
+      expectedRevision: 0,
+      employeeInstanceIds: [],
+    };
+    await expect(
+      sidebarOrder.reorderEmployeeSidebar(
+        { ...f.context, sessionId: '' },
+        input,
+      ),
+    ).rejects.toMatchObject({ code: 'authentication_required' });
+    await fixture.db`update allrice_memberships set role='viewer'
+      where organization_id=${f.organizationId} and user_id=${f.user.id}`;
+    e3HttpAuth.context = f.context;
+    try {
+      const routePath =
+        '../../../../apps/web/app/api/v1/employee-instances/sidebar-order/route.ts';
+      const { PATCH } = await import(routePath);
+      const response = await PATCH(
+        new Request(
+          'https://allrice.test/api/v1/employee-instances/sidebar-order',
+          {
+            method: 'PATCH',
+            headers: {
+              origin: 'https://allrice.test',
+              'content-type': 'application/json',
+            },
+            body: JSON.stringify(input),
+          },
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(response.headers.get('cache-control')).toBe('private, no-store');
+      expect(
+        await fixture.db`select 1 from allrice_settings
+        where scope_type='user' and scope_id=${f.user.id}
+          and key like 'employee-sidebar-order-v1:%'`,
+      ).toEqual([]);
+    } finally {
+      e3HttpAuth.context = null;
+    }
+  });
+
+  it('keeps employee order authoritative across drag, creation, archive and restore', async () => {
+    const f = await setup();
+    const { workspaceId, organizationId, context, user } = f.a;
+    const db = fixture.db;
+    await db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${db.json({
+        revision: 'employee-sidebar-order-test',
+        defaultGeneration: '3.x',
+        selections: [{ organizationId, personId: user.id }],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const create = (name: string) =>
+      createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: user.id,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+    const reorder = (expectedRevision: number, employeeInstanceIds: string[]) =>
+      sidebarOrder.reorderEmployeeSidebar(context, {
+        workspaceId,
+        requestId: randomUUID(),
+        expectedRevision,
+        employeeInstanceIds,
+      });
+    const first = await create('First');
+    const second = await create('Second');
+    const third = await create('Third');
+    const initial = (await reorder(0, [])).order;
+    expect(initial.employeeInstanceIds.slice(0, 3)).toEqual([
+      third.id,
+      second.id,
+      first.id,
+    ]);
+    await expect(
+      sidebarOrder.reorderEmployeeSidebar(
+        { ...context, organizationId: organizationId.toUpperCase() },
+        {
+          workspaceId: workspaceId.toUpperCase(),
+          requestId: randomUUID(),
+          expectedRevision: initial.revision,
+          employeeInstanceIds: initial.employeeInstanceIds.map((id) =>
+            id.toUpperCase(),
+          ),
+        },
+      ),
+    ).resolves.toEqual({ conflict: false, order: initial });
+    const tail = initial.employeeInstanceIds.slice(3);
+    const writes = await Promise.all([
+      reorder(initial.revision, [first.id, second.id, third.id, ...tail]),
+      reorder(initial.revision, [second.id, first.id, third.id, ...tail]),
+    ]);
+    expect(writes.filter(({ conflict }) => !conflict)).toHaveLength(1);
+    expect(writes[0]!.order).toEqual(writes[1]!.order);
+    const afterDrag = writes[0]!.order;
+    expect((await getEmployeeInstance(context, first.id)).revision).toBe(
+      first.revision,
+    );
+
+    const held = gate();
+    const release = gate();
+    const original = sidebarOrder.updateEmployeeSidebarMembership;
+    let creatorPid = 0;
+    const spy = vi
+      .spyOn(sidebarOrder, 'updateEmployeeSidebarMembership')
+      .mockImplementationOnce(async (...args) => {
+        creatorPid = (await args[0]`select pg_backend_pid()::int pid`)[0]!.pid;
+        held.resolve();
+        await release.promise;
+        return original(...args);
+      });
+    const creating = create('Concurrent');
+    void creating.catch(held.reject);
+    try {
+      await held.promise;
+      const dragging = reorder(
+        afterDrag.revision,
+        [...afterDrag.employeeInstanceIds].reverse(),
+      );
+      void dragging.catch(() => undefined);
+      try {
+        await vi.waitFor(
+          async () => {
+            const blocked =
+              await db`select 1 from pg_stat_activity where ${creatorPid} = any(pg_blocking_pids(pid))`;
+            expect(blocked).not.toHaveLength(0);
+          },
+          { interval: 10, timeout: 450 },
+        );
+      } finally {
+        release.resolve();
+      }
+      const created = await creating;
+      expect(await dragging).toMatchObject({
+        conflict: true,
+        order: {
+          employeeInstanceIds: [created.id, ...afterDrag.employeeInstanceIds],
+        },
+      });
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+    }
+    const archived = await changeEmployeeInstanceLifecycle(context, first.id, {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: first.revision,
+      operation: 'archive',
+    });
+    expect((await reorder(0, [])).order.employeeInstanceIds).not.toContain(
+      first.id,
+    );
+    await changeEmployeeInstanceLifecycle(context, first.id, {
+      workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: archived.revision,
+      operation: 'restore',
+      sourceRevision: first.revision,
+    });
+    const restored = (await reorder(0, [])).order.employeeInstanceIds;
+    expect(restored[0]).toBe(first.id);
+    expect(restored).toHaveLength(initial.employeeInstanceIds.length + 1);
+    expect(new Set(restored).size).toBe(restored.length);
+  });
+
+  async function employeeMarketFixture() {
+    const owner = await principal();
+    const { workspaceId, organizationId, context, user } = owner;
+    const db = fixture.db;
+    const cutover = createDEntryCutoverGateStore(db);
+    if (!(await cutover.read()).gate) {
+      const plan = {
+        cutoverId: randomUUID(),
+        generation: '41',
+        fence: randomUUID(),
+        plan: 'a'.repeat(64),
+      };
+      const activation = 'b'.repeat(64);
+      await cutover.freeze(plan);
+      await cutover.openOnce(plan, activation, async () => activation);
+    }
+    await db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${db.json({
+        revision: 'employee-market-test',
+        defaultGeneration: '3.x',
+        selections: [{ organizationId, personId: user.id }],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    const create = (name: string) =>
+      createEmployeeInstance(context, {
+        workspaceId,
+        expectedOwnerId: user.id,
+        requestId: randomUUID(),
+        profile: { name },
+      });
+    const hire = (
+      templateId = 'market',
+      requestId = randomUUID(),
+      kind: 'team' | 'role' = 'team',
+      restoreSkillIds: string[] = [],
+    ) =>
+      hireFromEmployeeMarket(context, {
+        workspaceId,
+        requestId,
+        kind,
+        templateId,
+        restoreSkillIds,
+      });
+    async function setCapacity(remaining: number) {
+      const who = { organizationId, personId: user.id };
+      const used = await db.begin(
+        async (tx) =>
+          (await readNativeWebEmployeeIdsBatch(tx, [who], true)).get(
+            rosterOwnerKey(who),
+          )!.size,
+      );
+      await db`insert into person_virtual_machines
+        (person_id,vm_id,organization_id,phase,disk_tier,verified_web_slot_capacity)
+        values (${user.id},${randomUUID()},${organizationId},'stopped','warm',${used + remaining})
+        on conflict (person_id) do update set verified_web_slot_capacity=excluded.verified_web_slot_capacity`;
+    }
+    const order = async () =>
+      (
+        await sidebarOrder.reorderEmployeeSidebar(context, {
+          workspaceId,
+          requestId: randomUUID(),
+          expectedRevision: 0,
+          employeeInstanceIds: [],
+        })
+      ).order;
+    const catalog = () => readEmployeeMarket(context, workspaceId);
+    const setPack = () => db`insert into allrice_organization_industry_packs
+      (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+      values(${organizationId},${MATERIALS_SCIENCE_PACK_ID},'1.0.0',${'sha256:' + 'a'.repeat(64)},${user.id},'isolated fixture')`;
+    return {
+      owner,
+      db,
+      context,
+      workspaceId,
+      create,
+      hire,
+      catalog,
+      order,
+      setCapacity,
+      setPack,
+    };
+  }
+
+  it('rechecks a verified VM before falling back to the sealed employee capacity', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(1);
+    const personId = f.owner.user.id;
+    const input = {
+      workspaceId: f.workspaceId,
+      expectedOwnerId: personId,
+      requestId: randomUUID(),
+      profile: { name: 'Capacity check' },
+    };
+    const create = () => createEmployeeInstance(f.context, input);
+    const prepared = gate();
+    const resume = gate();
+    const original = nativeWebCapacity.prepareNativeWebSlots;
+    const preparation = vi
+      .spyOn(nativeWebCapacity, 'prepareNativeWebSlots')
+      .mockImplementationOnce(async (context) => {
+        const slots = await original(context);
+        prepared.resolve();
+        await resume.promise;
+        return slots;
+      });
+    const configured = vi
+      .spyOn(serviceBuildIdentity, 'readServicePersonVmEmployeePortSlots')
+      .mockImplementation(async () => {
+        // File preparation must be able to run while neither admission row
+        // is locked by this request.
+        await f.db.begin(async (tx) => {
+          await tx`select id from allrice_users where id=${personId} for no key update nowait`;
+          await tx`select person_id from person_virtual_machines where person_id=${personId} for update nowait`;
+        });
+        return 2;
+      });
+    const pending = create();
+    void pending.catch(prepared.reject);
+    try {
+      await prepared.promise;
+      await f.db`update person_virtual_machines set verified_web_slot_capacity=null where person_id=${personId}`;
+      resume.resolve();
+      await expect(pending).rejects.toBeInstanceOf(
+        accessCancellation.EmployeeAccessBusyError,
+      );
+      expect(configured).not.toHaveBeenCalled();
+      expect(
+        await f.db`select id from allrice_employee_instances
+          where owner_id=${personId} and creation_request_id=${input.requestId}`,
+      ).toEqual([]);
+      const employee = await create();
+      expect(configured).toHaveBeenCalledOnce();
+      const archived = await changeEmployeeInstanceLifecycle(
+        f.context,
+        employee.id,
+        {
+          workspaceId: f.workspaceId,
+          requestId: randomUUID(),
+          operation: 'archive',
+          expectedRevision: employee.revision,
+        },
+      );
+      const restoreInput = {
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        operation: 'restore',
+        expectedRevision: archived.revision,
+        sourceRevision: employee.revision,
+      };
+      const restore = () =>
+        changeEmployeeInstanceLifecycle(f.context, employee.id, restoreInput);
+      const restored = await restore();
+      expect(configured).toHaveBeenCalledTimes(2);
+      await f.db.begin(async (blocker) => {
+        await blocker`lock table person_virtual_machines in access exclusive mode`;
+        await expect(create()).resolves.toEqual(employee);
+        await expect(restore()).resolves.toEqual(restored);
+      });
+      expect(configured).toHaveBeenCalledTimes(2);
+    } finally {
+      resume.resolve();
+      await pending.catch(() => undefined);
+      preparation.mockRestore();
+      configured.mockRestore();
+    }
+  });
+
+  it('employee market hires against verified capacity when the host seal is unavailable', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(2);
+    const seal = vi
+      .spyOn(serviceBuildIdentity, 'readServicePersonVmEmployeePortSlots')
+      .mockRejectedValue(new Error('Host seal unavailable'));
+    try {
+      await expect(f.hire()).resolves.toMatchObject({ status: 'hired' });
+      await expect(f.hire()).rejects.toMatchObject({
+        code: 'employee_port_slots_full',
+      });
+      expect(seal).not.toHaveBeenCalled();
+    } finally {
+      seal.mockRestore();
+    }
+  });
+
+  it('returns a retryable response when the create employee route cannot take the owner lock', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(1);
+    const requestId = randomUUID();
+    const routePath =
+      '../../../../apps/web/app/api/v1/employee-instances/route.ts';
+    const { POST } = await import(routePath);
+    const create = () =>
+      POST(
+        new Request('https://allrice.test/api/v1/employee-instances', {
+          method: 'POST',
+          headers: {
+            origin: 'https://allrice.test',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspaceId: f.workspaceId,
+            expectedOwnerId: f.owner.user.id,
+            requestId,
+            profile: { name: 'Lock retry' },
+          }),
+        }),
+      );
+    e3HttpAuth.context = f.context;
+    try {
+      await f.db.begin(async (tx) => {
+        await tx`select id from allrice_users where id=${f.owner.user.id} for no key update`;
+        const reply = await create();
+        expect(reply.status).toBe(503);
+        expect(reply.headers.get('cache-control')).toBe('private, no-store');
+        expect(await reply.json()).toMatchObject({
+          error: {
+            code: 'DEPENDENCY_UNAVAILABLE',
+            retryable: true,
+            message: '任务正在更新执行状态，本次修改未生效。请稍后重试。',
+          },
+        });
+        expect(
+          await tx`select id from allrice_employee_instances where creation_request_id=${requestId}`,
+        ).toEqual([]);
+      });
+      const created = await create();
+      expect(created.status).toBe(201);
+      expect(created.headers.get('cache-control')).toBe('private, no-store');
+    } finally {
+      e3HttpAuth.context = null;
+    }
+  }, 15_000);
+
+  it('recognizes market recruitment provenance for disk preparation', async () => {
+    const f = await employeeMarketFixture();
+    const receipt = await f.hire();
+    if (receipt.status !== 'hired') throw Error('Missing recruitment receipt');
+    const personId = f.owner.user.id;
+    const target = () =>
+      readPersonVmDiskPreparationTarget(personId, new AbortController().signal);
+    const prepared = await target();
+    expect(prepared).toMatchObject({
+      personId,
+      workspaceId: f.workspaceId,
+      policyRevision: 'employee-market-test',
+    });
+    expect(receipt.employees.map(({ id }) => id)).toContain(
+      prepared && prepared !== 'version-source-unverified'
+        ? prepared.employeeInstanceId
+        : undefined,
+    );
+    await f.db`update allrice_audit_events set reason='unrecognized'
+      where actor_id=${personId} and resource_id=${receipt.employees[0]!.id}
+        and reason='employee_market_hire'`;
+    await expect(target()).resolves.toBe('version-source-unverified');
+  });
+
+  it('employee market hires at 2 seats, rejects 0 and 1, and replays a whole team', async () => {
+    const f = await employeeMarketFixture();
+    const starter = await f.create('Existing');
+    const before = await rosterCounts();
+    const hidden = await f.catalog();
+    expect(hidden.teams).toHaveLength(4);
+    expect(hidden.teams.flatMap(({ roles }) => roles)).toHaveLength(8);
+    // The public route enforces qualification on direct writes.
+    e3HttpAuth.context = f.context;
+    try {
+      const routePath =
+        '../../../../apps/web/app/api/v1/employee-market/route.ts';
+      const { POST } = await import(routePath);
+      const denied = await POST(
+        new Request('https://allrice.test/api/v1/employee-market', {
+          method: 'POST',
+          headers: {
+            origin: 'https://allrice.test',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspaceId: f.workspaceId,
+            requestId: randomUUID(),
+            kind: 'team',
+            templateId: 'science',
+            restoreSkillIds: [],
+          }),
+        }),
+      );
+      expect(denied.status).toBe(403);
+      expect(denied.headers.get('x-allrice-employee-market-result')).toBe(
+        'not-committed',
+      );
+    } finally {
+      e3HttpAuth.context = null;
+    }
+    for (const seats of [0, 1]) {
+      await f.setCapacity(seats);
+      await expect(f.hire()).rejects.toMatchObject({
+        code: 'employee_port_slots_full',
+      });
+      expect(await rosterCounts()).toEqual(before);
+    }
+    await f.setCapacity(2);
+    const key = randomUUID();
+    const [hired, replay] = await Promise.all([
+      f.hire('market', key),
+      f.hire('market', key),
+    ]);
+    expect(hired).toEqual(replay);
+    expect(hired.status).toBe('hired');
+    if (hired.status !== 'hired') throw Error('missing recruitment receipt');
+    expect(hired.employees).toHaveLength(2);
+    expect((await f.order()).employeeInstanceIds.slice(0, 3)).toEqual([
+      ...hired.employees.map(({ id }) => id),
+      starter.id,
+    ]);
+    await expect(f.hire('product', key)).rejects.toMatchObject({
+      code: 'instance_conflict',
+    });
+    await f.setCapacity(2);
+    const another = await f.hire();
+    expect(another).toMatchObject({
+      status: 'hired',
+      employees: [{ name: '自媒体内容官 2' }, { name: '品牌策划师 2' }],
+    });
+    const fullCount = async () =>
+      (await f.catalog()).teams.find(({ id }) => id === 'market')!.hired;
+    expect(await fullCount()).toBe(2);
+    const target = hired.employees[0]!;
+    const archived = await changeEmployeeInstanceLifecycle(
+      f.context,
+      target.id,
+      {
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+        operation: 'archive',
+      },
+    );
+    expect(await fullCount()).toBe(1);
+    expect(await f.hire('market', key)).toEqual(hired);
+    await changeEmployeeInstanceLifecycle(f.context, target.id, {
+      workspaceId: f.workspaceId,
+      requestId: randomUUID(),
+      expectedRevision: archived.revision,
+      operation: 'restore',
+      sourceRevision: 1,
+    });
+    expect(await fullCount()).toBe(2);
+    expect((await f.order()).employeeInstanceIds[0]).toBe(target.id);
+  });
+
+  it('employee market serializes hiring with the last seat, an old drag, and a restore', async () => {
+    const f = await employeeMarketFixture();
+    const first = await f.create('First staff');
+    const second = await f.create('Second staff');
+    const archived = await changeEmployeeInstanceLifecycle(
+      f.context,
+      second.id,
+      {
+        operation: 'archive',
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 1,
+      },
+    );
+    const before = await f.order();
+    await f.setCapacity(3);
+    const held = gate<number>();
+    const release = gate();
+    const createBatch = instances.createPersonalEmployeeBatch;
+    const spy = vi
+      .spyOn(instances, 'createPersonalEmployeeBatch')
+      .mockImplementationOnce(async (...args) => {
+        const [pid] = await args[0]`select pg_backend_pid() pid`;
+        held.resolve(pid!.pid);
+        await release.promise;
+        return createBatch(...args);
+      });
+    const hired = f.hire('product');
+    void hired.catch(held.reject);
+    try {
+      const pid = await held.promise;
+      const dragging = sidebarOrder.reorderEmployeeSidebar(f.context, {
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: before.revision,
+        employeeInstanceIds: before.employeeInstanceIds,
+      });
+      const restoring = changeEmployeeInstanceLifecycle(f.context, second.id, {
+        operation: 'restore',
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: archived.revision,
+        sourceRevision: 1,
+      });
+      void dragging.catch(() => undefined);
+      void restoring.catch(() => undefined);
+      try {
+        await vi.waitFor(
+          async () => {
+            const blocked = await f.db`
+                with recursive queue(pid) as (
+                  select ${pid}::int
+                  union
+                  select active.pid from pg_stat_activity active
+                  join queue on queue.pid=any(pg_blocking_pids(active.pid))
+                )
+                select active.pid from queue
+                join pg_stat_activity active using (pid)
+                where active.pid<>${pid}
+                  and active.application_name=current_setting('application_name')
+                  and active.backend_type='client backend'
+                  and active.query like 'select id from allrice_users%for no key update'
+              `;
+            expect(blocked).toHaveLength(2);
+          },
+          { interval: 10, timeout: 450 },
+        );
+      } finally {
+        release.resolve();
+      }
+      const result = await hired;
+      if (result.status !== 'hired') throw Error('missing recruitment receipt');
+      expect(await dragging).toMatchObject({ conflict: true });
+      await expect(restoring).resolves.toMatchObject({ archivedAt: null });
+      const after = await f.order();
+      expect(after.employeeInstanceIds).toEqual([
+        second.id,
+        ...result.employees.map(({ id }) => id),
+        first.id,
+      ]);
+      await expect(f.create('Out of seats')).rejects.toMatchObject({
+        code: 'employee_port_slots_full',
+      });
+    } finally {
+      release.resolve();
+      spy.mockRestore();
+    }
+  });
+
+  it('employee market rolls back every source, skill and order write if the second receipt fails', async () => {
+    const f = await employeeMarketFixture();
+    const starter = await f.create('Before failing hire');
+    const original = await rosterCounts();
+    const order = await f.order();
+    const requestId = randomUUID();
+    await f.db
+      .unsafe(`create function fail_market_receipt() returns trigger language plpgsql as $$
+      begin if new.position=2 then raise exception 'fixture second hire receipt'; end if; return new; end $$;
+      create trigger fail_market_receipt before insert on allrice_employee_market_hires
+        for each row execute function fail_market_receipt()`);
+    try {
+      await expect(f.hire('market', requestId)).rejects.toThrow(
+        'fixture second hire receipt',
+      );
+      expect(await rosterCounts()).toEqual(original);
+      expect(await f.order()).toEqual(order);
+      expect(await readSelections(f.db, f.context)).toEqual({});
+      expect((await f.catalog()).teams.every(({ hired }) => hired === 0)).toBe(
+        true,
+      );
+      expect((await getEmployeeInstance(f.context, starter.id)).revision).toBe(
+        1,
+      );
+    } finally {
+      await f.db.unsafe(
+        'drop trigger fail_market_receipt on allrice_employee_market_hires; drop function fail_market_receipt()',
+      );
+    }
+    await expect(f.hire('market', requestId)).resolves.toMatchObject({
+      status: 'hired',
+    });
+  });
+
+  it('employee market rechecks an industry pack after a concurrent close and retains prior hires', async () => {
+    const f = await employeeMarketFixture();
+    await f.setPack();
+    expect((await f.catalog()).teams).toHaveLength(5);
+    const existing = await f.hire('science');
+    expect(existing).toMatchObject({ status: 'hired' });
+    const held = gate<number>();
+    const release = gate();
+    const closing = f.db.begin(async (tx) => {
+      await tx`select id from allrice_organizations where id=${f.owner.organizationId} for no key update`;
+      await tx`update allrice_organization_industry_packs set enabled=false,revision=revision+1
+        where organization_id=${f.owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+      held.resolve((await tx`select pg_backend_pid() pid`)[0]!.pid);
+      await release.promise;
+    });
+    void closing.catch(held.reject);
+    await held.promise;
+    const hiring = f.hire('science');
+    void hiring.catch(() => undefined);
+    try {
+      await vi.waitFor(
+        async () => {
+          const blockers =
+            await f.db`select 1 from pg_stat_activity where ${await held.promise} = any(pg_blocking_pids(pid))`;
+          expect(blockers).not.toHaveLength(0);
+        },
+        { interval: 10, timeout: 450 },
+      );
+    } finally {
+      release.resolve();
+      await closing;
+    }
+    await expect(hiring).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    expect((await f.catalog()).teams).toHaveLength(4);
+    if (existing.status !== 'hired') throw Error('missing recruitment receipt');
+    await expect(
+      readEmployeeMarketReceipt(f.context, f.workspaceId, existing.requestId),
+    ).resolves.toEqual(existing);
+    await expect(
+      readEmployeeMarketReceipt(f.context, f.workspaceId, randomUUID()),
+    ).rejects.toMatchObject({ code: 'not_found' });
+    expect((await f.order()).employeeInstanceIds).toEqual(
+      existing.employees.map(({ id }) => id),
+    );
+    await revokeSession(f.owner.login.token);
+    await expect(
+      readEmployeeMarketReceipt(f.context, f.workspaceId, existing.requestId),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+  });
+
+  it.each(['industry pack', 'login', 'receipt login'] as const)(
+    'employee market rechecks %s before delivering a read',
+    async (removed) => {
+      const f = await employeeMarketFixture();
+      await f.setPack();
+      const receiptId = removed === 'receipt login' ? randomUUID() : undefined;
+      if (receiptId)
+        await expect(f.hire('market', receiptId)).resolves.toMatchObject({
+          status: 'hired',
+        });
+      const blocked = gate<number>();
+      const release = gate();
+      let directoryChanged = false;
+      const observer = new AbortController();
+      const stop =
+        removed === 'industry pack'
+          ? await subscribeDEntryEmployeeArchive(
+              {
+                organizationId: f.owner.organizationId,
+                personId: f.owner.user.id,
+              },
+              async () => {},
+              observer.signal,
+              () => {
+                directoryChanged = true;
+              },
+            )
+          : undefined;
+      const holding = f.db.begin(async (tx) => {
+        await tx`lock table allrice_employee_market_hires in access exclusive mode`;
+        blocked.resolve((await tx`select pg_backend_pid() pid`)[0]!.pid);
+        await release.promise;
+      });
+      void holding.catch(blocked.reject);
+      const pid = await blocked.promise;
+      const pending = receiptId
+        ? readEmployeeMarketReceipt(f.context, f.workspaceId, receiptId)
+        : f.catalog();
+      void pending.catch(() => {});
+      try {
+        await vi.waitFor(
+          async () => {
+            expect(
+              await f.db`select 1 from pg_stat_activity where ${pid} = any(pg_blocking_pids(pid))`,
+            ).not.toHaveLength(0);
+          },
+          { interval: 10, timeout: 1_000 },
+        );
+        if (removed !== 'industry pack') {
+          await revokeSession(f.owner.login.token);
+          release.resolve();
+          await expect(pending).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+        } else {
+          await f.db.begin(async (tx) => {
+            await tx`select id from allrice_organizations where id=${f.owner.organizationId} for no key update`;
+            await tx`update allrice_organization_industry_packs set enabled=false,revision=revision+1
+              where organization_id=${f.owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+          });
+          await vi.waitFor(() => expect(directoryChanged).toBe(true), {
+            interval: 10,
+            timeout: 1_000,
+          });
+          release.resolve();
+          const result = await pending;
+          if (!('teams' in result)) throw Error('Missing market directory');
+          expect(result.materialsScienceEnabled).toBe(false);
+          expect(result.teams).toHaveLength(4);
+          expect(result.teams.flatMap(({ roles }) => roles)).toHaveLength(8);
+          expect(
+            result.teams.some(
+              ({ requiresMaterialsScience }) => requiresMaterialsScience,
+            ),
+          ).toBe(false);
+        }
+      } finally {
+        release.resolve();
+        observer.abort();
+        await holding;
+        await pending.catch(() => {});
+        await stop?.();
+      }
+    },
+  );
+
+  it.each([
+    'industry pack',
+    'login',
+    'receipt login',
+    'confirmation login',
+  ] as const)(
+    'employee market rechecks %s after the delivery transaction already read the cutover',
+    async (removed) => {
+      const f = await employeeMarketFixture();
+      await f.setPack();
+      const receiptId = removed === 'receipt login' ? randomUUID() : undefined;
+      if (receiptId)
+        await expect(f.hire('market', receiptId)).resolves.toMatchObject({
+          status: 'hired',
+        });
+      const confirmationId =
+        removed === 'confirmation login' ? randomUUID() : undefined;
+      if (confirmationId) {
+        await f.create('Existing staff');
+        const source = readSealedOfficialSkillSources(
+          vocationalManagedTools,
+        ).skills.find(({ name }) => name === 'wechat-research')!;
+        await manageOfficialVocationalSkill(
+          f.context,
+          {
+            source: 'official',
+            installationId: source.id,
+            workspaceId: f.workspaceId,
+            requestId: randomUUID(),
+            expectedRevision: 0,
+            operation: 'uninstall',
+          },
+          async () => {},
+          vocationalManagedTools,
+        );
+      }
+      const reachedDelivery = gate();
+      const resume = gate();
+      const begin = f.db.begin.bind(f.db);
+      const intercept = vi
+        .spyOn(f.db, 'begin')
+        .mockImplementation((...args) => {
+          const [mode, read] = args;
+          if (mode !== 'isolation level read committed read only')
+            return begin(...args);
+          return begin(mode, async (tx) => {
+            // Reproduce a delivery transaction that took its first snapshot
+            // before the related authorization change committed.
+            expect(await readDEntryCutoverState(tx)).toBe('new-open');
+            reachedDelivery.resolve();
+            await resume.promise;
+            return read(tx);
+          });
+        });
+      const pending = receiptId
+        ? readEmployeeMarketReceipt(f.context, f.workspaceId, receiptId)
+        : confirmationId
+          ? f.hire('market', confirmationId)
+          : f.catalog();
+      void pending.then(
+        () =>
+          reachedDelivery.reject(Error('Market delivery was not intercepted')),
+        reachedDelivery.reject,
+      );
+      try {
+        await reachedDelivery.promise;
+        if (removed === 'industry pack') {
+          await f.db`update allrice_organization_industry_packs set enabled=false,revision=revision+1
+            where organization_id=${f.owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+          resume.resolve();
+          const result = await pending;
+          if (!('teams' in result)) throw Error('Missing market directory');
+          expect(result.materialsScienceEnabled).toBe(false);
+          expect(result.teams).toHaveLength(4);
+          expect(
+            result.teams.some(
+              ({ requiresMaterialsScience }) => requiresMaterialsScience,
+            ),
+          ).toBe(false);
+        } else {
+          await revokeSession(f.owner.login.token);
+          resume.resolve();
+          await expect(pending).rejects.toMatchObject({
+            code: 'authorization_denied',
+          });
+        }
+      } finally {
+        resume.resolve();
+        await pending.catch(() => {});
+        intercept.mockRestore();
+      }
+    },
+  );
+
+  it('employee market bounds catalog and receipt reads while the ledger table is locked', async () => {
+    const f = await employeeMarketFixture();
+    const requestId = randomUUID();
+    await expect(f.hire('market', requestId)).resolves.toMatchObject({
+      status: 'hired',
+    });
+    const held = gate();
+    const release = gate();
+    const locking = f.db.begin(async (tx) => {
+      await tx`lock table allrice_employee_market_hires in access exclusive mode`;
+      held.resolve();
+      await release.promise;
+    });
+    void locking.catch(held.reject);
+    try {
+      await held.promise;
+      await Promise.all([
+        expect(
+          readEmployeeMarket(f.context, f.workspaceId),
+        ).rejects.toMatchObject({ code: '55P03' }),
+        expect(
+          readEmployeeMarketReceipt(f.context, f.workspaceId, requestId),
+        ).rejects.toMatchObject({ code: '55P03' }),
+      ]);
+    } finally {
+      release.resolve();
+      await locking;
+    }
+  });
+
+  it('employee market archive checks the source as well as the profile revision', async () => {
+    const f = await employeeMarketFixture();
+    const employee = await f.create('Archive target');
+    const { profile } = await getEmployeeDetails(f.context, employee.id);
+    const request = {
+      operation: 'archive',
+      workspaceId: f.workspaceId,
+      expectedRevision: profile.revision,
+      requestId: randomUUID(),
+    };
+    await expect(
+      changeEmployeeInstanceLifecycle(f.context, employee.id, request, {
+        requireArchiveSource: true,
+      }),
+    ).rejects.toMatchObject({ code: 'instance_conflict' });
+    await expect(
+      changeEmployeeInstanceLifecycle(f.context, employee.id, {
+        ...request,
+        expectedSource: { ...profile.source, employeeVersionId: randomUUID() },
+      }),
+    ).rejects.toMatchObject({ code: 'instance_conflict' });
+    expect((await f.order()).employeeInstanceIds).toEqual([employee.id]);
+    await expect(
+      changeEmployeeInstanceLifecycle(
+        f.context,
+        employee.id,
+        {
+          ...request,
+          expectedSource: profile.source,
+        },
+        { requireArchiveSource: true },
+      ),
+    ).resolves.toMatchObject({
+      source: profile.source,
+      archivedAt: expect.any(String),
+      revision: profile.revision + 1,
+    });
+  });
+
+  it('employee market confirms an uninstalled skill and enables it only for its recruit', async () => {
+    const f = await employeeMarketFixture();
+    const starter = await f.create('Existing staff');
+    const source = readSealedOfficialSkillSources(
+      vocationalManagedTools,
+    ).skills.find(({ name }) => name === 'wechat-research')!;
+    expect(
+      active(
+        source,
+        current(source, await readSelections(f.db, f.context)),
+        starter.id,
+      ),
+    ).toBe(true);
+    const held = gate<number>();
+    const release = gate();
+    const uninstall = manageOfficialVocationalSkill(
+      f.context,
+      {
+        source: 'official',
+        installationId: source.id,
+        workspaceId: f.workspaceId,
+        requestId: randomUUID(),
+        expectedRevision: 0,
+        operation: 'uninstall',
+      },
+      async () => {},
+      vocationalManagedTools,
+      async (tx) => {
+        held.resolve((await tx`select pg_backend_pid() pid`)[0]!.pid);
+        await release.promise;
+      },
+    );
+    void uninstall.catch(held.reject);
+    await held.promise;
+    const requestId = randomUUID();
+    const competing = f.hire('market', requestId);
+    void competing.catch(() => undefined);
+    try {
+      await vi.waitFor(
+        async () => {
+          const blockers =
+            await f.db`select 1 from pg_stat_activity where ${await held.promise} = any(pg_blocking_pids(pid))`;
+          expect(blockers).not.toHaveLength(0);
+        },
+        { interval: 10, timeout: 450 },
+      );
+    } finally {
+      release.resolve();
+      await uninstall;
+    }
+    expect(await competing).toMatchObject({
+      status: 'confirm_skills',
+      skills: [{ id: source.id }],
+    });
+    expect((await f.order()).employeeInstanceIds).toEqual([starter.id]);
+    const result = await f.hire('market', requestId, 'team', [source.id]);
+    if (result.status !== 'hired') throw Error('missing recruitment receipt');
+    const selection = current(source, await readSelections(f.db, f.context));
+    expect(active(source, selection, result.employees[0]!.id)).toBe(true);
+    expect(active(source, selection, result.employees[1]!.id)).toBe(false);
+    expect(active(source, selection, starter.id)).toBe(false);
+  });
+
+  it('employee market releases identity locks when attachment admission holds the skill lock', async () => {
+    const f = await employeeMarketFixture();
+    const held = gate<number>();
+    const release = gate();
+    const attachment = f.db.begin(async (tx) => {
+      await lockDEntryVocationalInputSkills(tx, f.owner.organizationId);
+      held.resolve((await tx`select pg_backend_pid() pid`)[0]!.pid);
+      await release.promise;
+      await tx`select id from allrice_users where id=${f.owner.user.id} for share`;
+    });
+    void attachment.catch(held.reject);
+    const blocker = await held.promise;
+    const requestId = randomUUID();
+    const hiring = f.hire('market', requestId);
+    const waitedForContent = vi
+      .waitFor(
+        async () => {
+          const rows =
+            await f.db`select 1 from pg_stat_activity where ${blocker} = any(pg_blocking_pids(pid))`;
+          expect(rows).not.toHaveLength(0);
+        },
+        { interval: 10, timeout: 1_000 },
+      )
+      .then(
+        () => true,
+        () => false,
+      );
+    try {
+      await expect(hiring).rejects.toMatchObject({
+        name: 'EmployeeMarketReceiptPendingError',
+        requestId,
+        cause: expect.any(accessCancellation.EmployeeAccessBusyError),
+      });
+      expect(await waitedForContent).toBe(false);
+      expect((await f.order()).employeeInstanceIds).toEqual([]);
+    } finally {
+      release.resolve();
+      await attachment;
+      await waitedForContent;
+    }
+    await expect(f.hire('market', requestId)).resolves.toMatchObject({
+      status: 'hired',
+      requestId,
+    });
+  });
+
+  it(
+    'employee market rolls back a hire if the login expires before commit',
+    { timeout: 15_000 },
+    async () => {
+      const f = await employeeMarketFixture();
+      const before = await rosterCounts();
+      const [session] = await f.db<{ expires_at: Date }[]>`
+      update allrice_sessions set expires_at=clock_timestamp()+interval '3 seconds'
+      where id=${f.context.sessionId!} returning expires_at`;
+      const reachedCommit = gate();
+      const release = gate();
+      const prepare = cloudGrants.prepareTenantCloudGrants;
+      const intercept = vi
+        .spyOn(cloudGrants, 'prepareTenantCloudGrants')
+        .mockImplementationOnce(async (...args) => {
+          await prepare(...args);
+          reachedCommit.resolve();
+          await release.promise;
+        });
+      const requestId = randomUUID();
+      const hiring = f.hire('market', requestId);
+      void hiring.catch(reachedCommit.reject);
+      try {
+        await reachedCommit.promise;
+        await f.db`select pg_sleep(greatest(0,
+        extract(epoch from (${session!.expires_at}::timestamptz - clock_timestamp())
+      ))::double precision)`;
+        release.resolve();
+        await expect(hiring).rejects.toMatchObject({
+          code: 'authorization_denied',
+        });
+        expect(await rosterCounts()).toEqual(before);
+        expect(
+          await f.db`select 1 from allrice_employee_market_hires
+        where owner_id=${f.owner.user.id} and request_id=${requestId}`,
+        ).toEqual([]);
+        expect(
+          await f.db`select key from allrice_settings
+        where scope_type='user' and scope_id=${f.owner.user.id}
+          and (key like 'employee-sidebar-order-v1:%' or key like 'vocational-skill-v1:%')`,
+        ).toEqual([]);
+      } finally {
+        release.resolve();
+        await hiring.catch(() => {});
+        intercept.mockRestore();
+      }
+    },
+  );
+
+  it('employee market withholds a committed receipt when the login is revoked before delivery', async () => {
+    const f = await employeeMarketFixture();
+    const preparing = gate();
+    const release = gate();
+    const ready = vi
+      .spyOn(tenantAccess, 'ensureWorkspaceManagedBrowserReady')
+      .mockImplementationOnce(async () => {
+        preparing.resolve();
+        await release.promise;
+      });
+    const requestId = randomUUID();
+    const hiring = f.hire('market', requestId);
+    void hiring.catch(preparing.reject);
+    try {
+      await preparing.promise;
+      const committed = await f.db<{ employee_instance_id: string }[]>`
+        select employee_instance_id from allrice_employee_market_hires
+        where owner_id=${f.owner.user.id} and request_id=${requestId}
+        order by position
+      `;
+      expect(committed).toHaveLength(2);
+      await revokeSession(f.owner.login.token);
+      release.resolve();
+      await expect(hiring).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      const context = (await authenticateSession(
+        (await createSession(f.owner.user.id)).token,
+        { organizationId: f.owner.organizationId, workspaceId: f.workspaceId },
+      ))!;
+      const replay = await hireFromEmployeeMarket(context, {
+        workspaceId: f.workspaceId,
+        requestId,
+        kind: 'team',
+        templateId: 'market',
+        restoreSkillIds: [],
+      });
+      expect(replay).toMatchObject({
+        status: 'hired',
+        requestId,
+        employees: committed.map(({ employee_instance_id }) => ({
+          id: employee_instance_id,
+        })),
+      });
+      expect(
+        await f.db`select id from allrice_employee_instances where owner_id=${f.owner.user.id}`,
+      ).toHaveLength(2);
+    } finally {
+      release.resolve();
+      await hiring.catch(() => undefined);
+      ready.mockRestore();
+    }
+  });
+
+  it('preserves the original hire when delivery and replay locks are busy', async () => {
+    const f = await employeeMarketFixture();
+    const preparing = gate();
+    const deliver = gate();
+    const ready = vi
+      .spyOn(tenantAccess, 'ensureWorkspaceManagedBrowserReady')
+      .mockImplementationOnce(async () => {
+        preparing.resolve();
+        await deliver.promise;
+      });
+    const requestId = randomUUID();
+    const hiring = f.hire('market', requestId);
+    void hiring.catch(preparing.reject);
+    const held = gate();
+    const unlock = gate();
+    let competing: Promise<unknown> | undefined;
+    try {
+      await preparing.promise;
+      competing = f.db.begin(async (tx) => {
+        await tx`select id from allrice_users where id=${f.owner.user.id} for no key update`;
+        held.resolve();
+        await unlock.promise;
+      });
+      void competing.catch(held.reject);
+      await held.promise;
+      deliver.resolve();
+      await expect(hiring).rejects.toBeInstanceOf(
+        EmployeeMarketReceiptPendingError,
+      );
+      await expect(hiring).rejects.toMatchObject({ requestId });
+      // Keep the lock held through a real HTTP replay. This request cannot
+      // read the original receipt because it is waiting on authority first.
+      e3HttpAuth.context = f.context;
+      const routePath =
+        '../../../../apps/web/app/api/v1/employee-market/route.ts';
+      const { POST } = await import(routePath);
+      const retry = await POST(
+        new Request('https://allrice.test/api/v1/employee-market', {
+          method: 'POST',
+          headers: {
+            origin: 'https://allrice.test',
+            'content-type': 'application/json',
+          },
+          body: JSON.stringify({
+            workspaceId: f.workspaceId,
+            requestId,
+            kind: 'team',
+            templateId: 'market',
+            restoreSkillIds: [],
+          }),
+        }),
+      );
+      expect(retry.status).toBe(503);
+      expect(await retry.json()).toMatchObject({
+        error: {
+          code: 'DEPENDENCY_UNAVAILABLE',
+          requestId,
+          message: '招聘结果待核对，请继续上次招聘。',
+        },
+      });
+    } finally {
+      e3HttpAuth.context = null;
+      deliver.resolve();
+      unlock.resolve();
+      await competing;
+      await hiring.catch(() => undefined);
+      ready.mockRestore();
+    }
+    const config = vi
+      .spyOn(serviceBuildIdentity, 'readServicePersonVmEmployeePortSlots')
+      .mockRejectedValueOnce(new Error('seat configuration unavailable'));
+    try {
+      const committed = await f.db<{ employee_instance_id: string }[]>`
+        select employee_instance_id from allrice_employee_market_hires
+        where owner_id=${f.owner.user.id} and request_id=${requestId} order by position
+      `;
+      expect(committed).toHaveLength(2);
+      await expect(f.hire('market', requestId)).resolves.toMatchObject({
+        status: 'hired',
+        requestId,
+        employees: committed.map(({ employee_instance_id }) => ({
+          id: employee_instance_id,
+        })),
+      });
+      expect(config).toHaveBeenCalledTimes(1);
+    } finally {
+      config.mockRestore();
+    }
+  }, 15_000);
 
   it('finds a restorable 4.1 employee past a full page of withdrawn history', async () => {
     const f = await setup();
@@ -4073,12 +5457,14 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       spy.mockRestore();
     }
   });
-  const gate = () => {
-    let resolve!: () => void;
-    const promise = new Promise<void>((r) => {
-      resolve = r;
+  const gate = <T = void>() => {
+    let resolve!: (value: T | PromiseLike<T>) => void;
+    let reject!: (error: unknown) => void;
+    const promise = new Promise<T>((done, failed) => {
+      resolve = done;
+      reject = failed;
     });
-    return { promise, resolve };
+    return { promise, resolve, reject };
   };
   async function waitingOnLock(pid: number) {
     await expect

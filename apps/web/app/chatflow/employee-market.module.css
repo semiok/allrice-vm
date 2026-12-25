@@ -1,0 +1,554 @@
+.surface {
+  height: 100%;
+  min-width: 0;
+  overflow: auto;
+  overscroll-behavior: contain;
+  background: var(--ar-surface);
+  color: var(--ar-text);
+  font: var(--ar-font-body);
+  scrollbar-gutter: stable;
+}
+
+.topbar {
+  display: flex;
+  align-items: center;
+  min-height: 56px;
+  padding-inline: var(--ar-space-6);
+  border-bottom: 1px solid var(--ar-border-subtle);
+}
+
+.page {
+  box-sizing: border-box;
+  max-width: 1248px;
+  margin-inline: auto;
+  padding: var(--ar-space-8) clamp(16px, 3.2vw, 40px) var(--ar-space-10);
+}
+
+.heading {
+  margin-bottom: var(--ar-space-4);
+}
+
+.heading h1 {
+  margin: 0;
+  font: var(--dsw-font-xl-24, var(--ar-font-title));
+  letter-spacing: -0.025em;
+}
+
+.heading p {
+  margin: var(--ar-space-1) 0 0;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.surface .tabs {
+  gap: 26px;
+  border-bottom-color: var(--ar-border);
+}
+
+.surface .tabs [role='tab'] {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-label);
+}
+
+.surface .tabs [aria-selected='true'] {
+  color: var(--ar-text);
+  font-weight: 600;
+}
+
+.tabs [role='tab'] {
+  padding-inline: 1px;
+}
+
+.tabs [role='tab'] span {
+  margin-inline-start: var(--ar-space-1);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.directory {
+  display: grid;
+  align-items: start;
+  grid-template-columns: 208px minmax(0, 1fr);
+  gap: var(--ar-space-5);
+  margin-top: var(--ar-space-5);
+}
+
+.rail {
+  position: sticky;
+  top: var(--ar-space-5);
+  display: grid;
+  gap: var(--ar-space-1);
+  min-width: 0;
+  max-height: calc(100dvh - 116px);
+  overflow: auto;
+  padding: 3px var(--ar-space-3) var(--ar-space-1) 3px;
+  border-inline-end: 1px solid var(--ar-border);
+}
+
+.railRule {
+  height: 1px;
+  margin: var(--ar-space-1) 3px;
+  background: var(--ar-border-subtle);
+}
+
+.filter,
+.card,
+.backDetail {
+  color: inherit;
+  background: transparent;
+  font: inherit;
+  text-align: start;
+  cursor: pointer;
+}
+
+.filter {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+  padding-inline: 10px;
+  border: 1px solid transparent;
+  border-radius: var(--ar-radius-md);
+  font: var(--ar-font-caption);
+}
+
+.filter:is(:hover, [aria-pressed='true']) {
+  background: var(--ar-surface-hover);
+}
+
+.filter[data-slot='workbench-button'][aria-pressed='true'] {
+  border-color: var(--ar-border);
+  font-weight: 600;
+}
+
+.filter > span:last-child {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+  font-weight: 400;
+  font-variant-numeric: tabular-nums;
+}
+
+.cards {
+  display: grid;
+  gap: var(--ar-space-3);
+  min-width: 0;
+}
+
+.cards[data-view='role'] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.card[data-slot='workbench-button'][data-variant='ghost'] {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding-inline: 0;
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-lg);
+  background: var(--ar-surface);
+}
+
+.cardBody {
+  display: block;
+  padding: var(--ar-space-4) var(--ar-space-5);
+}
+
+.card[data-slot='workbench-button'][data-variant='ghost']:hover {
+  border-color: var(--ar-text-tertiary);
+  background: var(--ar-surface-hover);
+}
+
+.card:focus-visible,
+.filter:focus-visible,
+.backDetail:focus-visible {
+  outline: 2px solid var(--ar-focus-ring);
+  outline-offset: 2px;
+}
+
+.cardHead {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: start;
+  column-gap: 10px;
+}
+
+.cardHead > svg {
+  margin-top: 3px;
+  color: var(--ar-text-secondary);
+}
+
+.titleLine,
+.members,
+.memberLane,
+.tags {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+}
+
+.titleLine {
+  gap: 3px var(--ar-space-2);
+}
+
+.cardTitle {
+  font: var(--ar-font-heading);
+  font-weight: 600;
+}
+
+.staffing,
+.tag {
+  display: inline-flex;
+  padding: 2px 7px;
+  border-radius: var(--ar-radius-sm);
+  background: var(--ar-surface-subtle);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.staffing {
+  padding: 1px 6px;
+  border: 1px solid var(--ar-border);
+  background: transparent;
+}
+
+.tags {
+  align-items: flex-start;
+  gap: 5px;
+}
+
+.tagline,
+.mission {
+  display: block;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.tagline {
+  margin-top: 3px;
+}
+
+.relay {
+  display: block;
+  margin: var(--ar-space-3) 0 10px;
+  padding: 1px 0 1px 10px;
+  border-inline-start: 2px solid var(--ar-border);
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.relay strong {
+  margin-inline-end: var(--ar-space-2);
+  color: var(--ar-text);
+  font-weight: 600;
+}
+
+.members {
+  gap: 6px;
+  margin-bottom: 10px;
+}
+
+.memberLane {
+  gap: 6px;
+}
+
+.member {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0 6px;
+  max-width: 100%;
+  padding: var(--ar-space-1) var(--ar-space-2) var(--ar-space-1) 6px;
+  border: 1px solid var(--ar-border-subtle);
+  border-radius: var(--ar-radius-pill);
+  background: var(--ar-surface-raised);
+  font: var(--ar-font-caption);
+}
+
+.member strong {
+  font-weight: 500;
+}
+
+.member > span,
+.arrow,
+.roleSub {
+  color: var(--ar-text-secondary);
+}
+
+.member > span {
+  font: var(--ar-font-caption);
+}
+
+.arrow {
+  padding-inline: 2px;
+}
+
+.roleCard .cardBody {
+  display: flex;
+  flex-direction: column;
+  gap: var(--ar-space-2);
+  min-height: 152px;
+  padding: var(--ar-space-4);
+}
+
+.roleTitle {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  gap: var(--ar-space-2);
+}
+
+.roleSub {
+  display: block;
+  font: var(--ar-font-caption);
+}
+
+.roleCard .tags {
+  margin-top: auto;
+  padding-top: 2px;
+}
+
+.empty {
+  padding: var(--ar-space-8) var(--ar-space-5);
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-lg);
+  text-align: center;
+}
+
+.empty h2 {
+  margin: 0 0 var(--ar-space-3);
+  font: var(--ar-font-heading);
+}
+
+.dialog[data-size='detail'] {
+  border-color: var(--ar-border);
+  border-radius: var(--ar-radius-xl);
+  background: var(--ar-surface-raised);
+  color: var(--ar-text);
+}
+
+.dialog .dialogHeader {
+  padding: var(--ar-space-5) var(--ar-space-6) var(--ar-space-4);
+}
+
+.dialog .dialogBody {
+  padding: var(--ar-space-4) var(--ar-space-6) var(--ar-space-5);
+}
+
+.dialog .dialogFooter {
+  padding: var(--ar-space-3) var(--ar-space-6);
+}
+
+.dialogIdentity {
+  display: flex;
+  align-items: center;
+  gap: var(--ar-space-3);
+}
+
+.dialogIdentity h2 {
+  font: var(--ar-font-title);
+}
+
+.backDetail {
+  display: block;
+  margin-bottom: 6px;
+  padding-inline: var(--ar-space-1);
+  border: 0;
+  border-radius: var(--ar-radius-xs);
+  color: var(--ar-text-secondary);
+}
+
+.backDetail:hover {
+  background: var(--ar-surface-hover);
+}
+
+.sections {
+  display: grid;
+  gap: var(--ar-space-5);
+}
+
+.sections section + section {
+  padding-top: var(--ar-space-4);
+  border-top: 1px solid var(--ar-border-subtle);
+}
+
+.sections h3 {
+  margin: 0 0 9px;
+  font: var(--ar-font-body);
+  font-weight: 600;
+}
+
+.sections p,
+.steps,
+.reinstall {
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.relayHeading {
+  display: flex;
+  align-items: start;
+  justify-content: space-between;
+  gap: var(--ar-space-2);
+  margin-bottom: var(--ar-space-1);
+}
+
+.lead {
+  display: grid;
+  justify-items: center;
+  gap: 2px;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.lead strong {
+  color: var(--ar-text);
+  font: var(--ar-font-caption);
+  font-weight: 500;
+}
+
+.steps {
+  display: grid;
+  gap: 9px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.steps li {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr);
+  gap: 6px;
+}
+
+.circle {
+  font: var(--ar-font-body);
+}
+
+.steps strong {
+  display: block;
+  color: var(--ar-text);
+  font-weight: 600;
+}
+
+.configs {
+  display: grid;
+  gap: var(--ar-space-2);
+}
+
+.card.configCard[data-slot='workbench-button'] {
+  border-radius: var(--ar-radius-md);
+  background: var(--ar-surface-raised);
+}
+
+.configCard .cardBody {
+  padding: var(--ar-space-3);
+}
+
+.configCard .mission {
+  margin-block: 7px;
+}
+
+.configCard .tags {
+  margin-top: var(--ar-space-2);
+}
+
+.compactSteps {
+  display: flex;
+  flex-wrap: wrap;
+  column-gap: 10px;
+  row-gap: 2px;
+  color: var(--ar-text-secondary);
+  font: var(--ar-font-caption);
+}
+
+.pack,
+.reinstall {
+  display: block;
+  margin-top: var(--ar-space-3);
+}
+
+.hireNote {
+  margin: 0 0 var(--ar-space-4);
+  color: var(--ar-success-text);
+}
+
+.notice {
+  position: fixed;
+  z-index: 1;
+  inset-inline-end: var(--ar-space-6);
+  inset-block-end: var(--ar-space-6);
+  padding: var(--ar-space-2) var(--ar-space-3);
+  border: 1px solid var(--ar-border);
+  border-radius: var(--ar-radius-md);
+  background: var(--ar-surface-raised);
+  color: var(--ar-success-text);
+}
+
+.loading {
+  color: var(--ar-text-secondary);
+}
+
+@media (max-width: 1100px) {
+  .directory {
+    grid-template-columns: 164px minmax(0, 1fr);
+  }
+
+  .cards[data-view='role'] {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 900px) {
+  .directory {
+    grid-template-columns: 140px minmax(0, 1fr);
+  }
+}
+
+@media (max-width: 767px) {
+  .page {
+    padding-top: var(--ar-space-5);
+  }
+
+  .topbar {
+    min-height: 54px;
+    padding-inline: var(--ar-space-4);
+  }
+
+  .directory {
+    grid-template-columns: minmax(0, 1fr);
+    gap: var(--ar-space-3);
+    margin-top: var(--ar-space-3);
+  }
+
+  .rail {
+    position: static;
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    max-height: none;
+    padding: 2px;
+    border: 0;
+  }
+
+  .railRule {
+    width: 1px;
+    height: 18px;
+  }
+
+  .filter {
+    gap: 6px;
+    padding-inline: 7px;
+  }
+
+  .cardBody {
+    padding-inline: var(--ar-space-3);
+  }
+
+  .dialog .dialogHeader,
+  .dialog .dialogBody,
+  .dialog .dialogFooter {
+    padding-inline: var(--ar-space-4);
+  }
+}

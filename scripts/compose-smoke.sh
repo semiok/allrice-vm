@@ -48,10 +48,48 @@ wait_for_proxy_ready() {
   return 1
 }
 
+# Raw CDN responses can fail the pinned font checksums during image builds.
+# Keep each failure visible and let BuildKit check the same pinned downloads
+# again before starting any smoke checks.
+build_compose_images() {
+  local build_log status attempt
+  build_log=$(mktemp)
+  for attempt in 1 2 3; do
+    if docker compose --progress plain --project-name "${compose_project}" build 2>&1 | tee "${build_log}"; then
+      unlink "${build_log}"
+      return 0
+    else
+      status=$?
+    fi
+    if (( attempt == 3 )) || ! awk '
+      /^#[0-9]+ .*ADD --checksum=sha256:.*https:\/\/raw[.]githubusercontent[.]com\/notofonts\/noto-cjk\// {
+        pinned[$1] = 1
+      }
+      /^#[0-9]+ ERROR:/ {
+        if ($0 !~ /digest mismatch/) unrelated = 1
+        else mismatched[$1] = 1
+      }
+      END {
+        if (unrelated) exit 1
+        for (step in mismatched) {
+          if (!pinned[step]) exit 1
+          found = 1
+        }
+        exit !found
+      }
+    ' "${build_log}"; then
+      unlink "${build_log}"
+      return "${status}"
+    fi
+    echo "Retrying the checksummed Compose image build after a Noto CDN response mismatch (attempt ${attempt}/3)." >&2
+    sleep "$((2 * attempt))"
+  done
+}
+
 docker compose config --quiet
+build_compose_images
 # Only this disposable CI project approves its freshly built fixture image.
 # Real deployments provide the reviewed image ID through their environment.
-docker compose --project-name "${compose_project}" build worker
 ALLRICE_DSH_NATIVE_ARTIFACT_ID="$(
   docker compose --project-name "${compose_project}" run --no-deps --rm \
     --entrypoint node worker --input-type=module -e '
@@ -70,7 +108,7 @@ ALLRICE_DSH_NATIVE_ARTIFACT_ID="$(
 )"
 [[ "${ALLRICE_DSH_NATIVE_ARTIFACT_ID}" =~ ^sha256:[a-f0-9]{64}$ ]]
 export ALLRICE_DSH_NATIVE_ARTIFACT_ID
-docker compose --project-name "${compose_project}" up --build --wait --wait-timeout 300
+docker compose --project-name "${compose_project}" up --no-build --wait --wait-timeout 300
 
 wait_for_proxy_ready
 docker compose --project-name "${compose_project}" exec -T office-renderer python3 -m unittest test_renderer

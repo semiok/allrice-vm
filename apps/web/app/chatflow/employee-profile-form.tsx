@@ -18,7 +18,7 @@ import {
   type EmployeeInstanceProfile,
   type EmployeePaletteColor,
 } from '@allrice/contracts';
-import { EmployeeAvatar } from './employee-persona-card';
+import { EmployeeAvatar } from './employee-avatar';
 import css from './employee-profile-form.module.css';
 import createCss from './employee-create.module.css';
 
@@ -269,7 +269,7 @@ export function EmployeeProfileForm({
                 <EmployeeAvatar
                   name={name}
                   accentColor={values.accentColor}
-                  className={css.formAvatar}
+                  size={mode === 'create' ? 56 : 48}
                 />
                 <div className={css.nameField}>
                   <label htmlFor={`${id}-name`}>
@@ -302,6 +302,10 @@ export function EmployeeProfileForm({
                 </div>
               </div>
               <fieldset className={css.colors} aria-label="头像颜色">
+                <div className={css.paletteHeading} aria-hidden="true">
+                  头像颜色{' '}
+                  <span>{employeeColorPalette[values.accentColor].label}</span>
+                </div>
                 <div className={css.palette}>
                   {(
                     Object.keys(employeeColorPalette) as EmployeePaletteColor[]
@@ -315,12 +319,9 @@ export function EmployeeProfileForm({
                         checked={values.accentColor === color}
                         onChange={() => update('accentColor', color)}
                       />
-                      <EmployeeAvatar
-                        name=""
-                        accentColor={color}
-                        className={css.swatch}
-                        mark={values.accentColor === color ? '✓' : ''}
-                      />
+                      <span className={css.swatch}>
+                        <EmployeeAvatar accentColor={color} size={32} />
+                      </span>
                       <span>{employeeColorPalette[color].label}</span>
                     </label>
                   ))}

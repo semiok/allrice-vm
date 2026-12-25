@@ -16,12 +16,9 @@ import {
   employeeChoiceId,
   employeeChoices,
 } from '../../../apps/web/app/chatflow/employee-instances';
-import {
-  employeeAccent,
-  employeeAccentStyle,
-} from '../../../apps/web/app/chatflow/employee-navigation';
+import { employeeAccent } from '../../../apps/web/app/chatflow/employee-navigation';
 import { isScienceMentionPath } from './employee-science-mention';
-import sidebarCss from '../../../apps/web/app/chatflow/employee-sidebar.module.css';
+import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
 
 type MentionPage<T, Cursor> = { choices: T[]; next: Cursor | null };
 export async function mentionChoices<T, Cursor>(
@@ -93,23 +90,13 @@ function employeeMentionRows(
     const { name, appearance } = employee.currentVersion.manifest;
     if (!name.toLowerCase().includes(search)) return [];
     const color = employeeAccent(name, appearance?.accentColor);
-    const accent = employeeAccentStyle(name, color);
     return [
       {
         name,
         section: employeeSection,
         value: employeeChoiceId(employee) + ':' + color,
         icon: ({ size = 14 }) =>
-          createElement('span', {
-            className: sidebarCss.initial,
-            style: {
-              ...accent,
-              // Center the compact swatch inside DSH's icon slot.
-              width: size - 4,
-              height: size - 4,
-              borderRadius: 'var(--dsw-radius-xs)',
-            },
-          }),
+          createElement(EmployeeAvatar, { accentColor: color, size }),
       },
     ];
   });

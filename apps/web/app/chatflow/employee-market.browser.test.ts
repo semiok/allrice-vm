@@ -1,0 +1,871 @@
+import { randomUUID } from 'node:crypto';
+import { mkdir } from 'node:fs/promises';
+import { createServer, type Server } from 'node:http';
+import { createRequire } from 'node:module';
+import { resolve } from 'node:path';
+import { createElement } from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  createDEntryCutoverGateStore,
+  createEmployeeInstance,
+  createSession,
+  authenticateSession,
+  ensureBootstrapPortalPrincipal,
+  readDEntryEmployeeDirectoryProjection,
+} from '@allrice/database';
+import {
+  MATERIALS_SCIENCE_PACK_ID,
+  type RequestContext,
+} from '@allrice/contracts';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import type {
+  Browser,
+  Route,
+} from '../../../worker/node_modules/playwright-core/index.js';
+import { build } from '../../../../packages/dsh-web-composition/tests/esbuild-browser-fixture';
+import { DshIconSprite } from '../../components/theme/dsh-icon-sprite';
+import * as database from '../../../../packages/database/src/core/client.ts';
+import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
+import { dEntryReleasePolicyKey } from '../../../../packages/database/src/d-entry-release-policy.ts';
+import {
+  GET as catalog,
+  POST as hire,
+} from '../api/v1/employee-market/route.ts';
+import { PATCH as reorder } from '../api/v1/employee-instances/sidebar-order/route.ts';
+import {
+  GET as employee,
+  PATCH as rename,
+} from '../api/v1/employee-instances/[id]/route.ts';
+import { GET as details } from '../api/v1/employee-instances/[id]/content/route.ts';
+import { POST as lifecycle } from '../api/v1/employee-instances/[id]/lifecycle/route.ts';
+
+function testGate() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((ready) => {
+    resolve = ready;
+  });
+  return { promise, resolve };
+}
+
+const auth = vi.hoisted(() => ({ context: null as RequestContext | null }));
+vi.mock('../../lib/identity/session', () => ({
+  getRequestContext: async () => auth.context,
+}));
+
+const suite =
+  process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1' &&
+  process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
+    ? describe.sequential
+    : describe.skip;
+
+suite('employee market with Chromium and the real recruitment API', () => {
+  let browser: Browser;
+  let server: Server;
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  let owner: Awaited<ReturnType<typeof ensureBootstrapPortalPrincipal>>;
+  let origin: string;
+  let dropCommittedHireReply = false;
+  const evidence = resolve(
+    process.env.ALLRICE_EMPLOYEE_MARKET_EVIDENCE ??
+      '.local/employee-market-browser',
+  );
+
+  beforeAll(async () => {
+    fixture = await createRuntimeFixtureDatabase();
+    vi.spyOn(database, 'getDatabase').mockReturnValue(fixture.db);
+    owner = await ensureBootstrapPortalPrincipal(
+      {
+        organizationSlug: 'market-' + randomUUID(),
+        organizationName: '员工市场验收',
+        workspaceSlug: 'default',
+        workspaceName: '独立工作区',
+        email: randomUUID() + '@example.test',
+        displayName: '测试成员',
+        role: 'member',
+      },
+      fixture.db,
+    );
+    const plan = {
+      cutoverId: randomUUID(),
+      generation: '41',
+      fence: randomUUID(),
+      plan: 'a'.repeat(64),
+    };
+    const cutover = createDEntryCutoverGateStore(fixture.db);
+    await cutover.freeze(plan);
+    await cutover.openOnce(plan, 'b'.repeat(64), async () => 'b'.repeat(64));
+    await fixture.db`insert into allrice_settings(scope_type,key,value)
+      values('system',${dEntryReleasePolicyKey},${fixture.db.json({
+        defaultGeneration: '3.x',
+        revision: 'employee-market-browser',
+        selections: [
+          { organizationId: owner.organizationId, personId: owner.user.id },
+        ],
+      })}) on conflict (scope_type,scope_id,key) do update set value=excluded.value`;
+    auth.context = (await authenticateSession(
+      (await createSession(owner.user.id)).token,
+      {
+        organizationId: owner.organizationId,
+        workspaceId: owner.workspaceId,
+      },
+    ))!;
+    const starter = await createEmployeeInstance(auth.context, {
+      workspaceId: owner.workspaceId,
+      expectedOwnerId: owner.user.id,
+      requestId: randomUUID(),
+      profile: { name: '工作台助手', appearance: { accentColor: 'slate' } },
+    });
+
+    const output = await build({
+      entryPoints: ['apps/web/test/employee-market-page.tsx'],
+      bundle: true,
+      format: 'esm',
+      platform: 'browser',
+      write: false,
+      outdir: '/employee-market-fixture',
+      jsx: 'automatic',
+      define: { 'process.env.NODE_ENV': '"development"', 'process.env': '{}' },
+      loader: { '.svg': 'dataurl' },
+    });
+    const files = new Map<string, Uint8Array>(
+      output.outputFiles.map((file: { path: string; contents: Uint8Array }) => [
+        file.path.slice(file.path.lastIndexOf('/')),
+        file.contents,
+      ]),
+    );
+    const iconSprite = renderToStaticMarkup(createElement(DshIconSprite));
+    server = createServer(async (incoming, outgoing) => {
+      const { pathname } = new URL(incoming.url!, origin);
+      const asset = files.get(pathname);
+      if (asset) {
+        outgoing.setHeader(
+          'Content-Type',
+          pathname.endsWith('.css') ? 'text/css' : 'text/javascript',
+        );
+        outgoing.end(asset);
+        return;
+      }
+      if (pathname === '/') {
+        outgoing.setHeader('Content-Type', 'text/html; charset=utf-8');
+        outgoing.end(
+          // The standalone fixture uses the same heading token as the DSH theme.
+          '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css"><style>body{margin:0;font:14px system-ui;--dsw-font-xl-24:600 24px/32px var(--dsw-font-family)}.fixture{display:grid;grid-template-columns:280px 1fr;height:100dvh}.fixture[data-sidebar=false]{grid-template-columns:minmax(0,1fr)}aside{display:flex;flex-direction:column;background:var(--ar-surface-subtle);color:var(--ar-text)}aside p{padding-inline:12px}</style><body>' +
+            iconSprite +
+            '<div id="root"></div><script type="module" src="/employee-market-page.js"></script></body>',
+        );
+        return;
+      }
+      const parts: Buffer[] = [];
+      for await (const chunk of incoming) parts.push(Buffer.from(chunk));
+      const headers = new Headers();
+      for (const [name, value] of Object.entries(incoming.headers))
+        if (value !== undefined)
+          headers.set(name, Array.isArray(value) ? value.join(', ') : value);
+      const request = new Request(origin + incoming.url, {
+        method: incoming.method,
+        headers,
+        ...(parts.length ? { body: Buffer.concat(parts) } : {}),
+      });
+      let result: Response;
+      if (pathname === '/fixture-directory') {
+        const { workspace } = await readDEntryEmployeeDirectoryProjection(
+          auth.context!,
+          {
+            workspaceId: owner.workspaceId,
+            employeeInstanceId: starter.id,
+          },
+          AbortSignal.timeout(5000),
+          { accountWorkspaceOnly: true, accountVmId: randomUUID() },
+        );
+        result = Response.json({
+          ...workspace,
+          writable: true,
+          canAdminister: false,
+          employeeProfiles: [],
+          sessionModels: [],
+        });
+      } else if (pathname === '/api/v1/employee-market') {
+        result = await (request.method === 'POST' ? hire : catalog)(request);
+        if (request.method === 'POST' && dropCommittedHireReply && result.ok) {
+          const receipt = await result.clone().json();
+          if (receipt.status === 'hired') {
+            dropCommittedHireReply = false;
+            result = new Response(null, { status: 503 });
+          }
+        }
+      } else if (pathname.endsWith('/sidebar-order'))
+        result = await reorder(request);
+      else if (pathname.startsWith('/api/v1/employee-instances/')) {
+        const [id, sub] = pathname
+          .slice('/api/v1/employee-instances/'.length)
+          .split('/');
+        const options = { params: Promise.resolve({ id: id! }) };
+        if (sub === 'content') result = await details(request, options);
+        else if (sub === 'lifecycle')
+          result = await lifecycle(request, options);
+        else
+          result = await (request.method === 'PATCH' ? rename : employee)(
+            request,
+            options,
+          );
+      } else result = new Response(null, { status: 404 });
+      outgoing.writeHead(result.status, Object.fromEntries(result.headers));
+      outgoing.end(Buffer.from(await result.arrayBuffer()));
+    });
+    await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
+    origin = 'http://127.0.0.1:' + (server.address() as { port: number }).port;
+    const { chromium } = createRequire(
+      new URL('../../../worker/package.json', import.meta.url),
+    )('playwright-core');
+    browser = await chromium.launch({
+      headless: true,
+      executablePath:
+        process.env.ALLRICE_TEST_CHROME_EXECUTABLE ??
+        (process.platform === 'darwin'
+          ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+          : chromium.executablePath()),
+    });
+    await mkdir(evidence, { recursive: true });
+  }, 60_000);
+
+  afterAll(async () => {
+    await browser?.close();
+    if (server) {
+      server.closeAllConnections();
+      await new Promise<void>((done) => server.close(() => done()));
+    }
+    vi.restoreAllMocks();
+    await fixture?.close();
+  }, 30_000);
+
+  it('keeps a hire from starting if the browser cannot preserve its request', async () => {
+    const page = await browser.newPage();
+    try {
+      await page.addInitScript(() => {
+        const setItem = Storage.prototype.setItem;
+        Storage.prototype.setItem = function (key, value) {
+          if (this === sessionStorage)
+            throw new DOMException('Storage unavailable', 'QuotaExceededError');
+          return setItem.call(this, key, value);
+        };
+      });
+      const writes: string[] = [];
+      page.on('request', (request) => {
+        if (request.method() === 'POST') writes.push(request.url());
+      });
+      await page.goto(origin);
+      await page.getByRole('button', { name: '市场团队', exact: true }).click();
+      const dialog = page.getByRole('dialog');
+      await dialog
+        .getByRole('button', { name: '招聘团队', exact: true })
+        .click();
+      await dialog
+        .getByRole('button', { name: '确认招聘', exact: true })
+        .click();
+      await dialog
+        .getByText('当前浏览器无法保存招聘请求，请允许保存网站数据后重试。', {
+          exact: true,
+        })
+        .waitFor();
+      expect(writes).toEqual([]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('clears the hire key after a quota refusal or an uncommitted skills confirmation', async () => {
+    const page = await browser.newPage();
+    const ids: string[] = [];
+    try {
+      await page.route('**/api/v1/employee-market', async (route) => {
+        if (route.request().method() !== 'POST') return route.fallback();
+        ids.push(route.request().postDataJSON().requestId);
+        if (ids.length === 1) {
+          await route.fulfill({
+            status: 409,
+            json: {
+              error: { code: 'QUOTA_EXCEEDED', message: '员工名额不足' },
+            },
+          });
+        } else {
+          await route.fulfill({
+            json: {
+              status: 'confirm_skills',
+              skills: [
+                {
+                  id: randomUUID(),
+                  title: '重新安装技能',
+                  needsReinstall: true,
+                },
+              ],
+            },
+          });
+        }
+      });
+      await page.goto(origin);
+      await page.getByRole('button', { name: '市场团队', exact: true }).click();
+      const dialog = page.getByRole('dialog');
+      const recruit = dialog.getByRole('button', {
+        name: '招聘团队',
+        exact: true,
+      });
+      const confirm = dialog.getByRole('button', {
+        name: '确认招聘',
+        exact: true,
+      });
+      const back = dialog.getByRole('button', {
+        name: '返回详情',
+        exact: true,
+      });
+      const pending = () =>
+        page.evaluate(() =>
+          Object.keys(sessionStorage).filter((key) =>
+            key.startsWith('allrice.employee-market.request/'),
+          ),
+        );
+      await recruit.click();
+      await confirm.click();
+      await dialog.getByRole('alert').waitFor();
+      expect(await pending()).toEqual([]);
+      await back.click();
+      await recruit.click();
+      await confirm.click();
+      await dialog.getByText(/之前卸载过「重新安装技能」/).waitFor();
+      expect(await pending()).toEqual([]);
+      await back.click();
+      await recruit.waitFor();
+      expect(ids).toHaveLength(2);
+      expect(ids[1]).not.toBe(ids[0]);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('confirms one team, shows it on the sidebar, drags and renames through the refresh', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 1440, height: 900 },
+    });
+    page.setDefaultTimeout(8_000);
+    try {
+      await page.goto(origin);
+      const market = page.getByRole('region', {
+        name: '员工市场',
+        exact: true,
+      });
+      await market
+        .getByRole('tab', { name: '团队招聘 4', exact: true })
+        .waitFor();
+      expect(
+        await market
+          .getByRole('button', { name: '科研团队', exact: true })
+          .count(),
+      ).toBe(0);
+      expect(
+        await market
+          .getByRole('button', { name: '招聘团队', exact: true })
+          .count(),
+      ).toBe(0);
+      await market
+        .getByRole('button', { name: '市场团队', exact: true })
+        .click();
+      const detail = page.getByRole('dialog');
+      await detail
+        .getByRole('heading', { name: '协作方式', exact: true })
+        .waitFor();
+      await detail
+        .getByRole('button', { name: '自媒体内容官', exact: true })
+        .click();
+      await detail
+        .getByRole('heading', { name: '岗位使命', exact: true })
+        .waitFor();
+      await detail
+        .getByRole('button', { name: '‹ 返回团队详情', exact: true })
+        .click();
+      await detail
+        .getByRole('button', { name: '招聘团队', exact: true })
+        .click();
+      const requestIds: string[] = [];
+      page.on('request', (request) => {
+        if (
+          request.method() === 'POST' &&
+          new URL(request.url()).pathname === '/api/v1/employee-market'
+        )
+          requestIds.push(request.postDataJSON().requestId);
+      });
+      dropCommittedHireReply = true;
+      await detail
+        .getByRole('button', { name: '确认招聘', exact: true })
+        .click();
+      await detail.getByRole('alert').waitFor();
+      await page.reload();
+      await market
+        .getByRole('button', { name: '市场团队', exact: true })
+        .click();
+      const resume = detail.getByRole('button', {
+        name: '继续上次招聘',
+        exact: true,
+      });
+      const confirm = detail.getByRole('button', {
+        name: '确认招聘',
+        exact: true,
+      });
+      let refusal = 404;
+      const refuseReplay = (route: Route) =>
+        route.request().method() === 'POST'
+          ? route.fulfill({
+              status: refusal,
+              ...(refusal === 403 && {
+                headers: {
+                  'x-allrice-employee-market-result': 'not-committed',
+                },
+              }),
+              json: {
+                error: {
+                  code:
+                    refusal === 403
+                      ? 'AUTHORIZATION_DENIED'
+                      : 'RESOURCE_NOT_FOUND',
+                },
+              },
+            })
+          : route.fallback();
+      await page.route('**/api/v1/employee-market', refuseReplay);
+      for (const status of [404, 403]) {
+        refusal = status;
+        await resume.click();
+        await confirm.click();
+        await detail.getByRole('alert').waitFor();
+        await detail
+          .getByRole('button', { name: '返回详情', exact: true })
+          .click();
+      }
+      await page.unroute('**/api/v1/employee-market', refuseReplay);
+      await resume.click();
+      await confirm.click();
+      await detail.waitFor({ state: 'hidden' });
+      expect(requestIds).toHaveLength(4);
+      expect(new Set(requestIds).size).toBe(1);
+      const hires = await fixture.db`
+        select request_id,employee_instance_id from allrice_employee_market_hires
+        where owner_id=${owner.user.id}
+      `;
+      expect(hires).toHaveLength(2);
+      expect(hires.every((row) => row.request_id === requestIds[0])).toBe(true);
+      const sidebar = page.getByRole('complementary', { name: '工作台侧栏' });
+      const rows = sidebar.locator('[data-employee-heading]');
+      const name = '自媒体内容官';
+      const first = sidebar.getByRole('treeitem', { name, exact: true });
+      await first.waitFor();
+      expect(
+        await rows.first().getByRole('treeitem').getAttribute('aria-label'),
+      ).toBe(name);
+      expect((await first.boundingBox())?.height).toBe(48);
+      const move = sidebar.getByRole('treeitem', {
+        name: '工作台助手',
+        exact: true,
+      });
+      const firstBox = (await first.boundingBox())!;
+      const moveBox = (await move.boundingBox())!;
+      await page.mouse.move(moveBox.x + 10, moveBox.y + 10);
+      await page.mouse.down();
+      await page.mouse.move(firstBox.x + 13, firstBox.y + 5, { steps: 14 });
+      await page.mouse.move(firstBox.x + 16, firstBox.y + 5);
+      await page.mouse.up();
+      await expect
+        .poll(() =>
+          rows.first().getByRole('treeitem').getAttribute('aria-label'),
+        )
+        .toBe('工作台助手');
+      await page.reload();
+      await expect
+        .poll(() =>
+          rows.first().getByRole('treeitem').getAttribute('aria-label'),
+        )
+        .toBe('工作台助手');
+      await first.hover();
+      await sidebar.getByRole('button', { name: name + '的员工操作' }).click();
+      await page.getByRole('menuitem', { name: '员工详情' }).waitFor();
+      expect(
+        (await page.getByRole('menuitem').allTextContents()).map((item) =>
+          item.trim(),
+        ),
+      ).toEqual(['员工详情', '重命名', '归档员工']);
+      await page.getByRole('menuitem', { name: '重命名' }).click();
+      const before = (
+        await fixture.db`select profile,revision from allrice_employee_instances
+        where owner_id=${owner.user.id} and profile->>'name'=${name}`
+      )[0]!;
+      await page.getByLabel('员工名字', { exact: true }).fill('内容策划');
+      const renameRequest = page.waitForRequest(
+        (request) =>
+          request.method() === 'PATCH' &&
+          new URL(request.url()).pathname.startsWith(
+            '/api/v1/employee-instances/',
+          ),
+      );
+      await page.getByRole('button', { name: '保存', exact: true }).click();
+      expect((await renameRequest).postDataJSON().expectedSource).toMatchObject(
+        {
+          employeeVersionId: expect.any(String),
+        },
+      );
+      await sidebar
+        .getByRole('treeitem', { name: '内容策划', exact: true })
+        .waitFor();
+      const after = (
+        await fixture.db`select profile,revision from allrice_employee_instances
+        where owner_id=${owner.user.id} and profile->>'name'='内容策划'`
+      )[0]!;
+      expect(after.profile).toEqual({ ...before.profile, name: '内容策划' });
+      expect(after.revision).toBe(before.revision + 1);
+    } finally {
+      dropCommittedHireReply = false;
+      await page.close();
+    }
+  }, 30_000);
+
+  it('discards employee shortcuts and hiring actions when the directory withdraws authority', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 1440, height: 900 },
+    });
+    const releaseRead = testGate();
+    const readRequested = testGate();
+    const name = '工作台助手';
+    let target: string | undefined;
+    let writable = true;
+    let showEmployee = true;
+    const mutations: string[] = [];
+    page.on('request', (request) => {
+      const path = new URL(request.url()).pathname;
+      if (
+        request.method() !== 'GET' &&
+        (path.startsWith('/api/v1/employee-instances/') ||
+          path === '/api/v1/employee-market')
+      )
+        mutations.push(path);
+    });
+    const refresh = () =>
+      page.evaluate(() =>
+        window.dispatchEvent(new Event('fixture-directory-changed')),
+      );
+    const row = page.getByRole('treeitem', { name, exact: true });
+    const action = async (item: string) => {
+      await row.hover();
+      await page
+        .getByRole('button', { name: name + '的员工操作', exact: true })
+        .click();
+      await page.getByRole('menuitem', { name: item, exact: true }).click();
+    };
+    try {
+      await page.route('**/fixture-directory', async (route) => {
+        const reply = await route.fetch();
+        const directory = (await reply.json()) as {
+          employees: { instanceId: string }[];
+        };
+        await route.fulfill({
+          response: reply,
+          json: {
+            ...directory,
+            writable,
+            employees: showEmployee
+              ? directory.employees
+              : directory.employees.filter(
+                  ({ instanceId }) => instanceId !== target,
+                ),
+          },
+        });
+      });
+      await page.goto(origin);
+      await row.waitFor();
+      target = (await row.getAttribute('data-row-key'))!.slice(
+        'workspace:'.length,
+      );
+      await page.route(
+        (url) => url.pathname === '/api/v1/employee-instances/' + target,
+        async (route) => {
+          const reply = await route.fetch();
+          readRequested.resolve();
+          await releaseRead.promise;
+          await route.fulfill({ response: reply }).catch(() => {});
+        },
+      );
+      await action('重命名');
+      const renameDialog = page.getByRole('dialog', {
+        name: '重命名',
+        exact: true,
+      });
+      await renameDialog.waitFor();
+      await readRequested.promise;
+      showEmployee = false;
+      await refresh();
+      await row.waitFor({ state: 'hidden' });
+      await renameDialog.waitFor({ state: 'hidden' });
+      releaseRead.resolve();
+
+      showEmployee = true;
+      await refresh();
+      await action('归档员工');
+      const archiveDialog = page.getByRole('dialog', {
+        name: '归档“工作台助手”？',
+        exact: true,
+      });
+      await archiveDialog.waitFor();
+      writable = false;
+      await refresh();
+      await archiveDialog.waitFor({ state: 'hidden' });
+      expect(await row.getAttribute('aria-keyshortcuts')).toBeNull();
+      expect(
+        await row.evaluate((node) =>
+          node.closest('[data-employee-heading]')?.getAttribute('draggable'),
+        ),
+      ).toBe('false');
+
+      await page.getByRole('button', { name: '市场团队', exact: true }).click();
+      const marketDetails = page.getByRole('dialog', {
+        name: '市场团队',
+        exact: true,
+      });
+      await marketDetails.waitFor();
+      expect(
+        await marketDetails
+          .getByRole('button', { name: /^招聘团队$|^再次招聘$/ })
+          .count(),
+      ).toBe(0);
+      expect(mutations).toEqual([]);
+    } finally {
+      releaseRead.resolve();
+      await page.close();
+    }
+  }, 30_000);
+
+  it('renders the five and ten card views and detail geometry in both widths and themes', async () => {
+    await fixture.db`insert into allrice_organization_industry_packs
+      (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+      values(${owner.organizationId},${MATERIALS_SCIENCE_PACK_ID},'1.0.0',${'sha256:' + 'a'.repeat(64)},${owner.user.id},'isolated browser fixture')`;
+    for (const width of [1440, 390])
+      for (const theme of ['light', 'dark']) {
+        const page = await browser.newPage({
+          viewport: { width, height: 900 },
+          colorScheme: theme as 'light' | 'dark',
+          reducedMotion: 'reduce',
+        });
+        try {
+          await page.goto(origin + '/?theme=' + theme);
+          await page
+            .getByRole('tab', { name: '团队招聘 5', exact: true })
+            .waitFor();
+          const market = page.getByRole('region', {
+            name: '员工市场',
+            exact: true,
+          });
+          const expectNoHorizontalOverflow = async () => {
+            const viewport = await market.evaluate((element) => ({
+              width: window.innerWidth,
+              rootClient: document.documentElement.clientWidth,
+              rootScroll: document.documentElement.scrollWidth,
+              marketClient: element.clientWidth,
+              marketScroll: element.scrollWidth,
+            }));
+            expect(viewport.width).toBe(width);
+            // A reserved scrollbar gutter can make the document narrower than the viewport.
+            expect(viewport.rootScroll).toBeLessThanOrEqual(
+              viewport.rootClient,
+            );
+            expect(viewport.marketScroll).toBe(viewport.marketClient);
+          };
+          await expectNoHorizontalOverflow();
+          expect(
+            await market.evaluate((element) =>
+              element.ownerDocument.body.hasAttribute('data-ds-dark-theme'),
+            ),
+          ).toBe(theme === 'dark');
+          expect(
+            await page
+              .getByRole('heading', { name: '员工市场', exact: true })
+              .evaluate((element) => getComputedStyle(element).fontSize),
+          ).toBe('24px');
+          const hiredMarker = (label: string) =>
+            page
+              .getByRole('button', { name: new RegExp('^' + label) })
+              .locator('span')
+              .first()
+              .evaluate(
+                (element) => getComputedStyle(element, '::before').content,
+              );
+          expect(await hiredMarker('已招团队')).toBe('none');
+          expect(
+            await page
+              .getByRole('button', { name: '科研团队', exact: true })
+              .count(),
+          ).toBe(1);
+          const cardEdge = await page
+            .getByRole('button', { name: '科研团队', exact: true })
+            .evaluate((element) => getComputedStyle(element).borderTopWidth);
+          expect(cardEdge).toBe('1px');
+
+          const suffix = width + '-' + theme;
+          await page.screenshot({
+            path: resolve(evidence, 'teams-' + suffix + '.png'),
+            animations: 'disabled',
+          });
+          await page
+            .getByRole('button', { name: '科研团队', exact: true })
+            .click();
+          const dialog = page.getByRole('dialog');
+          await dialog
+            .getByRole('heading', { name: '岗位配置', exact: true })
+            .waitFor();
+          expect((await dialog.boundingBox())?.width).toBe(
+            Math.min(656, width - 32),
+          );
+          expect(
+            await dialog.getByText('①', { exact: true }).count(),
+          ).toBeGreaterThan(0);
+          const closeIcon = dialog
+            .getByRole('button', { name: '关闭弹框', exact: true })
+            .locator('svg use');
+          expect(
+            await closeIcon.evaluate(
+              (icon: SVGUseElement) => icon.getBBox().width,
+            ),
+          ).toBeGreaterThan(0);
+          await page.screenshot({
+            path: resolve(evidence, 'team-detail-' + suffix + '.png'),
+            animations: 'disabled',
+          });
+          await page.keyboard.press('Escape');
+          await page
+            .getByRole('tab', { name: '岗位招聘 10', exact: true })
+            .click();
+          expect(await hiredMarker('已招岗位')).toBe('none');
+          const role = page.getByRole('button', {
+            name: '材料科研计算专家',
+            exact: true,
+          });
+          await role.waitFor();
+          await expectNoHorizontalOverflow();
+          expect(
+            (await role.locator('svg[data-employee-avatar]').boundingBox())
+              ?.width,
+          ).toBe(32);
+          await page.screenshot({
+            path: resolve(evidence, 'roles-' + suffix + '.png'),
+            animations: 'disabled',
+          });
+        } finally {
+          await page.close();
+        }
+      }
+  }, 60_000);
+
+  it('withdraws an open research detail when the account directory reports a closed pack', async () => {
+    const page = await browser.newPage();
+    try {
+      await page.goto(origin);
+      const research = page.getByRole('button', {
+        name: '科研团队',
+        exact: true,
+      });
+      await research.click();
+      const details = page.getByRole('dialog');
+      await details.waitFor();
+      // Deliver a directory change with the same employee roster.
+      await fixture.db`update allrice_organization_industry_packs set enabled=false
+        where organization_id=${owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event('fixture-directory-changed')),
+      );
+      await details.waitFor({ state: 'hidden' });
+      await research.waitFor({ state: 'hidden' });
+      await page.getByRole('tab', { name: '岗位招聘 8', exact: true }).click();
+      expect(
+        await page
+          .getByRole('button', { name: '材料科研计算专家', exact: true })
+          .count(),
+      ).toBe(0);
+    } finally {
+      await fixture.db`update allrice_organization_industry_packs set enabled=true
+        where organization_id=${owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+      await page.close();
+    }
+  });
+
+  it('checks a committed research hire after the pack closes and the page reloads', async () => {
+    await fixture.db`insert into allrice_organization_industry_packs
+      (organization_id,pack_id,pack_version,release_digest,updated_by,reason)
+      values(${owner.organizationId},${MATERIALS_SCIENCE_PACK_ID},'1.0.0',${'sha256:' + 'a'.repeat(64)},${owner.user.id},'isolated receipt fixture')
+      on conflict (organization_id,pack_id) do update set enabled=true`;
+    const page = await browser.newPage();
+    const hiringRequests: string[] = [];
+    page.on('request', (request) => {
+      if (
+        request.method() === 'POST' &&
+        new URL(request.url()).pathname === '/api/v1/employee-market'
+      )
+        hiringRequests.push(request.postDataJSON().requestId);
+    });
+    try {
+      await page.goto(origin);
+      const science = page.getByRole('button', {
+        name: '科研团队',
+        exact: true,
+      });
+      await science.click();
+      const detail = page.getByRole('dialog');
+      await detail
+        .getByRole('button', { name: '招聘团队', exact: true })
+        .click();
+      dropCommittedHireReply = true;
+      await detail
+        .getByRole('button', { name: '确认招聘', exact: true })
+        .click();
+      await detail.getByRole('alert').waitFor();
+      expect(hiringRequests).toHaveLength(1);
+      const requestId = hiringRequests[0]!;
+      const committed = () => fixture.db`
+        select employee_instance_id from allrice_employee_market_hires
+        where owner_id=${owner.user.id} and request_id=${requestId}
+        order by position
+      `;
+      const before = await committed();
+      expect(before).toHaveLength(2);
+
+      await fixture.db`update allrice_organization_industry_packs set enabled=false
+        where organization_id=${owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+      await page.evaluate(() =>
+        window.dispatchEvent(new Event('fixture-directory-changed')),
+      );
+      await detail.waitFor({ state: 'hidden' });
+      await page.reload();
+      const check = page.getByRole('button', {
+        name: '核对招聘结果',
+        exact: true,
+      });
+      await check.waitFor();
+      expect(await science.count()).toBe(0);
+      const lookup = page.waitForResponse((response) => {
+        const url = new URL(response.url());
+        return (
+          response.request().method() === 'GET' &&
+          url.pathname === '/api/v1/employee-market' &&
+          url.searchParams.get('receiptId') === requestId
+        );
+      });
+      void lookup.catch(() => {});
+      await check.click();
+      expect((await lookup).status()).toBe(200);
+      await page
+        .getByText('已核对招聘结果，共 2 位员工。', { exact: true })
+        .waitFor();
+      await check.waitFor({ state: 'hidden' });
+      expect(hiringRequests).toEqual([requestId]);
+      expect(await committed()).toEqual(before);
+      expect(await science.count()).toBe(0);
+    } finally {
+      dropCommittedHireReply = false;
+      await fixture.db`update allrice_organization_industry_packs set enabled=true
+        where organization_id=${owner.organizationId} and pack_id=${MATERIALS_SCIENCE_PACK_ID}`;
+      await page.close();
+    }
+  });
+});

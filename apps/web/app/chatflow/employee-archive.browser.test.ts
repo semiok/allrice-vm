@@ -894,11 +894,19 @@ suite('U1 employee archive lifecycle', () => {
     );
     const openDetails = async (name = flowName) => {
       const sidebar = page.locator('#chat-sidebar');
-      const button = sidebar.getByRole('button', {
-        name: `查看${name}详情`,
-        exact: true,
-      });
-      await button.click();
+      if (options.confirmationScope) {
+        await sidebar
+          .getByRole('button', { name: `查看${name}详情`, exact: true })
+          .click();
+      } else {
+        await sidebar.getByRole('treeitem', { name, exact: true }).hover();
+        await sidebar
+          .getByRole('button', { name: `${name}的员工操作`, exact: true })
+          .click();
+        await page
+          .getByRole('menuitem', { name: '员工详情', exact: true })
+          .click();
+      }
       const dialog = page.getByRole('dialog', {
         name: `${name}员工详情`,
         exact: true,
@@ -1062,7 +1070,13 @@ suite('U1 employee archive lifecycle', () => {
         await page.getByText('恢复对话', { exact: true }).click();
         await archivedRow.waitFor({ state: 'detached' });
         await page.getByRole('button', { name: '关闭归档' }).click();
-        await sidebar.getByRole('button', { name: '查看流程哥详情' }).click();
+        await sidebar
+          .getByRole('treeitem', { name: '流程哥', exact: true })
+          .hover();
+        await sidebar.getByRole('button', { name: '流程哥的员工操作' }).click();
+        await page
+          .getByRole('menuitem', { name: '员工详情', exact: true })
+          .click();
         const details = page.getByRole('dialog', { name: '流程哥员工详情' });
         const archive = details.getByRole('button', { name: '归档这个员工' });
         await archive.waitFor();
@@ -1127,7 +1141,7 @@ suite('U1 employee archive lifecycle', () => {
         expect(
           await sidebar
             .locator(
-              'section[aria-label="Rice"] button[aria-label="查看Rice详情"]',
+              'section[aria-label="Rice"] button[aria-label="Rice的员工操作"]',
             )
             .count(),
         ).toBe(1);
@@ -1159,6 +1173,70 @@ suite('U1 employee archive lifecycle', () => {
       expect(await page.getByRole('link').count()).toBe(0);
     } finally {
       await close();
+    }
+  });
+
+  it('keeps the inherited identity in both archive tabs after the employee leaves the directory', async () => {
+    const f = await fixture({
+      loginScope: true,
+      archived: true,
+      sessionArchived: true,
+    });
+    try {
+      const dialog = f.page.getByRole('dialog', {
+        name: '已归档',
+        exact: true,
+      });
+      await dialog
+        .getByRole('button', { name: '关闭归档', exact: true })
+        .click();
+      await dialog.waitFor({ state: 'hidden' });
+      const employee = {
+        ...f.state.instances[1]!,
+        kind: 'general',
+        profile: {},
+      };
+      const name = '归档模板员工';
+      f.state.historyReply = async () =>
+        json({
+          instances: [employee],
+          restorableInstances: [employee],
+          identities: [{ id: employee.id, name, accentColor: 'plum' }],
+          nextBeforeId: null,
+        });
+      f.state.sessionReply = async () =>
+        json({
+          sessions: [
+            {
+              ...session(17),
+              employeeName: name,
+              employeeAccentColor: 'plum',
+              archivedAt: now,
+            },
+          ],
+          nextCursor: null,
+        });
+      await f.page
+        .getByRole('button', { name: '查看归档', exact: true })
+        .click();
+      await dialog.getByRole('heading', { name, exact: true }).waitFor();
+      const avatar = dialog.locator('svg[data-employee-avatar]');
+      expect(await avatar.getAttribute('data-employee-avatar')).toBe('plum');
+      await dialog
+        .getByRole('button', { name: '查看对话', exact: true })
+        .click();
+      const group = dialog.getByRole('treeitem', {
+        name: name + '（已撤回）',
+        exact: true,
+      });
+      await group.waitFor();
+      expect(
+        await group
+          .locator('svg[data-employee-avatar]')
+          .getAttribute('data-employee-avatar'),
+      ).toBe('plum');
+    } finally {
+      await f.close();
     }
   });
 

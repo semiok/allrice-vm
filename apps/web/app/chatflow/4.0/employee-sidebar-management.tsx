@@ -19,9 +19,10 @@ import {
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import css from '../employee-create.module.css';
-import type {
-  EmployeeDetailsProfile,
-  EmployeeInstance,
+import {
+  EmployeeDetailsSchema,
+  type EmployeeDetailsProfile,
+  type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Session, Workspace } from '../chatflow-types';
 import {
@@ -38,9 +39,35 @@ import {
   useSessionArchive,
   type SessionChangeReceipt,
 } from '../use-session-archive';
+import { readJson } from '../chatflow-utils';
+import { EmployeeRenameDialog } from './employee-rename-dialog';
+import { useEmployeeSidebarOrder } from './use-employee-sidebar-order';
 
 const noop = () => {};
 const detailsCacheOwners = new WeakMap<WorkbenchQueryScope, string>();
+
+type EmployeeShortcut = {
+  instanceId: string;
+  versionId: string;
+  query?: WorkbenchQueryScope;
+  signal?: AbortSignal;
+};
+
+function isCurrentShortcut(
+  workspace: Workspace | null,
+  shortcut?: EmployeeShortcut,
+) {
+  return (
+    !shortcut ||
+    (!shortcut.signal?.aborted &&
+      workspace?.writable === true &&
+      workspace.employees.some(
+        ({ instanceId, currentVersion }) =>
+          instanceId === shortcut.instanceId &&
+          currentVersion.id === shortcut.versionId,
+      ))
+  );
+}
 
 export function EmployeeFirstStartActions({
   createButton,
@@ -67,7 +94,7 @@ export function EmployeeFirstStartActions({
 
 export interface EmployeeSidebarManagement {
   scopeId: string;
-  directoryPages?: { hasMore(): boolean; loadMore(): undefined };
+  directoryPages?: { hasMore(): boolean; loadMore(): void };
   headers: Record<string, string>;
   lifetime?: AbortSignal;
   onAuthenticationRequired?: () => void;
@@ -78,6 +105,11 @@ export interface EmployeeSidebarManagement {
   ) => Promise<Response> | undefined;
   captureSessionChange?: (id: string) => SessionChangeReceipt;
   onEmployeeChanged(instance: EmployeeInstance): void;
+  onDirectoryChanged?(): void;
+  marketReceiptStorage?: Pick<
+    Storage,
+    'length' | 'key' | 'getItem' | 'setItem' | 'removeItem'
+  >;
   onSessionChanged(
     session: Session,
     change?: { title: string },
@@ -182,31 +214,73 @@ export function useEmployeeSidebarManagement(
     instanceId: string;
     returnFocus?: HTMLButtonElement;
     confirmation?: EmployeeDetailsProfile;
+    shortcut?: EmployeeShortcut;
   }>();
   const { headers, isCurrentAccount } = useArchiveAccount(management);
   const scope = employeeArchiveScope(workspace, headers);
-  const details = inspection?.scope === scope ? inspection : undefined;
+  const currentWorkspace = useRef(workspace);
+  currentWorkspace.current = workspace;
+  const details =
+    inspection?.scope === scope &&
+    isCurrentShortcut(workspace, inspection.shortcut)
+      ? inspection
+      : undefined;
   const confirmation = details?.confirmation;
+  const [renameRequest, setRename] = useState<{
+    scope: string;
+    shortcut: EmployeeShortcut;
+    opener: HTMLButtonElement;
+  }>();
+  const rename =
+    renameRequest?.scope === scope &&
+    isCurrentShortcut(workspace, renameRequest.shortcut)
+      ? renameRequest
+      : undefined;
+  const archiveRead = useRef<AbortController>(null);
+  const [actionError, setActionError] = useState<{
+    scope: string;
+    message: string;
+  }>();
+  const order = useEmployeeSidebarOrder(workspace, management);
+  useLayoutEffect(
+    () => () => archiveRead.current?.abort(),
+    [scope, workspace?.writable],
+  );
   useLayoutEffect(() => {
-    setInspection((old) => (old?.scope === scope ? old : undefined));
+    setActionError((old) => (old?.scope === scope ? old : undefined));
   }, [scope]);
+  useLayoutEffect(() => {
+    if (inspection && !details) setInspection(undefined);
+    if (renameRequest && !rename) setRename(undefined);
+    const signal = details?.shortcut?.signal ?? rename?.shortcut.signal;
+    const revoke = () => {
+      setInspection((old) => (old === details ? undefined : old));
+      setRename((old) => (old === rename ? undefined : old));
+    };
+    if (signal?.aborted) revoke();
+    else signal?.addEventListener('abort', revoke, { once: true });
+    return () => signal?.removeEventListener('abort', revoke);
+  }, [details, inspection, rename, renameRequest]);
   const dismissDetails = () => {
     saveEmployeeDetailsOpener(details?.returnFocus);
     setInspection(undefined);
   };
-  const closeDetails = () => {
-    dismissDetails();
-    const button = details?.returnFocus;
+  const restoreFocus = (button?: HTMLButtonElement) => {
     if (!button) return;
     requestAnimationFrame(() => {
       if (
         !management?.lifetime?.aborted &&
+        isCurrentAccount() &&
         button.isConnected &&
         button.getClientRects().length &&
         !document.activeElement?.closest('[aria-modal="true"]')
       )
         button.focus({ preventScroll: true });
     });
+  };
+  const closeDetails = () => {
+    dismissDetails();
+    restoreFocus(details?.returnFocus);
   };
   const archive = useSessionArchive({
     workspace: management ? workspace : null,
@@ -227,12 +301,29 @@ export function useEmployeeSidebarManagement(
     headers,
     isCurrentAccount,
     historyEnabled: false,
-    lifetime: management?.lifetime,
+    lifetime: details?.shortcut?.signal ?? management?.lifetime,
     acceptSessionChangeReply: management?.acceptSessionChangeReply,
     onChanged: management?.onEmployeeChanged ?? noop,
     onAuthenticationRequired: management?.onAuthenticationRequired,
   });
   if (!workspace || !management) return;
+  function openShortcut(instanceId: string): EmployeeShortcut | undefined {
+    const employee = workspace?.employees.find(
+      (row) => row.instanceId === instanceId,
+    );
+    if (workspace?.writable !== true || !employee || !isCurrentAccount())
+      return;
+    const resolved = resolveEmployeeScope?.(instanceId);
+    const query = resolved && ('fetch' in resolved ? resolved : resolved.scope);
+    if ((resolveEmployeeScope && !query) || query?.signal.aborted) return;
+    const lifetime = management?.lifetime;
+    const signal =
+      query && lifetime
+        ? AbortSignal.any([query.signal, lifetime])
+        : (query?.signal ?? lifetime);
+    if (signal?.aborted) return;
+    return { instanceId, versionId: employee.currentVersion.id, query, signal };
+  }
   const resolvedScope =
     details && !confirmation
       ? resolveEmployeeScope?.(details.instanceId)
@@ -268,15 +359,85 @@ export function useEmployeeSidebarManagement(
       />
     ) : null;
   return {
-    archive: management.directoryPages
-      ? { ...archive, ...management.directoryPages }
-      : archive,
+    archive,
+    directoryPages: management.directoryPages,
     showArchive,
-    dialogOpen: showArchive || !!details || archive.dialogOpen,
+    order,
+    actionError: actionError?.scope === scope ? actionError.message : undefined,
+    openRename(id: string, opener: HTMLButtonElement) {
+      const shortcut = openShortcut(id);
+      if (!shortcut) return;
+      archiveRead.current?.abort();
+      setRename({ scope, shortcut, opener });
+    },
+    async openArchiveConfirmation(id: string, opener: HTMLButtonElement) {
+      const shortcut = openShortcut(id);
+      if (!shortcut) return;
+      setActionError(undefined);
+      archiveRead.current?.abort();
+      const controller = new AbortController();
+      archiveRead.current = controller;
+      const signal = shortcut.signal
+        ? AbortSignal.any([controller.signal, shortcut.signal])
+        : controller.signal;
+      try {
+        const query = new URLSearchParams({
+          workspaceId: workspace.workspaceId,
+        });
+        const response = await fetch(
+          '/api/v1/employee-instances/' +
+            encodeURIComponent(id) +
+            '/content?' +
+            query,
+          { headers, cache: 'no-store', signal },
+        );
+        if (
+          [401, 403, 404].includes(response.status) &&
+          shortcut.query &&
+          !shortcut.query.signal.aborted
+        )
+          void shortcut.query.evict('employee-details').catch(noop);
+        const { profile } = EmployeeDetailsSchema.parse(
+          await readJson(response, {
+            read: true,
+            onAuthenticationRequired: management.onAuthenticationRequired,
+          }),
+        );
+        if (
+          signal.aborted ||
+          !isCurrentAccount() ||
+          !isCurrentShortcut(currentWorkspace.current, shortcut)
+        )
+          return;
+        if (profile.instanceId !== id || !profile.canArchive)
+          throw Error('当前员工无法归档。');
+        setInspection({
+          scope,
+          instanceId: id,
+          returnFocus: opener,
+          confirmation: profile,
+          shortcut,
+        });
+      } catch (cause) {
+        if (
+          !signal.aborted &&
+          isCurrentAccount() &&
+          isCurrentShortcut(currentWorkspace.current, shortcut)
+        )
+          setActionError({
+            scope,
+            message:
+              cause instanceof Error ? cause.message : '暂时无法读取员工。',
+          });
+      }
+    },
+    dialogOpen: showArchive || !!details || !!rename || archive.dialogOpen,
     inspectedEmployeeId: details?.instanceId,
     openArchive: () => setShowArchive(true),
     openDetails: (instanceId: string, returnFocus?: HTMLButtonElement) => {
-      if (isCurrentAccount()) setInspection({ scope, instanceId, returnFocus });
+      if (!isCurrentAccount()) return;
+      archiveRead.current?.abort();
+      setInspection({ scope, instanceId, returnFocus });
     },
     overlays: (
       <>
@@ -296,18 +457,39 @@ export function useEmployeeSidebarManagement(
           ) : (
             detailsDialog
           ))}
+        {rename && (
+          <EmployeeRenameDialog
+            key={rename.shortcut.instanceId}
+            instanceId={rename.shortcut.instanceId}
+            expectedVersionId={rename.shortcut.versionId}
+            lifetime={rename.shortcut.signal}
+            query={rename.shortcut.query}
+            workspace={workspace}
+            management={management}
+            onClose={() => {
+              setRename(undefined);
+              restoreFocus(rename.opener);
+            }}
+          />
+        )}
         {details && confirmation && (
           <EmployeeArchiveConfirmation
             archive={employeeArchive}
             target={confirmation}
-            onCancel={() =>
+            onCancel={() => {
               setInspection((old) =>
-                old === details ? { ...details, confirmation: undefined } : old,
-              )
-            }
-            onArchived={() =>
-              setInspection((old) => (old === details ? undefined : old))
-            }
+                old !== details
+                  ? old
+                  : details.shortcut
+                    ? undefined
+                    : { ...details, confirmation: undefined },
+              );
+              if (details.shortcut) restoreFocus(details.returnFocus);
+            }}
+            onArchived={() => {
+              setInspection((old) => (old === details ? undefined : old));
+              if (details.shortcut) restoreFocus(details.returnFocus);
+            }}
           />
         )}
       </>
