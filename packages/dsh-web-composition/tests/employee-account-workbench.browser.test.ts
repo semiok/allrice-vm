@@ -157,7 +157,6 @@ import {
 } from './managed-account-boot.fixture';
 import type { startEmployeeAccountWebEntry } from '../src/employee-account-entry';
 import type { EmployeeAccountWorkbenchPort } from '../src/employee-account-workbench';
-import type { EmployeeSidebarSnapshot } from '../src/employee-sidebar';
 import { startInstalledProfile } from './installed-profile';
 import { recordAutomationSidebar } from './automation-sidebar.browser-cases';
 import {
@@ -335,7 +334,7 @@ declare global {
         outcome: string;
       }>;
       inspect(): unknown;
-      sidebarSnapshot(): EmployeeSidebarSnapshot | null;
+      pendingSidebarEmployee(): string | null | undefined;
       inspectSidebar(
         threadId: string,
         nativeId: string,
@@ -5733,29 +5732,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           if (selectedScenario === 'market-native-session') {
             phase = selectedScenario;
-            const saved = directory.roots[0]!;
-            // Keep a real historical row available for switching after the
-            // unpublished recruit draft receives an updated directory.
-            await writeFile(join(host.root, 'fixture-plugin', 'release-a'), '');
-            await expect(
-              guestRpc('session/prompt', {
-                request: {
-                  sessionId: saved.nativeSessionId,
-                  requestId: randomUUID(),
-                  mode: 'queue',
-                  content: [{ type: 'text', text: '员工市场历史会话验收' }],
-                },
-              }),
-            ).resolves.toEqual({ accepted: true });
-            await expect
-              .poll(
-                async () =>
-                  (await guestRpc('session/list', { _request: {} })).items.find(
-                    ({ sessionId }: { sessionId: string }) =>
-                      sessionId === saved.nativeSessionId,
-                  )?.blank,
-              )
-              .toBe(false);
             await page.addInitScript(() => {
               const nativeSessionStorage = window.sessionStorage;
               const setItem = Storage.prototype.setItem;
@@ -5933,54 +5909,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   input.evaluate((node) => node === document.activeElement),
                 )
                 .toBe(true);
-              await page.waitForFunction(
-                (threadId) =>
-                  window.__a6Observed?.sidebarSnapshot()?.tree.activeId ===
-                  threadId,
-                root.threadId,
-              );
-              const sidebarSnapshot = await page.evaluateHandle(() =>
-                window.__a6Observed!.sidebarSnapshot(),
-              );
-              try {
-                const snapshot = browserDirectory(root.threadId);
-                const draft = snapshot.workspace.sessions.find(
-                  ({ id }) => id === root.threadId,
-                )!;
-                expect(draft.awaitingFirstPrompt).toBe(true);
-                const updatedAt = new Date(
-                  Date.parse(draft.updatedAt) + 1,
-                ).toISOString();
-                await publishFixtureDirectory!({
-                  ...snapshot,
-                  revision: ++directory.revision,
-                  workspace: {
-                    ...snapshot.workspace,
-                    sessions: snapshot.workspace.sessions.map((row) =>
-                      row.id === draft.id ? { ...row, updatedAt } : row,
-                    ),
-                  },
-                });
-                await page.waitForFunction(
-                  ({ threadId, updatedAt }) =>
-                    window.__ALLRICE_ACCOUNT_WORKBENCH__
-                      ?.getDirectory()
-                      ?.workspace.sessions.some(
-                        (row) =>
-                          row.id === threadId && row.updatedAt === updatedAt,
-                      ),
-                  { threadId: root.threadId, updatedAt },
-                );
-                expect(
-                  await sidebarSnapshot.evaluate(
-                    (previous) =>
-                      previous !== null &&
-                      previous === window.__a6Observed!.sidebarSnapshot(),
-                  ),
-                ).toBe(true);
-              } finally {
-                await sidebarSnapshot.dispose();
-              }
               warmDraftCatalog = undefined;
               resumeCatalog.resolve();
               await input.press('@');
@@ -5997,9 +5925,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
               ).toEqual([]);
-              await input.press('Escape');
-              await clickSidebarSession(/^产品策划$/, saved.threadId);
-              await waitForFocusedRoot(saved);
             } finally {
               release.resolve();
               warmDraftCatalog = undefined;
@@ -7248,6 +7173,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             await waitForFocusedRoot(root);
             beforeDraftPublication = async (draftThreadId) => {
+              if (explicitCreates.length === 1) {
+                await page.waitForFunction((id) => {
+                  const heading = document.querySelector(
+                    `[data-employee-heading="${CSS.escape(id)}"]`,
+                  );
+                  return (
+                    window.__a6Observed?.pendingSidebarEmployee() === id &&
+                    heading?.getAttribute('data-active') === 'true'
+                  );
+                }, employeeInstanceId);
+              }
               // Deliver a directory refresh before the select reply, while
               // the prepared draft is still private to the selection.
               const title = '交接前的目录 ' + explicitCreates.length;

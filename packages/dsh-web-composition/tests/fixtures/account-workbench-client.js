@@ -126,7 +126,8 @@ window.__ModuleLoader__.load({
               ?.root.target.threadId,
             panels: !!ctx.get('allriceEmployeePanels'),
           }),
-          sidebarSnapshot: () => sidebar.getSnapshot(),
+          pendingSidebarEmployee: () =>
+            sidebar.getSnapshot()?.tree.pendingEmployeeAssignmentId,
           inspectSidebar(threadId, nativeId) {
             const { ids, byId } = ctx.sessions.list.getSnapshot();
             const item = byId[nativeId];

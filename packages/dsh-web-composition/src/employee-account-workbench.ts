@@ -623,14 +623,6 @@ export function bindEmployeeAccountWorkbench(
       // Conversation readiness can change without changing the sidebar.
       let publishedSidebar:
         ReturnType<typeof sidebarStatus.getSnapshot> | undefined;
-      type SidebarWorkspace = AccountWorkbenchDirectory['workspace'];
-      let sidebarWorkspace:
-        | {
-            source: SidebarWorkspace;
-            visible: SidebarWorkspace;
-            key: string;
-          }
-        | undefined;
       function publish() {
         if (
           document.documentElement.hasAttribute(
@@ -657,25 +649,7 @@ export function bindEmployeeAccountWorkbench(
               'data-allrice-opening-initial-thread',
             );
         }
-        const source = port.getDirectory()?.workspace;
-        if (source && sidebarWorkspace?.source !== source) {
-          // A private blank enters the directory before it becomes sidebar
-          // history. A full receipt can replace unchanged rows as well.
-          const visible = {
-            ...source,
-            sessions: source.sessions.filter((row) => !row.awaitingFirstPrompt),
-          };
-          const key = JSON.stringify(visible);
-          sidebarWorkspace = {
-            source,
-            key,
-            visible:
-              sidebarWorkspace?.key === key
-                ? sidebarWorkspace.visible
-                : visible,
-          };
-        }
-        const workspace = source && sidebarWorkspace?.visible;
+        const workspace = port.getDirectory()?.workspace;
         const sidebar = sidebarStatus.getSnapshot();
         const { nativeSessionIds } = sidebar;
         const creating = request?.signal.aborted
@@ -683,22 +657,14 @@ export function bindEmployeeAccountWorkbench(
           : request?.creating;
         const current = getSelected()?.root;
         const target = current?.target;
-        // While the current conversation stays visible, a new draft for the
-        // same employee need not repaint the sidebar before the intent is sent.
-        const pendingEmployeeAssignmentId =
-          creating &&
-          (creating.workspaceId !== target?.workspaceId ||
-            creating.employeeInstanceId !== target?.employeeInstanceId ||
-            native.layout.panelInfo.getSnapshot().activePanelId !== null)
-            ? creating.employeeInstanceId
-            : undefined;
-        const activeId = pendingEmployeeAssignmentId
+        const activeId = creating
           ? ''
           : expired?.threadId || target?.threadId || '';
         const activeEmployeeAssignmentId =
-          !pendingEmployeeAssignmentId && current && isUnpublished(current)
+          !creating && current && isUnpublished(current)
             ? current.target.employeeInstanceId
             : undefined;
+        const pendingEmployeeAssignmentId = creating?.employeeInstanceId;
         const activeNativeTarget =
           target?.threadId === activeId ? target : undefined;
         const previous = sidebarSnapshot;
@@ -711,16 +677,12 @@ export function bindEmployeeAccountWorkbench(
           previous &&
           publishedSidebar !== sidebar &&
           (previous.tree.sessions.length !== sessions.length ||
-            sessions.some((row, index) => {
-              const rendered = previous.tree.sessions[index];
-              return (
+            sessions.some(
+              (row, index) =>
+                previous.tree.sessions[index] !== row ||
                 previous.nativeSessionIds?.get(row.id) !==
-                  nativeSessionIds.get(row.id) ||
-                (rendered !== row &&
-                  (rendered?.id !== row.id ||
-                    JSON.stringify(rendered) !== JSON.stringify(row)))
-              );
-            }));
+                  nativeSessionIds.get(row.id),
+            ));
         publishedSidebar = sidebar;
         // Defer the warm selection highlight. Directory and authority changes
         // still publish any new sidebar data before the next paint.
@@ -736,7 +698,6 @@ export function bindEmployeeAccountWorkbench(
         ) {
           sidebarSnapshot = null;
           publishedSidebar = undefined;
-          sidebarWorkspace = undefined;
         } else if (
           !previous ||
           sidebarRowsChanged ||
@@ -813,17 +774,12 @@ export function bindEmployeeAccountWorkbench(
           create: boolean,
           keepMobileSidebarOpen?: () => boolean,
         ) {
-          const live = port.getDirectory()?.workspace;
-          if (
-            !live ||
-            sidebarWorkspace?.source !== live ||
-            sidebarWorkspace.visible !== workspace ||
-            !employeeChoice(live, employeeInstanceId)
-          )
+          if (!workspace || port.getDirectory()?.workspace !== workspace)
             return;
+          if (!employeeChoice(workspace, employeeInstanceId)) return;
           return select(
             {
-              workspaceId: live.workspaceId,
+              workspaceId: workspace.workspaceId,
               employeeInstanceId,
               threadId,
             },
