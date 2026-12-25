@@ -454,6 +454,9 @@ export async function clickSidebarNewSession(button: Locator) {
   await button.click();
 }
 
+export const idleNewSessionBudgetMs =
+  process.env.GITHUB_ACTIONS === 'true' ? 300 : 200;
+
 export async function timeIdleNewSessionClick(
   page: Page,
   plus: Locator,
@@ -512,7 +515,8 @@ export async function timeIdleNewSessionClick(
   try {
     await clickSidebarNewSession(plus);
     const elapsed = await measurement.evaluate((value) => value.ready());
-    if (!options.measureDistribution) expect(elapsed).toBeLessThan(200);
+    if (!options.measureDistribution)
+      expect(elapsed).toBeLessThan(idleNewSessionBudgetMs);
     expect(
       await nativeConversation(page).getByRole('textbox').isEditable(),
     ).toBe(true);

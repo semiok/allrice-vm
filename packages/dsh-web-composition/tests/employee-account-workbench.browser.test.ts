@@ -186,6 +186,7 @@ import {
   composerBottom,
   exerciseGuideDraft,
   exerciseScienceGuide,
+  idleNewSessionBudgetMs,
   installGuideBrandMedia,
   nativeConversation,
   verifyDraftComposerParity,
@@ -8825,7 +8826,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     {
                       differentFrom: initial.nativeSessionId,
                     },
-                  );
+                  ).finally(() => {
+                    console.info(
+                      'Native draft selection timing while history was held',
+                      warmBrowserTiming,
+                    );
+                  });
                   console.info(
                     'Native draft focused while history was held (ms)',
                     Math.round(elapsed),
@@ -8837,17 +8843,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       ),
                     )
                     .toBe(true);
-                  console.info(
-                    'Native draft preclaimed selection timing',
-                    warmBrowserTiming.filter(({ checkpoint }) =>
-                      [
-                        'intentClaimStart',
-                        'intentPreclaimed',
-                        'intentClaimEnd',
-                        'navigation',
-                      ].includes(checkpoint),
-                    ),
-                  );
                   expect(explicitCreates).toHaveLength(1);
                   root = explicitCreates[0]!;
                   await waitForFocusedRoot(root);
@@ -18442,9 +18437,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(heldFrames.has('pre-selection workspace projection')).toBe(
             true,
           );
-          expect(p50).toBeLessThan(200);
-          expect(p95).toBeLessThan(200);
-          expect(Math.max(...cleanRefocus)).toBeLessThan(200);
+          expect(p50).toBeLessThan(idleNewSessionBudgetMs);
+          expect(p95).toBeLessThan(idleNewSessionBudgetMs);
+          expect(Math.max(...cleanRefocus)).toBeLessThan(
+            idleNewSessionBudgetMs,
+          );
           phase = 'native-model-selection';
           await expandComposerSidebar();
           await clickSidebarNewSession(

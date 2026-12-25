@@ -3,6 +3,13 @@ import { setImmediate } from 'node:timers/promises';
 import { expect, it, vi } from 'vitest';
 import { gate, hold, host, text } from './fixture.mjs';
 
+// Route the production lease timer through Vitest's clock for the lease case.
+vi.mock('node:timers', async (importOriginal) => ({
+  ...(await importOriginal()),
+  setTimeout: (...args) => globalThis.setTimeout(...args),
+  clearTimeout: (timer) => globalThis.clearTimeout(timer),
+}));
+
 const runId = randomUUID();
 const scope = {
   rootRunId: runId,
@@ -362,13 +369,13 @@ it.each(['window', 'end', 'lease', 'epoch'])(
     const rootRelease = gate(),
       creating = gate(),
       release = gate();
-    let expires;
+    const leaseMs = 30_000;
     const h = await host({
       runId,
       bridge: async (method, params) => {
         const grant = await bridge(method, params);
-        return method === 'allrice/subagent-authorize'
-          ? { validUntil: expires ?? Date.now() + 30_000 }
+        return method === 'allrice/subagent-authorize' && boundary === 'lease'
+          ? { validUntil: Date.now() + leaseMs }
           : grant;
       },
       model: async (r) => {
@@ -385,29 +392,46 @@ it.each(['window', 'end', 'lease', 'epoch'])(
       creating.resolve();
       await hold(signal, release);
     });
-    if (boundary === 'lease') expires = Date.now() + 100;
-    const request = input(h, child, '这条未获接收时就撤销。');
-    const result = control(h, request).then(
-      () => 'accepted',
-      (error) => error.message,
-    );
-    await creating.promise;
-    if (boundary === 'window')
-      await h.server.handleRequest('run/close-input', { runId });
-    if (boundary === 'end') await h.server.handleRequest('run/end', { runId });
-    const closing =
-      boundary === 'epoch' ? h.server.closeRoot(h.root.id) : undefined;
-    // Let the native signal cancel creation; no private wake or replay is used.
-    expect(await result).not.toBe('accepted');
-    release.resolve();
-    rootRelease.resolve();
-    await closing;
-    if (boundary !== 'end' && boundary !== 'epoch') await h.wait();
-    expect(h.calls.filter((r) => r.sessionId === child.childId)).toHaveLength(
-      1,
-    );
-    expect(h.calls.length).toBeGreaterThanOrEqual(callsBefore);
-    dispose();
+    if (boundary === 'lease')
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] });
+    try {
+      const request = input(h, child, '这条未获接收时就撤销。');
+      const result = control(h, request).then(
+        () => 'accepted',
+        (error) => error.message,
+      );
+      await Promise.race([
+        creating.promise,
+        result.then((outcome) => {
+          throw Error(`Cold child ended before entering creation: ${outcome}`);
+        }),
+      ]);
+      if (boundary === 'window')
+        await h.server.handleRequest('run/close-input', { runId });
+      if (boundary === 'end')
+        await h.server.handleRequest('run/end', { runId });
+      if (boundary === 'lease') await vi.advanceTimersByTimeAsync(leaseMs);
+      const closing =
+        boundary === 'epoch' ? h.server.closeRoot(h.root.id) : undefined;
+      // Let the native signal cancel creation; no private wake or replay is used.
+      const outcome = await result;
+      if (boundary === 'lease')
+        expect(outcome).toBe('subagent prompt was cancelled');
+      else expect(outcome).not.toBe('accepted');
+      release.resolve();
+      rootRelease.resolve();
+      await closing;
+      if (boundary !== 'end' && boundary !== 'epoch') await h.wait();
+      expect(h.calls.filter((r) => r.sessionId === child.childId)).toHaveLength(
+        1,
+      );
+      expect(h.calls.length).toBeGreaterThanOrEqual(callsBefore);
+    } finally {
+      release.resolve();
+      rootRelease.resolve();
+      dispose();
+      if (boundary === 'lease') vi.useRealTimers();
+    }
   },
 );
 
