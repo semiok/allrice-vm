@@ -28,7 +28,7 @@ const fixture = vi.hoisted(() => ({
   accountKind: undefined,
   publish: undefined,
   frozenLogin: undefined,
-  loginSessionId: randomUUID(),
+  loginSessionId: '9f60f147-c09c-49da-8d5f-934bd7fc6c08',
   denialBatches: [],
 }));
 vi.mock('@allrice/contracts', async (original) => ({
