@@ -49,9 +49,10 @@ function redactSystemMessage(message) {
 /** The public adapter receives a request view after DSH middleware and resolved
  * adapter selection. Keep the native prepared route, log and retry ownership. */
 export default class McpModelRuntime extends LlmRuntime {
-  setMcpModelAuthorization(authorize, mcpToolInstalled) {
+  setMcpModelAuthorization(authorize, mcpToolInstalled, mcpJournal) {
     this.mcpModelAuthorization = authorize;
     this.mcpToolInstalled = mcpToolInstalled;
+    this.mcpJournal = mcpJournal;
   }
 
   registerAdapter(providers, adapter) {
@@ -101,30 +102,35 @@ export default class McpModelRuntime extends LlmRuntime {
       toolInstalled &&
       !request.purpose &&
       tools?.some(({ name }) => name === mcpWireTool);
-    const { metadata, connectionIds } = readStoredMcpMetadata(
+    const stored = readStoredMcpMetadata(
       history,
       mcpWireTool,
+      this.mcpJournal(request.sessionId),
+      legacyCatalogHeading,
     );
+    const { connectionIds, operationIds } = stored;
     const readAuthority = () =>
-      this.mcpModelAuthorization(request, connectionIds);
+      this.mcpModelAuthorization(request, connectionIds, operationIds);
     const authority =
-      toolInstalled && (exposesCatalog || connectionIds.length)
+      toolInstalled &&
+      (exposesCatalog || connectionIds.length || operationIds.length)
         ? await readAuthority()
-        : { catalog: '', tools: [] };
+        : { catalog: '', tools: [], results: [] };
     const catalog = exposesCatalog ? authority.catalog : '';
-    const { messages, disclosure } = projectStoredMcpMetadata(
-      history,
-      metadata,
-      authority.tools,
-    );
+    const { messages, disclosure, withheldOperation } =
+      projectStoredMcpMetadata(history, stored, authority);
     request.signal?.throwIfAborted();
     const priorSystem =
       request.system === undefined
         ? undefined
         : withoutStoredCatalog(request.system);
-    const system = catalog
-      ? [catalog, priorSystem].filter(Boolean).join('\n\n')
-      : priorSystem;
+    const receiptNotice = withheldOperation
+      ? 'Earlier application output was withheld. Preserve recorded outcomes and never repeat an operation whose effects are unknown.'
+      : '';
+    const system =
+      catalog || receiptNotice
+        ? [catalog, receiptNotice, priorSystem].filter(Boolean).join('\n\n')
+        : priorSystem;
     const redacted =
       messages.length !== request.messages.length ||
       messages.some((message, index) => message !== request.messages[index]);

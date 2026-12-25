@@ -36,6 +36,7 @@ import {
   type TenantManagementOptions,
 } from './tenant-management-scope.ts';
 import { connectorInputDigest } from './capabilities/connector-broker.ts';
+import { mcpEmployeeEligibility } from './mcp-employee-eligibility.ts';
 
 type Database = ReturnType<typeof postgres>;
 type Tx = postgres.TransactionSql;
@@ -235,6 +236,11 @@ export async function readManagedMcpModelTools(
 ) {
   if (!input.connectionIds.length || !mcpDeploymentConfigured()) return [];
   const scope = McpScopeSchema.parse(input.scope);
+  const [version] = await sql<
+    { manifest: unknown }[]
+  >`select manifest from allrice_employee_versions
+    where id=${input.employeeVersionId} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}`;
+  if (!version || mcpEmployeeEligibility(version.manifest).length) return [];
   const rows = await sql<
     {
       connection_id: string;

@@ -172,6 +172,7 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
         return {
           catalog: mcpCatalogInstructions(current, false),
           tools: current,
+          results: [],
         };
       }
       if (method === 'allrice/tool-call')

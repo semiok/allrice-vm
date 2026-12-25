@@ -12,6 +12,8 @@ import {
   UuidSchema,
   runtimeContractEqual,
   type ExecutionContext,
+  type FrozenMcpTool,
+  type McpScope,
   type RuntimeActionBinding,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
@@ -21,6 +23,7 @@ import {
   readManagedMcpModelTools,
 } from './mcp-connections.ts';
 import { managedMcpRunContext } from './mcp-managed-connections.ts';
+import { mcpDeploymentConfigured } from './mcp-installation.ts';
 import {
   assertEmployeeMcpAuthorization,
   createEmployeeMcpBindingStore,
@@ -138,6 +141,8 @@ async function mcpConnectionToolPins(
         scope,
         run.employee_id,
         run.employee_version_id,
+        undefined,
+        connectionId,
       )
     : frozen.mcpTools;
   return pins.filter((tool) => tool.connectionId === connectionId);
@@ -169,6 +174,46 @@ export async function readMcpModelConnectionTools(
     },
     database,
   );
+}
+
+/** Join native result IDs to their immutable execution pins before display. */
+export async function readMcpModelOperationIds(
+  input: {
+    scope: McpScope;
+    employeeAssignmentId: string;
+    employeeVersionId: string;
+    sessionId: string;
+    operationIds: string[];
+  },
+  sql: Database = getDatabase(),
+) {
+  if (!input.operationIds.length || !mcpDeploymentConfigured()) return [];
+  const { scope, sessionId, employeeAssignmentId, employeeVersionId } = input;
+  const rows = await sql<{ operation_id: string; tool: FrozenMcpTool }[]>`
+    select i.operation_id,i.payload->'tool' as tool
+    from allrice_mcp_execution_inputs i
+    join allrice_mcp_execution_attempts a on a.operation_id=i.operation_id and a.result is not null
+    join allrice_employee_runs e on e.run_id=i.run_id and e.owner_id=i.owner_id
+      and e.organization_id=i.organization_id and e.workspace_id=i.workspace_id
+      and e.session_id=${sessionId} and e.employee_assignment_id=${employeeAssignmentId}
+      and e.employee_version_id=${employeeVersionId}
+    where i.operation_id=any(${input.operationIds}::uuid[]) and i.owner_id=${scope.actorId}
+      and i.organization_id=${scope.organizationId} and i.workspace_id=${scope.workspaceId}
+    order by i.operation_id`;
+  const approved = new Set(
+    await readAuthorizedMcpToolCatalog(
+      {
+        scope,
+        employeeAssignmentId,
+        employeeVersionId,
+        frozenTools: rows.map(({ tool }) => tool),
+      },
+      sql,
+    ),
+  );
+  return rows
+    .filter(({ tool }) => approved.has(tool))
+    .map(({ operation_id }) => operation_id);
 }
 
 /** Shared selection for exact metadata reads and execution. */

@@ -7,6 +7,7 @@ import { createMcpExecutionFixture } from './mcp-execution.fixture.ts';
 import {
   describeMcpRuntimeTool,
   readMcpModelConnectionTools,
+  readMcpModelOperationIds,
 } from './mcp-execution.ts';
 import * as McpConnections from './mcp-connections.ts';
 import {
@@ -306,6 +307,43 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', enabled);
       await reader.end({ timeout: 5 });
     }
+  });
+
+  it('rechecks the immutable result grant before disclosing an older native MCP result', async () => {
+    const f = await fixture();
+    const operation = await f.create('retained-result');
+    await f.decide(operation);
+    const result = await f.execute(operation);
+    expect(result.status).toBe('succeeded');
+    const input = {
+      scope: {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+        actorId: f.user,
+      },
+      employeeAssignmentId: f.assignment,
+      employeeVersionId: f.version,
+      sessionId: f.session,
+      operationIds: [result.operationId],
+    };
+    expect(await readMcpModelOperationIds(input, db)).toEqual([
+      result.operationId,
+    ]);
+    expect(
+      await readMcpModelOperationIds({ ...input, sessionId: randomUUID() }, db),
+    ).toEqual([]);
+    await f.employeeBindings.bind(f.context, {
+      workspaceId: f.workspace,
+      connectionId: f.connection.id,
+      employeeId: f.employee,
+      employeeVersionId: f.version,
+      expectedRevision: f.employeeGrant.revision,
+      enabled: false,
+    });
+    expect(await readMcpModelOperationIds(input, db)).toEqual([]);
+    const [saved] =
+      await db`select result from allrice_mcp_execution_attempts where operation_id=${result.operationId}`;
+    expect(saved!.result.evidence.output).toBe(result.output);
   });
 
   it('describes exactly one frozen tool without creating an operation or calling the remote service', async () => {

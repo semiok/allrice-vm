@@ -148,6 +148,7 @@ export {
   createMcpRuntimeOperation,
   describeMcpRuntimeTool,
   readMcpModelConnectionTools,
+  readMcpModelOperationIds,
   createMcpOperationLedger,
 } from './mcp-execution.ts';
 export {

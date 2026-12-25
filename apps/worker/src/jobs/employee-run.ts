@@ -49,6 +49,7 @@ import {
   mcpExecutionEnabled,
   readAuthorizedMcpToolCatalog,
   readManagedMcpModelTools,
+  readMcpModelOperationIds,
   prepareEmployeeContentContext,
   readBrandMediaConversationHistory,
   prepareRunMemoryContext,
@@ -665,6 +666,7 @@ export async function executeEmployeeRun({
     },
     employeeAssignmentId: input.employeeAssignmentId,
     employeeVersionId: input.employeeVersionId,
+    sessionId: input.sessionId,
     frozenTools: frozenMcpTools,
   };
   const hasMcpAdapter =
@@ -1634,6 +1636,13 @@ export async function executeEmployeeRun({
                   ? readManagedMcpModelTools({
                       ...mcpCatalogInput,
                       connectionIds,
+                    })
+                  : Promise.resolve([]),
+              readMcpModelOperationIds: (operationIds) =>
+                mcpExecutionEnabled()
+                  ? readMcpModelOperationIds({
+                      ...mcpCatalogInput,
+                      operationIds,
                     })
                   : Promise.resolve([]),
             }

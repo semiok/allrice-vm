@@ -552,12 +552,21 @@ export class DshHarnessAdapter implements HarnessAdapter {
       }
       if (method === 'allrice/mcp-model-catalog') {
         assertCurrentRun();
+        if (!authorizeRun) throw Error('DSH_RUN_SESSION_DENIED');
+        await authorizeRun();
+        assertCurrentRun();
         const connectionIds = UuidSchema.array()
           .max(128)
           .parse(params.connectionIds ?? []);
+        const operationIds = UuidSchema.array()
+          .max(128)
+          .parse(params.operationIds ?? []);
         const currentCatalog = await input.readMcpModelCatalog?.();
         const managed = connectionIds.length
           ? await input.readManagedMcpModelTools?.(connectionIds)
+          : undefined;
+        const results = operationIds.length
+          ? await input.readMcpModelOperationIds?.(operationIds)
           : undefined;
         assertCurrentRun();
         return {
@@ -574,6 +583,7 @@ export class DshHarnessAdapter implements HarnessAdapter {
               risk,
             }),
           ),
+          results: results ?? [],
         };
       }
       if (method === 'allrice/personal-skill-check') {

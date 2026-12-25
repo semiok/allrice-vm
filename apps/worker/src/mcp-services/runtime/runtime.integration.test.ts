@@ -718,12 +718,35 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
         vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
         vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
-        vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,feishu');
+        vi.stubEnv(
+          'ALLRICE_INSTALLATION_CAPABILITIES',
+          'cloudMcp,feishu,composio',
+        );
+        vi.stubEnv('ALLRICE_COMPOSIO_API_KEY', configuration.hosted.apiKey);
+        vi.stubEnv(
+          'ALLRICE_COMPOSIO_ENTITY_SECRET',
+          configuration.hosted.entitySecret,
+        );
+        vi.stubEnv(
+          'ALLRICE_COMPOSIO_AUTH_CONFIG_GMAIL',
+          configuration.hosted.apps.gmail,
+        );
         vi.stubEnv(
           'ALLRICE_MCP_CREDENTIALS_KEY',
           configuration.feishu.credentialsKey,
         );
         try {
+          expect(
+            await readMcpRuntimeDisclosure(f.db, f.person, sources),
+          ).toEqual(new Set(sources.map(mcpDisclosureKey)));
+          vi.stubEnv(
+            'ALLRICE_COMPOSIO_AUTH_CONFIG_GMAIL',
+            'fixture-gmail-rotated',
+          );
+          expect(
+            await readMcpRuntimeDisclosure(f.db, f.person, sources),
+          ).toEqual(new Set([mcpDisclosureKey(documentSource)]));
+          vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,feishu');
           expect(
             await readMcpRuntimeDisclosure(f.db, f.person, sources),
           ).toEqual(new Set([mcpDisclosureKey(documentSource)]));

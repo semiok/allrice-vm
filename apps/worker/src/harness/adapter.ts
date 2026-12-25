@@ -98,6 +98,7 @@ export interface HarnessExecutionInput {
   readManagedMcpModelTools?: (
     connectionIds: string[],
   ) => Promise<EmployeeKernelRequest['mcpToolCatalog']>;
+  readMcpModelOperationIds?: (operationIds: string[]) => Promise<string[]>;
   /** Current platform rollout switch, shared with Web through PostgreSQL. */
   nativeQuestionMode?: 'legacy' | 'timed';
   /** Owner preference frozen when this Run was enqueued. */
