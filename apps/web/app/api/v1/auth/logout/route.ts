@@ -35,7 +35,7 @@ export async function POST(request: Request) {
       return authenticationRequiredProblem();
   }
   const cookieStore = await cookies();
-  const token = cookieStore.get(sessionCookieName)?.value;
+  const token = cookieStore.get(sessionCookieName())?.value;
   const revoked = token && (await revokeSession(token));
   const headers = revoked
     ? { [revokedLoginSessionHeader]: revoked }
@@ -43,12 +43,12 @@ export async function POST(request: Request) {
   // A late response from the old workbench must leave a replacement login alone.
   if (expectedSession !== null)
     return new Response(null, { status: 204, headers });
-  cookieStore.set(sessionCookieName, '', {
-    ...sessionCookieOptions,
+  cookieStore.set(sessionCookieName(), '', {
+    ...sessionCookieOptions(),
     expires: new Date(0),
   });
   cookieStore.set(browserLoginReceiptCookie, '', {
-    ...sessionCookieOptions,
+    ...sessionCookieOptions(),
     httpOnly: false,
     expires: new Date(0),
   });

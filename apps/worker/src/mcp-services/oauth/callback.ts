@@ -20,6 +20,7 @@ import {
   mcpOAuthStateHash,
   McpServiceError,
   mcpServiceScope,
+  mcpServicesDeploymentConfiguration,
   monotonicPortalDeadline,
   publishMcpOAuthConnection,
   readMcpHostedCleanup,
@@ -59,6 +60,7 @@ export function createMcpServicesOAuth(
 
   async function feishuApp(context: RequestContext) {
     const scope = mcpServiceScope(context);
+    if (!config.feishu.credentialsKey) return null;
     return resolveOrganizationFeishuApp(
       await readOrganizationFeishuSettings(db(), scope.organizationId),
       config.feishu,
@@ -545,24 +547,7 @@ export function createMcpServicesOAuth(
 }
 
 export function mcpServicesConfiguration() {
-  return {
-    callbackOrigin: process.env.ALLRICE_MCP_OAUTH_CALLBACK_ORIGIN,
-    feishu: {
-      appId: process.env.ALLRICE_FEISHU_APP_ID,
-      secret: process.env.ALLRICE_FEISHU_APP_SECRET,
-      credentialsKey: process.env.ALLRICE_MCP_CREDENTIALS_KEY,
-    },
-    hosted: {
-      apiKey: process.env.ALLRICE_COMPOSIO_API_KEY,
-      entitySecret: process.env.ALLRICE_COMPOSIO_ENTITY_SECRET,
-      apps: {
-        notion: process.env.ALLRICE_COMPOSIO_AUTH_CONFIG_NOTION,
-        github: process.env.ALLRICE_COMPOSIO_AUTH_CONFIG_GITHUB,
-        linear: process.env.ALLRICE_COMPOSIO_AUTH_CONFIG_LINEAR,
-        gmail: process.env.ALLRICE_COMPOSIO_AUTH_CONFIG_GMAIL,
-      },
-    },
-  };
+  return mcpServicesDeploymentConfiguration();
 }
 
 export function isMcpOAuthOrigin(value: string) {

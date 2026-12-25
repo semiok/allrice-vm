@@ -187,6 +187,7 @@ const configuration = z
         accountLaunch: z
           .strictObject({
             artifactRoot: absolute,
+            industryArtifactRoot: absolute.optional(),
             probeSha256: bareHash,
             workTemplate: z.strictObject({
               path: absolute,
@@ -226,13 +227,14 @@ const configuration = z
         root: absolute,
         keyRoot: absolute,
         capacityGiB: positive,
+        platform: z.enum(['macos', 'linux-luks-xfs']).optional(),
         preprovision: z
           .discriminatedUnion('enabled', [
             z.object({ enabled: z.literal(false) }).strict(),
             z
               .object({
                 enabled: z.literal(true),
-                platform: z.literal('macos'),
+                platform: z.enum(['macos', 'linux-luks-xfs']),
                 minimumFreeBytes: positive,
                 reserveBytes: positive,
                 targetReadyDisks: z.number().int().min(1).max(3).optional(),

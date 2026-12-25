@@ -82,13 +82,24 @@ qa_task_unlock() {
   exec 8>&- 7>&-
 }
 
-# lock_held <file>: exit 0 when someone holds the lock on <file>, 1 when it is free.
-lock_held() {
-  "$M1_PY" -c 'import fcntl,sys
-f=open(sys.argv[1],"a")
-try: fcntl.flock(f,fcntl.LOCK_EX|fcntl.LOCK_NB)
-except BlockingIOError: sys.exit(0)
+# probe_lock <file>: 0 held, 1 free, 2 unknown. A failed open or probe is
+# never evidence that the current holder has released the inode.
+probe_lock() {
+  "$M1_PY" -c 'import fcntl,os,stat,sys
+try:
+    fd=os.open(sys.argv[1],os.O_RDWR|os.O_CREAT|os.O_NOFOLLOW,0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode): sys.exit(2)
+    try: fcntl.flock(fd,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    except BlockingIOError: sys.exit(0)
+except OSError: sys.exit(2)
 sys.exit(1)' "$1"
+}
+
+# Legacy callers use a binary guard. An unreadable lock is unavailable.
+lock_held() {
+  local state=0
+  probe_lock "$1" || state=$?
+  [ "$state" != 1 ]
 }
 
 # job_state <label> [plist cwd]: prints "running <pid>", "loaded" or "gone".

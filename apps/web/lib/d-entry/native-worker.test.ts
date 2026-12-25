@@ -25,7 +25,7 @@ const ports = vi.hoisted(() => ({
 }));
 vi.mock('../identity/session', () => ({
   requireRequestContext: ports.context,
-  sessionCookieName: 'allrice_session',
+  sessionCookieName: () => 'allrice_session',
 }));
 vi.mock('next/headers', () => ({
   cookies: async () => ({

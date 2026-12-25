@@ -1,4 +1,6 @@
 'use client';
+
+import { platformAdminLoginPath } from '@allrice/contracts/deployment';
 import { AdminButton } from '../../components/admin/admin-ui';
 
 import { useCallback, useEffect, useState } from 'react';
@@ -127,7 +129,9 @@ export function GovernanceUsageSummary({
 
 async function readJson<T>(response: Response): Promise<T> {
   if (response.status === 401) {
-    window.location.assign('/login?next=/runtime-console?view=governance');
+    window.location.assign(
+      platformAdminLoginPath('/runtime-console?view=governance'),
+    );
     throw new Error('登录状态已失效');
   }
   const body = (await response.json().catch(() => null)) as

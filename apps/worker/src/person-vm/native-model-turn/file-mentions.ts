@@ -45,9 +45,10 @@ import { createLinkedAbortSignal } from '@allrice/person-vm';
 import {
   builtInEmployeeHosts,
   configuredPortalEntries,
+  deploymentPortal,
   legacyEmployeeHosts,
   loopbackHosts,
-} from '../../../../web/server/portal-hosts.mjs';
+} from '@allrice/contracts/portal-hosts';
 import { maximumDocumentBytes, parseDocument } from '../../document-reader.js';
 import { HandlerError } from '../../errors.js';
 import {
@@ -171,15 +172,18 @@ export function createProductionFileMentionContext(
   ),
   builtin = createApplicationBuiltinModuleAuthority('worker'),
 ) {
+  const portal = deploymentPortal();
   const trustedOrigins = new Set(
-    [
-      ...builtInEmployeeHosts,
-      'allricevm.bplabs.xyz',
-      ...Object.values(legacyEmployeeHosts).flat(),
-      ...configuredPortalEntries('ALLRICE_EMPLOYEE_PORTAL_HOSTS').map(
-        ({ authority }) => authority,
-      ),
-    ].map((authority) => 'https://' + authority),
+    portal
+      ? [portal.employeeOrigin]
+      : [
+          ...builtInEmployeeHosts,
+          'allricevm.bplabs.xyz',
+          ...Object.values(legacyEmployeeHosts).flat(),
+          ...configuredPortalEntries('ALLRICE_EMPLOYEE_PORTAL_HOSTS').map(
+            ({ authority }) => authority,
+          ),
+        ].map((authority) => 'https://' + authority),
   );
   const localPort = Number(process.env.ALLRICE_WEB_PORT ?? 3000);
   if (Number.isInteger(localPort) && localPort > 0 && localPort < 65536)

@@ -14,6 +14,7 @@ import {
 } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, relative } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { DSH_INSTALLED_DISTRIBUTION } from '@allrice/contracts';
 import {
   measureDshNativeArtifact,
@@ -59,6 +60,22 @@ const v2 = (
   root: string,
   observe?: Parameters<typeof measureDshNativeArtifact>[1],
 ) => measureDshNativeArtifact(root, observe, { schemaVersion: 2 });
+it('measures the v2 release closure from the real Worker checkout', async () => {
+  const root = fileURLToPath(new URL('../../../../', import.meta.url));
+  const manifest = await v2(root);
+  expect(manifest.content.schemaVersion).toBe(2);
+  expect(manifest.content.imports).toContainEqual(
+    expect.objectContaining({
+      importer: 'apps/worker/dsh/allrice-mcp-model-history.mjs',
+      specifier: '@allrice/contracts/native-runtime',
+    }),
+  );
+  expect(manifest.content.contractsRuntime?.files).toContainEqual(
+    expect.objectContaining({
+      path: 'dist/runtime-v2/bridge-canonical-json.js',
+    }),
+  );
+}, 60_000);
 const metadataModules = [
   'dsh-app-boot',
   'dsh-agent',

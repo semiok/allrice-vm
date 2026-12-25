@@ -7,7 +7,7 @@ import {
 import {
   PersonVmError,
   sameVmBinding,
-  type ApfsPersonVmDisk,
+  type PersonVmStorageProvider,
   type PersonVmBinding,
   type PersonVmEgressReceipt,
   type PostgresPersonVmStore,
@@ -56,7 +56,10 @@ export function accountGatewayReceipt(
  * attach, stop command or durable lease is needed to publish the crash. */
 export function createAccountCrashRecovery(input: {
   store: Pick<PostgresPersonVmStore, 'withRunningGatewayFence'>;
-  disk: Pick<ApfsPersonVmDisk, 'inspectMount' | 'verifyDeletionDetached'>;
+  disk: Pick<
+    PersonVmStorageProvider['runtime'],
+    'inspectMount' | 'verifyDeletionDetached'
+  >;
   diskRoot: string;
   nativeBinary: string;
   listenAddress: string | undefined;

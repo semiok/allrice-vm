@@ -18,7 +18,11 @@ const loginErrorIndex: Record<string, number> = {
 function loginErrors(entry: { adminHost: string; employeeHost: string }) {
   return [
     loginUnavailable,
-    `此账号无法登录这个入口。管理员请从 ${entry.adminHost} 登录；员工请从 ${entry.employeeHost} 登录。`,
+    entry.adminHost && entry.employeeHost
+      ? entry.adminHost === entry.employeeHost
+        ? '此账号无法登录这个入口。管理员请从 /login?view=admin 登录；员工请从 /login 登录。'
+        : `此账号无法登录这个入口。管理员请从 ${entry.adminHost} 登录；员工请从 ${entry.employeeHost} 登录。`
+      : '此账号无法登录这个入口。',
     '账号或密码不对，请检查后重新输入。',
     '尝试次数太多，请稍后再试。',
   ];

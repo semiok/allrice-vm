@@ -13,6 +13,7 @@ import {
   completeCodexAuthorization,
   publishCodexAuthorizationChallenge,
   recordCodexProviderStatus,
+  releaseUnstartedCodexAuthorization,
 } from '@allrice/database';
 
 import { DSH_DISTRIBUTION_CURRENT_VERSION } from './harness/dsh-distribution.js';
@@ -213,7 +214,11 @@ async function runDeviceAuthorization(input: {
   flow: ProviderAuthorizationFlow;
   executionRoot: string;
   signal: AbortSignal;
+  admissionOpen: () => boolean;
 }) {
+  const release = () =>
+    releaseUnstartedCodexAuthorization(input.flow.id, input.workerId);
+  if (input.signal.aborted || !input.admissionOpen()) return release();
   const slot = input.flow.subscriptionSlot ?? 1;
   const root = resolve(
     input.executionRoot,
@@ -234,6 +239,7 @@ async function runDeviceAuthorization(input: {
     return;
   }
   return withDshClient(client, async () => {
+    if (input.signal.aborted || !input.admissionOpen()) return release();
     let challengePublished = false;
     const unsubscribe = client.subscribe((notification) => {
       if (challengePublished) return;
@@ -314,6 +320,7 @@ export class CodexAuthorizationBroker {
   private active: Promise<void> | null = null;
   private abortController: AbortController | null = null;
   private closeFailure: DshClientCleanupError | null = null;
+  private closing = false;
 
   constructor(
     private readonly workerId: string,
@@ -324,9 +331,10 @@ export class CodexAuthorizationBroker {
     return this.closeFailure !== null;
   }
 
-  tick() {
+  tick(admissionOpen: () => boolean) {
     if (this.closeFailure) return Promise.reject(this.closeFailure);
     if (this.active) return this.active;
+    if (this.closing || !admissionOpen()) return Promise.resolve();
     this.abortController = new AbortController();
     this.active = claimCodexAuthorizationFlow(this.workerId)
       .then((flow) =>
@@ -336,6 +344,7 @@ export class CodexAuthorizationBroker {
               flow,
               executionRoot: this.executionRoot,
               signal: this.abortController!.signal,
+              admissionOpen,
             })
           : undefined,
       )
@@ -357,6 +366,7 @@ export class CodexAuthorizationBroker {
   }
 
   async close() {
+    this.closing = true;
     this.abortController?.abort();
     await this.active;
     if (this.closeFailure) throw this.closeFailure;

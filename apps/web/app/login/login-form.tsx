@@ -8,7 +8,7 @@ import {
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { loginLandingSessionParam, UuidSchema } from '@allrice/contracts';
 import {
-  accountDraftStorageLayout,
+  loginDraftStorageLayout,
   clearLoginDraftHandoffs,
 } from '../../lib/d-entry/account-draft-handoff';
 import {
@@ -25,7 +25,10 @@ import {
 } from '../../lib/d-entry/auth-revocation-boundary';
 import { loginDestination } from '../../lib/portal/login-destination';
 import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
-import type { LoginFormElementWithFallback } from './login-fallback-script';
+import type {
+  LoginFallbackEntryConfig,
+  LoginFormElementWithFallback,
+} from './login-fallback-script';
 import {
   accountDisabledLoginFailureIndex,
   accountDisabledLoginMessage,
@@ -36,16 +39,18 @@ import {
   loginUnavailable,
 } from './login-failure';
 
-/** Without `entry` the form acts as an employee entry of the shared deployment. */
 export function LoginForm(props: {
   bootstrap?: { username: string; homePath: string };
-  entry?: { employee: boolean; employeeHost: string; adminHost: string };
+  entry?: LoginFallbackEntryConfig;
 }) {
   const entry = props.entry ?? {
     employee: true,
-    employeeHost: 'allrice.bplabs.xyz',
-    adminHost: 'allrice-admin.bplabs.xyz',
+    employeeHost: '',
+    adminHost: '',
   };
+  const loginPath = entry.adminView
+    ? authLoginPath + '?view=admin'
+    : authLoginPath;
   const formRef = useRef<LoginFormElementWithFallback | null>(null);
   const ownRevokedLogins = useRef(new Set<string>());
   const [showPassword, setShowPassword] = useState(false);
@@ -133,7 +138,7 @@ export function LoginForm(props: {
     const data = new FormData(event.currentTarget);
     try {
       const account = String(data.get('username') ?? '').trim();
-      const response = await fetch(authLoginPath, {
+      const response = await fetch(loginPath, {
         method: 'POST',
         headers: { 'content-type': 'application/json' },
         body: JSON.stringify({
@@ -208,7 +213,7 @@ export function LoginForm(props: {
       data-allrice-login-form=""
       data-lf-copy={loginFallbackCopy(entry)}
       data-lf-nav={portalNavigationPatterns}
-      data-lf-storage={accountDraftStorageLayout}
+      data-lf-storage={loginDraftStorageLayout(loginPath)}
       suppressHydrationWarning
     >
       {disabledToast && (
@@ -219,7 +224,7 @@ export function LoginForm(props: {
         />
       )}
       <label>
-        {props.bootstrap?.homePath === '/runtime-console'
+        {entry.adminView || props.bootstrap?.homePath === '/runtime-console'
           ? '管理员账号'
           : '账号'}
         <input

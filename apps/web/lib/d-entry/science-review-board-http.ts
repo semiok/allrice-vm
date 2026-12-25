@@ -721,7 +721,7 @@ export function createScienceReviewBoardHandlers(
           undefined,
           true,
         );
-        const token = (await cookies()).get(sessionCookieName)?.value;
+        const token = (await cookies()).get(sessionCookieName())?.value;
         if (!token || !context?.sessionId || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
         assertExpectedLoginAndOrgHeaders(request, context);

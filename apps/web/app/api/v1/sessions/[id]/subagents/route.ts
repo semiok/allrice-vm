@@ -54,7 +54,7 @@ export async function GET(
         .parse(Object.fromEntries(new URL(request.url).searchParams));
     const { id } = await route.params;
     await authorizeSessionOwner(context, workspaceId, id);
-    const token = (await cookies()).get(sessionCookieName)?.value;
+    const token = (await cookies()).get(sessionCookieName())?.value;
     if (!token) throw new DataAccessError('authentication_required');
     if (follow) {
       const response = await requestNativeSubagentFollow({

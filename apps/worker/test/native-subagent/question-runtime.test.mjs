@@ -457,10 +457,22 @@ it('child keeps DELEGATED_CALLER and needsLogin, then native send_message brings
   const runId = randomUUID(),
     connectionId = randomUUID(),
     requestId = randomUUID();
+  const connection = {
+    id: connectionId,
+    name: 'Fixture app',
+    endpoint: 'https://app.example.test/mcp',
+  };
   const login = {
     needsLogin: true,
     requestId,
-    connection: { id: connectionId },
+    connection: {
+      ...connection,
+      enabled: true,
+      disconnected: false,
+      discoveryState: 'failed',
+      discoveryCode: 'MCP_AUTH_REQUIRED',
+      tools: [],
+    },
     loginPath: '/connect/actual',
   };
   let roots = 0,
@@ -472,6 +484,21 @@ it('child keeps DELEGATED_CALLER and needsLogin, then native send_message brings
     nativeTools: ['cloud.mcp.call'],
     bridge: async (method, p) => {
       if (method === 'allrice/run-authorize') return { allowed: true };
+      if (method === 'allrice/mcp-model-catalog') {
+        expect(p).toMatchObject({
+          runId,
+          nativeSessionId: childId,
+          connectionIds: [connectionId],
+          operationIds: [],
+        });
+        return {
+          validUntil: Date.now() + 10_000,
+          catalog: '',
+          tools: [],
+          connections: [connection],
+          results: [],
+        };
+      }
       expect(method).toBe('allrice/tool-call');
       expect(p).toMatchObject({
         name: 'cloud.mcp.call',
@@ -505,13 +532,13 @@ it('child keeps DELEGATED_CALLER and needsLogin, then native send_message brings
           }),
         ).rejects.toMatchObject({ code: 'DELEGATED_CALLER' });
         return tool('cloud_mcp_call', {
+          action: 'status',
           connectionId,
-          tool: 'read',
-          arguments: {},
         });
       }
       if (children === 3) {
         expect(JSON.stringify(r.messages)).toContain('needsLogin');
+        expect(JSON.stringify(r.messages)).toContain(login.loginPath);
         expect(JSON.stringify(r.messages)).not.toContain(
           'connection_wait_session_missing',
         );

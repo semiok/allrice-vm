@@ -1149,6 +1149,68 @@ suite('4.2.5 PR-2B science review board PostgreSQL integration', () => {
     expect(replayed.idempotentReplay).toBe(true);
     expect(replayed.annotation.id).toBe(fixedRectId);
 
+    const priorProfile = process.env.ALLRICE_DEPLOYMENT_PROFILE;
+    const priorCaps = process.env.ALLRICE_INSTALLATION_CAPABILITIES;
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+    try {
+      const scope = {
+        workspaceId: labA.workspaceId,
+        employeeInstanceId: empA.employeeInstanceId,
+      };
+      const blocked = { code: 'pack_not_enabled' };
+      await expect(
+        listScienceBundles(
+          labA.context,
+          empA.employeeInstanceId,
+          {
+            workspaceId: labA.workspaceId,
+            threadId: empA.threadId,
+          },
+          fixture.db,
+        ),
+      ).rejects.toMatchObject(blocked);
+      await expect(
+        readScienceBundleSeries(
+          labA.context,
+          empA.employeeInstanceId,
+          seriesId,
+          { workspaceId: labA.workspaceId, versionId: v1.versionId },
+          fixture.db,
+        ),
+      ).rejects.toMatchObject(blocked);
+      await expect(
+        reauthorizeScienceBoard(
+          labA.context,
+          scope,
+          new AbortController().signal,
+          fixture.db,
+        ),
+      ).rejects.toMatchObject(blocked);
+      const annotationId = randomUUID();
+      await expect(
+        addScienceBundleAnnotation(
+          labA.context,
+          empA.employeeInstanceId,
+          v1.versionId,
+          {
+            workspaceId: labA.workspaceId,
+            checksum: v1.checksum,
+            anchor: anchors[0]!,
+            body: 'Disallowed while the installation omits the pack',
+            annotationId,
+          },
+          fixture.db,
+        ),
+      ).rejects.toMatchObject(blocked);
+      expect(
+        await fixture.db`select id from allrice_artifact_feedback where id=${annotationId}`,
+      ).toEqual([]);
+    } finally {
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', priorCaps);
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', priorProfile);
+    }
+
     // Empty axisLabel: "" normalizes to undefined and replays idempotently without 409 conflict (P2-4)
     const emptyAxisAnnotId = randomUUID().toLowerCase();
     const savedEmptyAxis = await addScienceBundleAnnotation(

@@ -58,7 +58,6 @@ import { dshHostCapabilityInstructions } from './tool-bridge.js';
 import {
   selectDshNativeTools,
   supportsMcpSchemaLookup,
-  mcpCatalogInstructions,
 } from './native-tools.js';
 
 export interface DshRuntime {
@@ -79,6 +78,7 @@ export interface DshRuntime {
   model: string;
   reasoningEffort: string;
   nativeTools: string[];
+  deferredMcpSchemas?: boolean;
   bootstrapCoverage?: boolean;
   startedAt: string;
   lastActivityAt: string;
@@ -881,25 +881,12 @@ export class DshRuntimePool {
       nativeIdentity?.args[0],
     );
     const deferredMcpSchemas =
-      !!input.input.kernel.mcpToolCatalog?.length &&
       nativeTools.includes('cloud.mcp.call') &&
       (await supportsMcpSchemaLookup(nativeIdentity?.args[0]));
-    const systemInstructions = [
-      input.systemInstructions,
-      mcpCatalogInstructions(
-        input.input.kernel.mcpToolCatalog,
-        deferredMcpSchemas,
-      ),
-    ]
-      .filter(Boolean)
-      .join('\n\n');
+    const systemInstructions = input.systemInstructions;
     const rootSystemInstructions = input.input.kernel.rootSystemInstructions
       ? [
           input.input.kernel.rootSystemInstructions,
-          mcpCatalogInstructions(
-            input.input.kernel.mcpToolCatalog,
-            deferredMcpSchemas,
-          ),
           dshHostCapabilityInstructions(input.input.tools),
         ]
           .filter(Boolean)
@@ -1134,6 +1121,9 @@ export class DshRuntimePool {
       ...(input.input.contentGuard?.brandMedia
         ? { ALLRICE_BRAND_MEDIA_AUTHORITY: '1' }
         : {}),
+      ...(nativeTools.includes('cloud.mcp.call')
+        ? { ALLRICE_MCP_MODEL_HTTP: '1' }
+        : {}),
       ...(input.input.progress &&
       input.input.executionEnvironment.ALLRICE_MAINTENANCE_OUTPUT_TOKENS
         ? {
@@ -1205,6 +1195,7 @@ export class DshRuntimePool {
           model: input.snapshot.model,
           reasoningEffort: input.snapshot.reasoningEffort,
           nativeTools,
+          deferredMcpSchemas,
           startedAt,
           lastActivityAt: startedAt,
         };
@@ -1248,6 +1239,9 @@ export class DshRuntimePool {
         expectedVersion:
           nativeIdentity?.version ?? DSH_DISTRIBUTION_CURRENT_VERSION,
         requireRunAdmission: !!input.input.executionEnvironment.ALLRICE_RUN_ID,
+        requireMcpModelProjection:
+          !!input.input.executionEnvironment.ALLRICE_RUN_ID &&
+          (!!nativeIdentity || !!input.input.readMcpModelCatalog),
         rootSystemInstructions,
         documentMemory: input.input.documentMemory === true,
         employeeDocumentsSchemaVersion,

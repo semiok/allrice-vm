@@ -351,6 +351,22 @@ it('mounts the production native registration and carries committed parallel cal
       tools: [projectToolSchema(definition!, true)],
     });
     expect(offered?.map((pin) => wire.pin.parse(pin))).toEqual([pin]);
+    const compaction = {
+      ...outbound,
+      purpose: 'compaction' as const,
+      tools: [projectToolSchema(definition!, true)],
+      toolHistory: {
+        tools: [projectToolSchema(definition!, true)],
+        updates: [],
+      },
+    };
+    const auxiliary = await mcp.prepareModel(compaction, signal);
+    const projectedCompaction = auxiliary!.project(compaction);
+    expect(projectedCompaction.messages).toEqual(outbound.messages);
+    expect(projectedCompaction.tools).toEqual([]);
+    expect(projectedCompaction.toolHistory).toBeUndefined();
+    expect(auxiliary!.offered(projectedCompaction)).toEqual([]);
+    expect(auxiliary!.sources(projectedCompaction)).toEqual([pin]);
     await batch(3, [
       { id: 'load-write', name: loader, args: { tools: ['send_email'] } },
     ]);

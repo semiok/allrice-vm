@@ -308,7 +308,7 @@ export async function employeeBrandMediaAi(
     requirePublishedBrandMedia();
     const token = new NextRequest(request.url, {
       headers: request.headers,
-    }).cookies.get(sessionCookieName)?.value;
+    }).cookies.get(sessionCookieName())?.value;
     if (!token) throw new DataAccessError('authentication_required');
     const ticket = BrandMediaAiTicketSchema.parse({
       identity: access.identity,
@@ -492,7 +492,7 @@ async function bootstrapEmployeeBrandMedia(
     );
     const token = new NextRequest(request.url, {
       headers: request.headers,
-    }).cookies.get(sessionCookieName)?.value;
+    }).cookies.get(sessionCookieName())?.value;
     if (
       !context ||
       !context.sessionId ||

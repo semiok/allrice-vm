@@ -35,12 +35,27 @@ for (const key of [
 
 beforeEach(() => {
   vi.clearAllMocks();
+  vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'dev');
   vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
   vi.mocked(readDEntrySidebarBrowserStatus).mockResolvedValue({
     availability: 'available',
     view: null,
   });
   return () => vi.unstubAllEnvs();
+});
+
+it('requires both the installed sidebar capability and the deployment flag in a private installation', async () => {
+  vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+  vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+  expect((await GET(new Request(url))).status).toBe(404);
+  expect(readDEntrySidebarBrowserStatus).not.toHaveBeenCalled();
+
+  vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'sidebarBrowser');
+  expect((await GET(new Request(url))).status).toBe(200);
+
+  vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '0');
+  expect((await GET(new Request(url))).status).toBe(404);
+  expect(readDEntrySidebarBrowserStatus).toHaveBeenCalledOnce();
 });
 
 it('hides sidebar status from an employee without a current browser capability', async () => {

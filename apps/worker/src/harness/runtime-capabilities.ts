@@ -9,12 +9,20 @@ import {
   type WorkerCapabilitySnapshot,
 } from '@allrice/contracts';
 
-function installedVersion(specifier: string, anchor: string): string | null {
+function installedVersion(
+  specifier: string,
+  anchor: string,
+  localEntry?: string,
+): string | null {
   const packageName = specifier.startsWith('@')
     ? specifier.split('/').slice(0, 2).join('/')
     : specifier.split('/')[0];
   try {
-    let directory = dirname(createRequire(anchor).resolve(specifier));
+    const fromProfile = createRequire(anchor);
+    const fromEntry = localEntry
+      ? createRequire(fromProfile.resolve(localEntry))
+      : fromProfile;
+    let directory = dirname(fromEntry.resolve(specifier));
     while (directory !== dirname(directory)) {
       try {
         const manifest = JSON.parse(
@@ -101,16 +109,19 @@ export function readWorkerCapabilities(
           continue;
         }
         if (typeof entry.name !== 'string') throw Error('invalid_entry_name');
-        // Local/embedded plugin paths and config expressions aren't public package identities.
-        if (
-          !/^@?[a-z0-9][a-z0-9._/-]*$/i.test(entry.name) ||
-          entry.name.startsWith('.')
-        )
+        // The shipped local projection still uses the native LLM runtime.
+        // Report the package identity and resolve its version without loading the plugin.
+        const localEntry =
+          id === 'llm' && entry.name === './allrice-mcp-model-projection.mjs'
+            ? entry.name
+            : undefined;
+        const packageName = localEntry ? '@deepseek-ai/dsh-llm' : entry.name;
+        if (!/^@?[a-z0-9][a-z0-9._/-]*$/i.test(packageName))
           throw Error('unsupported_entry');
-        const version = installedVersion(entry.name, profilePath);
+        const version = installedVersion(packageName, profilePath, localEntry);
         snapshot.components.push({
           id,
-          packageName: entry.name,
+          packageName,
           version,
           state: state === 'configured' && !version ? 'missing' : state,
         });

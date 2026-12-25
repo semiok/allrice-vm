@@ -59,7 +59,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
       if (observeRead && ++count === (options.arrivals ?? 1)) arrived();
       return this.value;
     },
-    async observeMaintenance() {},
+    observeMaintenance: vi.fn(async () => {}),
     async stop() {
       this.value = { state: 'closed' };
     },
@@ -71,6 +71,11 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     process,
     makeHealthResponse,
     personVmRecovery: () => 'wake-ready',
+    personVmWakeReadyForMs: () => 15_000,
+    localMaintenanceReady: true,
+    productionAdmissionOpen: vi.fn(() => true),
+    workerAdmissionOpen: vi.fn(() => true),
+    workerAdmissionReady: vi.fn(() => true),
     upgradeQuiescing: vi.fn(() => false),
     personVmDeleteHttp: { handle: async () => false },
     dEntryProfile: { handle: async () => false },
@@ -84,11 +89,15 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     nativeScheduleControls: [once, recurring],
     nativeOnceControl: once,
     nativeRecurringControl: recurring,
-    readiness: { ready: true, lastError: undefined as string | undefined },
+    readiness: {
+      ready: true,
+      lastError: undefined as string | undefined,
+      refresh: vi.fn(async () => {}),
+    },
     serviceBuildIdentity: { sourceSha: 'a'.repeat(40) },
     nativeCloseIdentity: { fixture: 'native-close' },
     nativeArtifact: { artifactId: `sha256:${'b'.repeat(64)}` },
-    nativeJournalContract: { highWater: 1 },
+    workerJournalStatus: () => ({ highWater: 1 }),
     queueWakeup: null,
     readDevProducerLifecycle: () => ({ fixture: true }),
     respondWorkerReadiness: createWorkerReadinessResponder(),
@@ -143,6 +152,9 @@ it('serves ready only after the actual configured platform images pass the shipp
     personVmRecovery: {
       pid: process.pid,
       state: 'wake-ready',
+      wakeReadyForMs: 15_000,
+      admissionReady: true,
+      maintenanceReady: true,
       upgradeQuiescing: false,
     },
     nativeArtifact: { artifactId: `sha256:${'b'.repeat(64)}` },
@@ -162,6 +174,54 @@ it('serves ready only after the actual configured platform images pass the shipp
   expect(quiescing.status).toBe(200);
   expect(await quiescing.json()).toMatchObject({
     personVmRecovery: { upgradeQuiescing: true },
+  });
+});
+
+it('reports a live scheduler proof while the installation gate bars writer admission', async () => {
+  const h = await host();
+  h.context.productionAdmissionOpen.mockReturnValue(false);
+  h.context.workerAdmissionOpen.mockReturnValue(false);
+  h.context.workerAdmissionReady.mockReturnValue(false);
+  expect((await h.request('/other')).status).toBe(503);
+  const response = await h.request();
+  expect(response.status).toBe(200);
+  expect(await response.json()).toMatchObject({
+    personVmRecovery: {
+      state: 'wake-ready',
+      wakeReadyForMs: 15_000,
+      admissionReady: false,
+    },
+  });
+  expect(h.once.observeMaintenance).not.toHaveBeenCalled();
+  expect(h.recurring.observeMaintenance).not.toHaveBeenCalled();
+});
+
+it('only acknowledges the opened gate after the writer and scheduler finish admission', async () => {
+  const h = await host();
+  h.context.productionAdmissionOpen.mockReturnValue(false);
+  h.context.workerAdmissionOpen.mockReturnValue(false);
+  h.context.workerAdmissionReady.mockReturnValue(false);
+  const staged = await h.request();
+  expect(staged.status).toBe(200);
+  expect(await staged.json()).toMatchObject({
+    personVmRecovery: { admissionReady: false },
+  });
+  expect(h.context.readiness.refresh).not.toHaveBeenCalled();
+  h.context.productionAdmissionOpen.mockReturnValue(true);
+  const activating = await h.request();
+  expect(activating.status).toBe(503);
+  expect(await activating.json()).toMatchObject({
+    detail: 'worker_admission_pending',
+    personVmRecovery: { admissionReady: false },
+  });
+  expect(h.context.readiness.refresh).toHaveBeenCalledWith(true);
+  h.context.workerAdmissionOpen.mockReturnValue(true);
+  expect((await h.request()).status).toBe(503);
+  h.context.workerAdmissionReady.mockReturnValue(true);
+  const admitted = await h.request();
+  expect(admitted.status).toBe(200);
+  expect(await admitted.json()).toMatchObject({
+    personVmRecovery: { admissionReady: true },
   });
 });
 

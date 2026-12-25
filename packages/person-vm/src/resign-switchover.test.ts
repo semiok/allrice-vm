@@ -10,12 +10,18 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, expect, it } from 'vitest';
-import { retainedReadonlyMounts } from './readonly-artifact.ts';
+import { afterEach, expect, it, vi } from 'vitest';
+import {
+  ACCOUNT_WORK_DISK_NAME,
+  rebindRestoredReadonlyReference,
+  retainedReadonlyMounts,
+  type SavedWorkDisk,
+} from './readonly-artifact.ts';
 import { resignSystemDiskPending } from './resign-system-disk.ts';
 import {
   createPersonVmResignSwitchover,
   finalizePersonVmResignSystemDisk,
+  inspectStoppedIndustryResignCatalog,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 
@@ -34,7 +40,11 @@ const newImage =
   'sha256:ac64809a8efb131e69ba488389d48cabac18d0256faf8348d39636db85cda903';
 const ref = (image: string) => 'docker.io/library/node@' + image;
 
-async function setup(rotateBase = false, anotherOperation?: string) {
+async function setup(
+  rotateBase = false,
+  otherOperations?: string | readonly string[],
+  transition?: 'industry-enable' | 'restore-rebind',
+) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'resign-unit-')));
   roots.push(root);
   const scope = {
@@ -44,6 +54,12 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   };
   const nativeName = 'allrice-' + scope.vmId;
   const operationId = randomUUID();
+  const allowedOperations = [
+    operationId,
+    ...(typeof otherOperations === 'string'
+      ? [otherOperations]
+      : (otherOperations ?? [])),
+  ];
   const dir = join(root, 'microsandbox');
   const path = join(dir, 'allrice-readonly-dsh.json');
   const backup = join(dir, '.allrice-dsh-resign-' + operationId + '.json');
@@ -61,9 +77,9 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   }
   function reference(label: string) {
     const artifactSha256 = digest(label);
-    const imageDigest = label === 'old' ? oldImage : newImage;
+    const imageDigest = label === 'old' || transition ? oldImage : newImage;
     return {
-      version: 2,
+      version: transition ? 3 : 2,
       vmId: scope.vmId,
       personId: scope.personId,
       artifactSha256,
@@ -74,13 +90,13 @@ async function setup(rotateBase = false, anotherOperation?: string) {
       hostDirectory: join(root, artifactSha256, 'public'),
       descriptorPath: join(root, artifactSha256, 'descriptor.json'),
       guestDirectory: '/opt/allrice/dsh/' + artifactSha256,
-      ...(rotateBase && {
+      ...((rotateBase || transition) && {
         organizationId: scope.organizationId,
         launch: {
           imageRef: ref(imageDigest),
           imageDigest,
           platform: 'linux/arm64',
-          memoryMiB: 512,
+          memoryMiB: transition ? 2048 : 512,
           mountProbe: {
             hostPath: join(root, 'probe.ext4'),
             sha256: digest('probe'),
@@ -92,7 +108,91 @@ async function setup(rotateBase = false, anotherOperation?: string) {
     };
   }
   const old = reference('old');
-  const next = reference('new');
+  const workPath = join(root, ACCOUNT_WORK_DISK_NAME);
+  const bytes = Buffer.from('retained account data');
+  if (transition) await writeFile(workPath, bytes, { mode: 0o600 });
+  const controlsDigest = digest('controls');
+  const originalLayout = {
+    diskRoot: join(root, 'old-disks'),
+    dshDirectory: old.hostDirectory,
+    descriptorPath: old.descriptorPath,
+    controlsHost: join(root, 'old-controls', controlsDigest),
+    artifactRoot: join(root, 'old-artifacts'),
+    industryRoot: join(root, 'old-media'),
+  };
+  const restoredLayout = {
+    diskRoot: join(root, 'new-disks'),
+    dshDirectory: join(root, 'new', old.artifactSha256, 'public'),
+    descriptorPath: join(root, 'new', old.artifactSha256, 'descriptor.json'),
+    controlsHost: join(root, 'new/controls', controlsDigest),
+    artifactRoot: join(root, 'new/artifacts'),
+    industryRoot: join(root, 'new/media'),
+  };
+  if (transition === 'restore-rebind') {
+    Object.assign(old, { commandMemorySha256: controlsDigest });
+    old.launch!.workDisk = {
+      hostPath: join(
+        originalLayout.diskRoot,
+        'mounts',
+        scope.vmId,
+        ACCOUNT_WORK_DISK_NAME,
+      ),
+      inode: '30',
+    };
+    old.launch!.mountProbe.hostPath = join(
+      originalLayout.artifactRoot,
+      '.mount-probe',
+      old.launch!.mountProbe.sha256,
+      'volume.ext4',
+    );
+  }
+  const volume = {
+    artifactId: 'science',
+    digest: digest('data'),
+    hostPath: join(root, 'industry/volume.ext4'),
+    guestMount: '/opt/science/data',
+    kind: 'disk',
+    format: 'raw',
+    fsType: 'ext4',
+    mode: 'ro',
+    role: 'data',
+  } as const;
+  const originalWork = {
+    ...old.launch?.workDisk,
+    accountImage: { volumeUuid: randomUUID(), inode: '99' },
+  };
+  const next =
+    transition === 'industry-enable'
+      ? {
+          ...old,
+          version: 4,
+          launch: {
+            ...old.launch!,
+            memoryMiB: 4096,
+            readOnlyVolumes: [volume],
+          },
+        }
+      : transition === 'restore-rebind'
+        ? rebindRestoredReadonlyReference(
+            { ...old, launch: { ...old.launch, workDisk: originalWork } },
+            {
+              original: originalWork as SavedWorkDisk,
+              restored: {
+                hostPath: join(
+                  restoredLayout.diskRoot,
+                  'mounts',
+                  scope.vmId,
+                  ACCOUNT_WORK_DISK_NAME,
+                ),
+                inode: '30',
+                accountImage: { volumeUuid: randomUUID(), inode: '456' },
+              },
+              layouts: { original: originalLayout, restored: restoredLayout },
+            },
+          )
+        : reference('new');
+  if (transition === 'restore-rebind')
+    Object.assign(old.launch!, { workDisk: originalWork });
   const raw = Buffer.from(JSON.stringify(old, null, 2) + '\n');
   await writeFile(path, raw, { mode: 0o600 });
   const endpointManifest = {
@@ -121,10 +221,13 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   };
   const config = JSON.stringify({
     name: nativeName,
-    ...(rotateBase && {
+    ...((rotateBase || transition) && {
       image: imageSpec,
       manifest_digest: oldImage,
-      resources: { memory_mib: 512, max_memory_mib: 512 },
+      resources: {
+        memory_mib: old.launch!.memoryMiB,
+        max_memory_mib: old.launch!.memoryMiB,
+      },
       env: [
         { key: 'NODE_VERSION', value: '22.23.2' },
         { key: 'OTHER', value: 'same' },
@@ -152,14 +255,14 @@ async function setup(rotateBase = false, anotherOperation?: string) {
         ],
       },
     },
-    mounts: retainedReadonlyMounts(old),
+    mounts: retainedReadonlyMounts(old, originalLayout.controlsHost),
     untouched: { ports: [8888], image: 'retained' },
   });
   const overrides = JSON.stringify({
     config_digest: [...createHash('sha256').update(config).digest()],
     caller_config_overrides: {
       spec: {
-        mounts: retainedReadonlyMounts(old),
+        mounts: retainedReadonlyMounts(old, originalLayout.controlsHost),
         labels: { owned: 'true' },
         ...(rotateBase && { image: imageSpec, env: [true, []] }),
       },
@@ -197,7 +300,7 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   const runner = createPersonVmResignSwitchover({
     async withResignMount(disk, id, write, _signal, work) {
       expect(disk.vmId).toBe(scope.vmId);
-      expect([operationId, anotherOperation]).toContain(id);
+      expect(allowedOperations).toContain(id);
       if (mounted) throw Error('occupied mount');
       if (write) writableMounts++;
       mounted = true;
@@ -215,6 +318,7 @@ async function setup(rotateBase = false, anotherOperation?: string) {
     tier: 'warm',
     phase: 'stopped',
     operationId,
+    transition,
     signal: new AbortController().signal,
     async assertStopped() {
       if (!stopped) throw Error('writer open');
@@ -223,17 +327,26 @@ async function setup(rotateBase = false, anotherOperation?: string) {
       return nativeName;
     },
     async readStorage() {
-      return { storageDigest, workDigest };
+      const current = transition
+        ? digest(await readFile(workPath))
+        : workDigest;
+      return {
+        storageDigest:
+          transition === 'industry-enable' ? current : storageDigest,
+        workDigest: current,
+      };
     },
     ...(rotateBase && { readSystemDisk: async () => systemPath }),
     original: {
-      controlsHost: '',
+      controlsHost:
+        transition === 'restore-rebind' ? originalLayout.controlsHost : '',
       async verify(value) {
         expect(value).toEqual(old);
       },
     },
     candidate: {
-      controlsHost: '',
+      controlsHost:
+        transition === 'restore-rebind' ? restoredLayout.controlsHost : '',
       ...(rotateBase && {
         rollbackJournalContract: 1,
         systemDisk: {
@@ -259,6 +372,9 @@ async function setup(rotateBase = false, anotherOperation?: string) {
   return {
     runner,
     request,
+    original: old,
+    workPath,
+    bytes,
     path,
     systemPath,
     backing,
@@ -643,6 +759,350 @@ it('recovers after the catalog commits and the seal rename is interrupted', asyn
   });
 });
 
+it('reconciles the catalog ahead of its industry seal when policy returns to the sealed launch', async () => {
+  const second = randomUUID();
+  const f = await setup(false, second, 'industry-enable');
+  const inspectCatalog = async () =>
+    inspectStoppedIndustryResignCatalog({
+      mount: dirname(dirname(f.path)),
+      scope: f.request.scope,
+      nativeName: f.nativeName,
+      backing: f.backing,
+      seal: await readFile(f.path),
+      controlsHost: '',
+      signal: f.request.signal,
+      readWorkDigest: async () => digest(await readFile(f.workPath)),
+    });
+  const initial = await inspectCatalog();
+  expect(initial.interrupted).toBeUndefined();
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      async assertStopped() {
+        if (f.readCatalog()?.config !== f.config)
+          throw Error('catalog committed before interruption');
+      },
+    }),
+  ).rejects.toThrow('catalog committed before interruption');
+  expect(await readFile(f.path)).toEqual(f.raw);
+  const { interrupted, mountDigest } = await inspectCatalog();
+  expect(mountDigest).toBe(initial.mountDigest);
+  expect(interrupted).toEqual({
+    operationId: f.request.operationId,
+    transition: 'industry-enable',
+  });
+  await expect(
+    f.runner.rollback({ ...f.request, ...interrupted! }),
+  ).resolves.toMatchObject({
+    status: 'original',
+  });
+  expect(await inspectCatalog()).toEqual(initial);
+  expect(f.readCatalog()?.config).toBe(f.config);
+  expect(await readFile(f.workPath)).toEqual(f.bytes);
+
+  await f.runner.apply(f.request);
+  const upgraded = await readFile(f.path);
+  expect(JSON.parse(upgraded.toString()).version).toBe(4);
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      operationId: second,
+      transition: 'industry-disable',
+      originalDigest: 'sha256:' + digest(upgraded),
+      original: { controlsHost: '', verify: f.request.candidate!.verify },
+      candidate: {
+        controlsHost: '',
+        prepare: async () => f.original,
+        verify: f.request.original.verify,
+      },
+    }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  expect(JSON.parse(await readFile(f.path, 'utf8'))).toEqual(f.original);
+  expect(await readFile(f.workPath)).toEqual(f.bytes);
+  expect(JSON.parse(String(f.readCatalog()?.config)).network).toEqual(
+    JSON.parse(f.config).network,
+  );
+});
+
+it('uses the current work and storage digests after repeated industry switches', async () => {
+  const earlier = '00000000-0000-4000-8000-000000000001';
+  const later = '00000000-0000-4000-8000-000000000003';
+  const f = await setup(false, [earlier, later], 'industry-enable');
+  const original = Buffer.from(JSON.stringify(f.original));
+  await writeFile(f.path, original);
+  const enable = { ...f.request, originalDigest: 'sha256:' + digest(original) };
+  const readWorkDigest = vi.fn(async () => digest(await readFile(f.workPath)));
+  const inspect = async () =>
+    inspectStoppedIndustryResignCatalog({
+      mount: dirname(dirname(f.path)),
+      nativeName: f.nativeName,
+      scope: f.request.scope,
+      backing: f.backing,
+      seal: await readFile(f.path),
+      controlsHost: '',
+      signal: f.request.signal,
+      readWorkDigest,
+    });
+
+  const activeCatalog = await inspect();
+  expect(readWorkDigest).not.toHaveBeenCalled();
+  await expect(
+    f.runner.apply({ ...enable, operationId: earlier }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  const industrySeal = await readFile(f.path);
+  const changedWork = Buffer.from(
+    'account work after the earlier industry launch',
+  );
+  await writeFile(f.workPath, changedWork);
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      transition: 'industry-disable',
+      originalDigest: 'sha256:' + digest(industrySeal),
+      original: f.request.candidate!,
+      candidate: { ...f.request.original, prepare: async () => f.original },
+    }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  expect(await readFile(f.path)).toEqual(original);
+  expect(f.readCatalog()?.config).toBe(f.config);
+
+  await expect(
+    f.runner.apply({
+      ...enable,
+      operationId: later,
+      async assertStopped() {
+        if (f.readCatalog()?.config !== f.config)
+          throw Error('interrupted after catalog commit');
+      },
+    }),
+  ).rejects.toThrow('interrupted after catalog commit');
+  const receiptPath = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + later + '.json',
+  );
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  await writeFile(
+    receiptPath,
+    JSON.stringify({ ...receipt, storageDigest: digest(f.bytes) }),
+  );
+  await expect(inspect()).rejects.toThrow('vm_resign_unknown_revision');
+  expect(readWorkDigest).toHaveBeenCalledOnce();
+
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  readWorkDigest.mockClear();
+  const current = await inspect();
+  expect(readWorkDigest).toHaveBeenCalledOnce();
+  expect(current).toEqual({
+    ...activeCatalog,
+    interrupted: { operationId: later, transition: 'industry-enable' },
+  });
+  await expect(
+    f.runner.rollback({ ...enable, ...current.interrupted! }),
+  ).resolves.toMatchObject({ status: 'original' });
+  expect(await readFile(f.path)).toEqual(original);
+  expect(await readFile(f.workPath)).toEqual(changedWork);
+  expect(f.readCatalog()?.config).toBe(f.config);
+});
+
+it('keeps foreign rollback custody while collecting the verified current-host backup', async () => {
+  const f = await setup(true);
+  await f.runner.apply(f.request);
+  const upgrade = JSON.parse(await readFile(f.backup, 'utf8'));
+  const operationId = randomUUID();
+  const foreignJournal = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + operationId + '.json',
+  );
+  const foreignBackup = join(
+    dirname(f.systemPath),
+    '.allrice-system-disk-' + operationId + '.raw',
+  );
+  await writeFile(
+    foreignJournal,
+    JSON.stringify({
+      ...upgrade,
+      operationId,
+      backing: { volumeUuid: randomUUID(), inode: '999' },
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(foreignBackup, f.originalSystem, { mode: 0o600 });
+  await finalizePersonVmResignSystemDisk(
+    dirname(f.path),
+    f.nativeName,
+    f.request.scope,
+    f.systemPath,
+    2,
+    f.request.signal,
+    { backing: f.backing, seal: await readFile(f.path) },
+  );
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(foreignBackup)).toEqual(f.originalSystem);
+  expect(await readFile(foreignJournal)).toBeDefined();
+});
+
+it('collects across industry cycles on either side of a system upgrade with the journal fence intact', async () => {
+  const [disable, upgrade, enableNew, disableNew] = Array.from(
+    { length: 4 },
+    () => randomUUID(),
+  );
+  const f = await setup(
+    true,
+    [disable!, upgrade!, enableNew!, disableNew!],
+    'industry-enable',
+  );
+  const old = f.original;
+  const industry = f.next as typeof old;
+  const replacement = (value: typeof old) => ({
+    ...value,
+    launch: {
+      ...value.launch!,
+      imageRef: ref(newImage),
+      imageDigest: newImage,
+    },
+  });
+  const next = replacement(old);
+  const nextIndustry = replacement(industry);
+  await writeFile(f.path, JSON.stringify(old));
+  async function apply(
+    operationId: string,
+    original: typeof old,
+    candidate: typeof old,
+    transition?: 'industry-enable' | 'industry-disable',
+  ) {
+    await expect(
+      f.runner.apply({
+        ...f.request,
+        transition,
+        operationId,
+        originalDigest: 'sha256:' + digest(await readFile(f.path)),
+        original: {
+          controlsHost: '',
+          async verify(value) {
+            expect(value).toEqual(original);
+          },
+        },
+        candidate: {
+          controlsHost: '',
+          ...(!transition && {
+            systemDisk: f.request.candidate!.systemDisk,
+            rollbackJournalContract: 2,
+          }),
+          async prepare() {
+            return candidate;
+          },
+          async verify(value) {
+            expect(value).toEqual(candidate);
+          },
+        },
+      }),
+    ).resolves.toMatchObject({ status: 'applied' });
+  }
+  await apply(f.request.operationId, old, industry, 'industry-enable');
+  await apply(disable!, industry, old, 'industry-disable');
+  await apply(upgrade!, old, next);
+  await apply(enableNew!, next, nextIndustry, 'industry-enable');
+  await apply(disableNew!, nextIndustry, next, 'industry-disable');
+
+  const backup = join(
+    dirname(f.systemPath),
+    '.allrice-system-disk-' + upgrade + '.raw',
+  );
+  const journal = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + upgrade + '.json',
+  );
+  const seal = await readFile(f.path);
+  const finalize = (highWater: number) =>
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      highWater,
+      f.request.signal,
+      { backing: f.backing, seal },
+    );
+  await finalize(2);
+  expect(await readFile(backup)).toEqual(f.originalSystem);
+  await finalize(3);
+  await finalize(3);
+  await expect(readFile(backup)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(journal)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(f.backup)).toBeDefined();
+  expect(await readFile(f.path)).toEqual(seal);
+});
+
+it('collects a verified system rollback disk after an earlier metadata-only transition', async () => {
+  const f = await setup(true, undefined, 'restore-rebind');
+  const candidate = {
+    ...f.original,
+    launch: {
+      ...f.original.launch!,
+      imageRef: ref(newImage),
+      imageDigest: newImage,
+    },
+  };
+  await f.runner.apply({
+    ...f.request,
+    transition: undefined,
+    candidate: {
+      ...f.request.candidate!,
+      controlsHost: f.request.original.controlsHost,
+      async prepare() {
+        return candidate;
+      },
+      async verify(value) {
+        expect(value).toEqual(candidate);
+      },
+    },
+  });
+  const upgrade = JSON.parse(await readFile(f.backup, 'utf8'));
+  const previous = Buffer.from(
+    JSON.stringify({
+      ...f.original,
+      descriptorPath: '/previous/descriptor.json',
+    }),
+  );
+  const operationId = randomUUID();
+  const metadata = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + operationId + '.json',
+  );
+  await writeFile(
+    metadata,
+    JSON.stringify({
+      ...upgrade,
+      operationId,
+      transition: 'restore-rebind',
+      systemDisk: undefined,
+      original: {
+        ...upgrade.original,
+        reference: previous.toString('base64'),
+        digest: 'sha256:' + digest(previous),
+      },
+      candidate: upgrade.original,
+    }),
+    { mode: 0o600 },
+  );
+  await finalizePersonVmResignSystemDisk(
+    dirname(f.path),
+    f.nativeName,
+    f.request.scope,
+    f.systemPath,
+    2,
+    f.request.signal,
+    { backing: f.backing, seal: await readFile(f.path) },
+  );
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  expect(await readFile(metadata)).toBeDefined();
+});
+
 it('rejects an unauthorized write and refuses to restore over changed retained storage', async () => {
   const f = await setup();
   f.setStopped(false);
@@ -733,4 +1193,63 @@ it('rejects a non-UUID operation before reaching the mount adapter', async () =>
     f.runner.inspectOriginal({ ...f.request, operationId: '../other' }),
   ).rejects.toThrow('vm_resign_operation_id');
   expect(f.writableMounts()).toBe(0);
+});
+
+it('rewrites a stopped Microsandbox SQLite catalog and seal across both industry directions', async () => {
+  const reverseOperation = randomUUID();
+  const x = await setup(false, reverseOperation, 'industry-enable');
+  const source = x.readCatalog();
+  await expect(x.runner.apply(x.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  const enabled = await readFile(x.path);
+  expect(JSON.parse(enabled.toString())).toEqual(x.next);
+  const nextCatalog = x.readCatalog();
+  const config = JSON.parse(String(nextCatalog?.config));
+  expect(config.resources).toMatchObject({
+    memory_mib: 4096,
+    max_memory_mib: 4096,
+  });
+  expect(config.mounts).toEqual(retainedReadonlyMounts(x.next));
+  const caller = JSON.parse(String(nextCatalog?.overrides));
+  expect(caller.caller_config_overrides.spec.mounts).toEqual(config.mounts);
+  expect(caller.config_digest).toEqual([
+    ...createHash('sha256').update(String(nextCatalog?.config)).digest(),
+  ]);
+  expect(await readFile(x.workPath)).toEqual(x.bytes);
+
+  await expect(
+    x.runner.apply({
+      ...x.request,
+      operationId: reverseOperation,
+      transition: 'industry-disable',
+      originalDigest: 'sha256:' + digest(enabled),
+      original: x.request.candidate!,
+      candidate: { ...x.request.original, prepare: async () => x.original },
+    }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  expect(JSON.parse(await readFile(x.path, 'utf8'))).toEqual(x.original);
+  expect(x.readCatalog()).toEqual(source);
+  expect(await readFile(x.workPath)).toEqual(x.bytes);
+});
+
+it('replays a restore after the relocated catalog published and the original seal survived', async () => {
+  const x = await setup(false, undefined, 'restore-rebind');
+  await expect(x.runner.apply(x.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  const finished = x.readCatalog();
+  const mounts = JSON.parse(String(finished?.config)).mounts;
+  const hosts = mounts.map(({ host }: { host: string }) => host);
+  expect(
+    hosts.filter((path: string) => /\/new(\/|-disks)/.test(path)),
+  ).toHaveLength(4);
+  expect(hosts.every((path: string) => !/\/old-/.test(path))).toBe(true);
+  await writeFile(x.path, x.raw);
+  await expect(x.runner.apply(x.request)).resolves.toMatchObject({
+    status: 'applied',
+  });
+  expect(x.readCatalog()).toEqual(finished);
+  expect(JSON.parse(await readFile(x.path, 'utf8'))).toEqual(x.next);
+  expect(await readFile(x.workPath)).toEqual(x.bytes);
 });

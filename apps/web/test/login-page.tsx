@@ -11,10 +11,16 @@ import '../app/styles/auth.css';
 import '../app/styles/focus.css';
 import '../app/login/login-v1.css';
 
-if (new URLSearchParams(location.search).get('theme') === 'dark')
+const params = new URLSearchParams(location.search);
+const entry = {
+  employee: true,
+  employeeHost: params.get('employeeHost') ?? '',
+  adminHost: params.get('adminHost') ?? '',
+};
+if (params.get('theme') === 'dark')
   document.body.setAttribute('data-ds-dark-theme', '');
 createRoot(document.getElementById('root')!).render(
   <LoginWorkspace title="登录工作台" subtitle="欢迎回来，使用你的账号继续。">
-    <LoginForm />
+    <LoginForm entry={entry} />
   </LoginWorkspace>,
 );

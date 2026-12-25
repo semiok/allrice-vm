@@ -1073,6 +1073,79 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     expect(await x.runDue()).toBe(false);
   });
 
+  it('hands off a due stopped wake and rejects an in-flight claim', async () => {
+    const x = await retainedFixture();
+    const successor = x.f.store();
+    await x.makeDue();
+    const prior = await x.store.readUpgradeHandoff(signal);
+    expect(prior).toEqual({
+      count: 1,
+      digest: expect.stringMatching(/^sha256:/),
+    });
+    await expect(successor.readUpgradeHandoff(signal)).resolves.toEqual(prior);
+    const instance = randomUUID();
+    const generation = x.f.binding.leaseEpoch + 1;
+    await db.begin(async (tx) => {
+      await tx`update person_virtual_machines set instance_id=${instance}, lease_epoch=${generation}
+        where person_id=${x.f.binding.personId}`;
+      await tx`insert into person_vm_audit
+        (person_id,organization_id,vm_id,request_id,action,result,lease_epoch,error_code)
+        values (${x.f.binding.personId},${x.f.binding.organizationId},${x.f.binding.vmId},
+          ${x.planId},${PERSON_VM_WAKE_RESUME_AUDIT},'succeeded',${generation},${instance})`;
+    });
+    const resumed = await successor.readUpgradeHandoff(signal);
+    expect(resumed).toMatchObject({ count: 1 });
+    expect(resumed.digest).not.toBe(prior.digest);
+    const claim = await x.store.claim(300_000);
+    expect(claim?.planId).toBe(x.planId);
+    await expect(successor.readUpgradeHandoff(signal)).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await db`update person_vm_scheduled_wakes set revoked_at=now() where plan_id=${x.planId}`;
+    await expect(successor.readUpgradeHandoff(signal)).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await expect(x.store.settle(claim!, { state: 'ready' })).resolves.toBe(
+      true,
+    );
+    await expect(successor.readUpgradeHandoff(signal)).resolves.toMatchObject({
+      count: 0,
+    });
+  });
+
+  it('claims the next due account while the oldest person lease is held', async () => {
+    const oldest = await fixture();
+    const next = await fixture();
+    const oldestPlan = randomUUID();
+    const nextPlan = randomUUID();
+    for (const [f, plan] of [
+      [oldest, oldestPlan],
+      [next, nextPlan],
+    ] as const) {
+      expect(
+        await f.module().prepareStopWithWake(f.binding, plan, signal),
+      ).toMatchObject({ ok: true });
+      await f.stop(plan);
+    }
+    await db`update person_vm_scheduled_wakes set
+      wake_at=now()-interval '3 minutes',target_at=now()-interval '1 minute'
+      where plan_id=${oldestPlan}`;
+    await db`update person_vm_scheduled_wakes set
+      wake_at=now()-interval '2 minutes',target_at=now()
+      where plan_id=${nextPlan}`;
+    const store = oldest.store();
+    await db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended('person-vm:' || ${oldest.binding.personId}::text,0))`;
+      const claim = await store.claim(300_000);
+      expect(claim?.planId).toBe(nextPlan);
+      expect(await store.settle(claim!, { state: 'ready' })).toBe(true);
+    });
+    const claim = await store.claim(300_000);
+    expect(claim?.planId).toBe(oldestPlan);
+    expect(await store.settle(claim!, { state: 'ready' })).toBe(true);
+    expect(await store.claim(300_000)).toBeNull();
+  });
+
   it('restores the background retry deadline when a foreground capacity check refuses the new epoch', async () => {
     const x = await retainedFixture(1);
     await fixture(); // A separate VM still owns the one physical slot.

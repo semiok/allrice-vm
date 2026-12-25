@@ -1,12 +1,16 @@
 import { z } from 'zod';
 import { UuidSchema } from './common.ts';
+import { installationAllows } from './deployment.ts';
 import { DEntrySelectionInputSchema } from './d-entry.ts';
 
 export const sidebarBrowserSocketPath = '/api/v1/d-entry/sidebar-browser';
 export const sidebarBrowserWorkerPath = '/internal/d-entry/sidebar-browser';
 
 export function sidebarBrowserEnabled() {
-  return process.env.ALLRICE_SIDEBAR_BROWSER_ENABLED === '1';
+  return (
+    process.env.ALLRICE_SIDEBAR_BROWSER_ENABLED === '1' &&
+    installationAllows('sidebarBrowser')
+  );
 }
 
 export const sidebarBrowserSelection = DEntrySelectionInputSchema.extend({

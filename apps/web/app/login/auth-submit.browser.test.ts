@@ -1594,6 +1594,11 @@ suite('login V1 layout, teams and failures in plain words', () => {
           error: { code, message, requestId: 'synthetic', retryable: false },
         },
       });
+  const splitPortal = {
+    employeeHost: 'app.portal.example.test',
+    adminHost: 'admin.portal.example.test',
+  };
+  const wrongEntry = problem(403, 'AUTHORIZATION_DENIED', 'Access denied');
   // Adjacent cases differ in wording, so each one proves a fresh answer.
   const failures: [string, (route: Route) => Promise<void>, string][] = [
     [
@@ -1624,8 +1629,8 @@ suite('login V1 layout, teams and failures in plain words', () => {
     ],
     [
       'wrong entry',
-      problem(403, 'AUTHORIZATION_DENIED', 'Access denied'),
-      '此账号无法登录这个入口。管理员请从 allrice-admin.bplabs.xyz 登录；员工请从 allrice.bplabs.xyz 登录。',
+      wrongEntry,
+      `此账号无法登录这个入口。管理员请从 ${splitPortal.adminHost} 登录；员工请从 ${splitPortal.employeeHost} 登录。`,
     ],
   ];
   const contrast = (a: string, b: string) => {
@@ -1657,7 +1662,8 @@ suite('login V1 layout, teams and failures in plain words', () => {
             answered += 1;
             return reply(route);
           });
-          await page.goto(`${origin}/?theme=${theme}`);
+          const params = new URLSearchParams({ ...splitPortal, theme });
+          await page.goto(`${origin}/?${params}`);
           const form = page.locator('form');
           const submit = form.locator('[type="submit"]');
           await expect.poll(() => submit.isEnabled()).toBe(true);
@@ -1779,6 +1785,45 @@ suite('login V1 layout, teams and failures in plain words', () => {
           await page.close();
         }
       });
+
+  it.each([
+    {
+      portal: 'an unconfigured admin host',
+      hosts: { employeeHost: splitPortal.employeeHost, adminHost: '' },
+      text: '此账号无法登录这个入口。',
+    },
+    {
+      portal: 'a shared portal host',
+      hosts: {
+        employeeHost: splitPortal.employeeHost,
+        adminHost: splitPortal.employeeHost,
+      },
+      text: '此账号无法登录这个入口。管理员请从 /login?view=admin 登录；员工请从 /login 登录。',
+    },
+  ])('shows the wrong-entry message for $portal', async ({ hosts, text }) => {
+    const page = await browser.newPage({
+      viewport: mobileViewport,
+      reducedMotion: 'reduce',
+    });
+    try {
+      const requests: string[] = [];
+      await page.route('**/api/v1/auth/login', (route) => {
+        requests.push(route.request().method());
+        return wrongEntry(route);
+      });
+      await page.goto(`${origin}/?${new URLSearchParams(hosts)}`);
+      const form = page.locator('form');
+      await form.locator('[name="username"]').fill('synthetic-user');
+      await form.locator('[name="password"]').fill(password);
+      await form.locator('[type="submit"]').click();
+      const alert = form.getByRole('alert');
+      await expect.poll(() => alert.textContent().catch(() => '')).toBe(text);
+      expect(requests).toEqual(['POST']);
+      await expectLoginFits(page);
+    } finally {
+      await page.close();
+    }
+  });
 
   it('animates the four H5 relays, pauses on both credential fields, and resumes on blur', async () => {
     const page = await browser.newPage({ viewport: mobileViewport });

@@ -69,6 +69,7 @@ export function createProductionAccountWorkbench(input: {
   >;
   vm: Omit<VmOptions, 'native' | 'disk'>;
   upgradeVmReader: Pick<PersonVmStore, 'read'>;
+  scheduledHandoff?: true;
   store: DEntryAccountHostStore;
   control: StageAAccountControlPort;
   openCarrier: OpenAccountNativeCarrier;
@@ -138,17 +139,19 @@ export function createProductionAccountWorkbench(input: {
     now: input.vm.now,
     service: (): Pick<PersonVmService, 'stopIdleAccount'> => runtime.service,
   });
+  const upgradeActivity = createAccountUpgradeActivity({
+    vmStore: input.upgradeVmReader,
+    accountStore: input.store,
+    native: input.control,
+    predecessor: native,
+    scheduledHandoff: input.scheduledHandoff,
+  });
   const runtime = createStageAAccountPersonVm(
     {
       ...input.vm,
       native,
       disk: withAccountUpgradeDetachReceipt(disk, getDatabase),
-      upgradeActivity: createAccountUpgradeActivity({
-        vmStore: input.upgradeVmReader,
-        accountStore: input.store,
-        native: input.control,
-        predecessor: native,
-      }),
+      upgradeActivity,
     },
     {
       resolveLaunchProfile,
@@ -674,8 +677,14 @@ export function createProductionAccountWorkbench(input: {
   return {
     runtime,
     stoppingIdle: idle.stopping,
+    observeUpgradeActivity: upgradeActivity.observe,
     sampleUpgradeActivity(host: DEntryAccountHostKey, signal: AbortSignal) {
-      return sampleActiveAccountUpgrade(input.control, host, signal);
+      return sampleActiveAccountUpgrade(
+        input.control,
+        host,
+        signal,
+        input.scheduledHandoff,
+      );
     },
     withUpgradeBrowserFence: idle.withUpgradeBrowserFence,
     async resumeBacklog(

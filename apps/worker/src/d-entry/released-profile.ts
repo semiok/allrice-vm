@@ -20,6 +20,7 @@ import {
 import {
   DataAccessError,
   readServiceBuildIdentity,
+  installedServiceFile,
   ServiceBuildManifestSchema,
 } from '@allrice/database';
 import { DEntryNativeUnavailable } from './native-owner.js';
@@ -59,29 +60,33 @@ export async function readWorkerEmployeeWebSeal(
   const suffix = '/apps/worker/dist/index.js';
   if (!installed.endsWith(suffix)) throw new DEntryNativeUnavailable();
   const root = installed.slice(0, -suffix.length);
-  const releaseManifest = ServiceBuildManifestSchema.parse(
-    JSON.parse(
-      await readFile(join(root, '.local/dev-build-identity.json'), {
-        encoding: 'utf8',
-        signal,
-      }),
-    ),
-  );
-  const { manifestDigest, ...body } = releaseManifest;
-  if (
-    manifestDigest !== identity.manifestDigest ||
-    'sha256:' + hash(Buffer.from(JSON.stringify(body))) !== manifestDigest
-  )
-    throw new DEntryNativeUnavailable();
   const workerReleasePath =
     profile === 'account'
       ? 'apps/worker/dist/d-entry-account-web'
       : 'apps/worker/dist/d-entry-web';
-  const artifact = releaseManifest.files.find(
-    (file) =>
-      file.scope === 'worker' &&
-      file.path === workerReleasePath + '/artifact.json',
-  );
+  const artifactPath = workerReleasePath + '/artifact.json';
+  let artifact;
+  if (identity.version === 2) {
+    artifact = installedServiceFile(identity, artifactPath);
+  } else {
+    const releaseManifest = ServiceBuildManifestSchema.parse(
+      JSON.parse(
+        await readFile(join(root, '.local/dev-build-identity.json'), {
+          encoding: 'utf8',
+          signal,
+        }),
+      ),
+    );
+    const { manifestDigest, ...body } = releaseManifest;
+    if (
+      manifestDigest !== identity.manifestDigest ||
+      'sha256:' + hash(Buffer.from(JSON.stringify(body))) !== manifestDigest
+    )
+      throw new DEntryNativeUnavailable();
+    artifact = releaseManifest.files.find(
+      (file) => file.scope === 'worker' && file.path === artifactPath,
+    );
+  }
   if (!artifact) throw new DEntryNativeUnavailable();
   signal.throwIfAborted();
   return Object.freeze({

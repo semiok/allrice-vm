@@ -71,6 +71,7 @@ export {
   type PersonVmStore,
   type PersonVmSqlFactory,
   type VmHold,
+  type VmRecord,
   type PersonVmLeaseOwner,
   type PersonVmLeaseFencePort,
 } from './store.ts';
@@ -86,10 +87,10 @@ export {
 } from './postgres-short-read.ts';
 export {
   MicrosandboxPersonVm,
-  readRetainedLegacyPersonVmRootDisk,
   readRetainedMicrosandboxConfiguration,
   type PersonVmNativePort,
 } from './microsandbox.ts';
+export { readRetainedLegacyPersonVmRootDisk } from './retained-root-disk.ts';
 export { isMicrosandboxGuestIpv4 } from './microsandbox-bootstrap.ts';
 export {
   ApfsPersonVmDisk,
@@ -133,6 +134,10 @@ export {
   COMMAND_MEMORY_STATE_ROOT,
   checkedReadonlyCommandMemoryDirectory,
   createRetainedGuestArtifactVerifier,
+  rebindRestoredReadonlyReference,
+  type ResignTransition,
+  type SavedWorkDisk,
+  READONLY_ARTIFACT_REFERENCE,
   assertLaunchImagePlatform,
   checkedPersonVmLaunchProfile,
   INDUSTRY_VM_MEMORY_MIB,
@@ -180,6 +185,21 @@ export {
 } from './account-work-disk.ts';
 export {
   createPersonVmResignSwitchover,
+  inspectStoppedIndustryResignCatalog,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 export { readPublicImageFlatRoot } from './image-cache.ts';
+
+export * from './storage-provider.ts';
+export * from './linux-process-proof.ts';
+export {
+  rebindRestoredDiskInventory,
+  observeRestoredRootDisk,
+  rebindRestoredRootDisk,
+  observeRestoredMicrosandboxConfig,
+  rebindRestoredMicrosandboxConfig,
+  type RestoredDiskDocumentProof,
+  readRestoredDiskJournal,
+  recordRestoredDiskJournal,
+} from './restore-disk-inventory.ts';
+export { assertRestorableCatalog } from './resign-catalog.ts';

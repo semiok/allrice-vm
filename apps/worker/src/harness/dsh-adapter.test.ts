@@ -1,3 +1,4 @@
+import { linkDshMcpProjection } from '../../test/dsh-profile.fixture.ts';
 import {
   HarnessEventSchema,
   UserQuestionRequestSchema,
@@ -355,6 +356,46 @@ describe('confirmed native dispatch stop receipt', () => {
     expect(f.prompt).not.toHaveBeenCalled();
   });
 
+  it('locks in a failed MCP model send authority and interrupts its native Run', async () => {
+    const f = stoppedExecution(async () => {});
+    const denied = new HandlerError(
+      'EMPLOYEE_CONTENT_UNAVAILABLE',
+      'revoked before model send',
+      false,
+    );
+    const authority = vi.fn().mockRejectedValue(denied);
+    f.input.nativeRunAuthority = () => authority;
+    vi.spyOn(DshRuntimePool.prototype, 'get').mockReturnValue(f.runtime);
+    f.runtime.client.interrupt = vi.fn().mockResolvedValue({});
+    f.input.onEvent = async (event) => {
+      if (event.sourceEventType !== 'allrice/runtime-preparation') return;
+      const identity = {
+        runId: f.input.executionEnvironment.ALLRICE_RUN_ID!,
+        nativeSessionId: f.runtime.sessionId,
+        rootSessionId: f.runtime.sessionId,
+        parentSessionId: null,
+        delegationDepth: 0,
+      };
+      vi.mocked(f.runtime.client.subscribe).mock.calls[0]![0]({
+        method: 'allrice.run-session',
+        params: identity,
+      });
+      const handler = vi.mocked(f.runtime.client.setRequestHandler).mock
+        .calls[0]![0]!;
+      await expect(handler('allrice/mcp-model-catalog', identity)).rejects.toBe(
+        denied,
+      );
+      expect(f.runtime.client.interrupt).toHaveBeenCalledExactlyOnceWith(
+        f.runtime.sessionId,
+      );
+      // Outer DSH interruption must report the original authorization refusal.
+      throw f.original;
+    };
+    await expect(f.adapter.execute(f.input)).rejects.toBe(denied);
+    expect(authority).toHaveBeenCalledOnce();
+    expect(f.prompt).not.toHaveBeenCalled();
+  });
+
   it.each([
     'local-error',
     'root-revoked',
@@ -662,8 +703,10 @@ async function schedulingRuntime(
       resolve(root, 'node_modules'),
       'dir',
     );
+    await linkDshMcpProjection(root);
+    const dshRoot = resolve(import.meta.dirname, '../../dsh');
     const profile = await readFile(
-      resolve(import.meta.dirname, '../../dsh/allrice-restricted.cordis.yml'),
+      resolve(dshRoot, 'allrice-restricted.cordis.yml'),
       'utf8',
     );
     expect(profile).toContain('        api: openai-completions\n');

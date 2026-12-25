@@ -1,5 +1,7 @@
 'use client';
 
+import { platformAdminLoginPath } from '@allrice/contracts/deployment';
+
 import { EmployeeAvatar } from '../chatflow/employee-avatar';
 import { SelectField } from '../../components/select-field';
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
@@ -146,7 +148,7 @@ async function api<T>(path: string, init?: RequestInit) {
   const body = (await response.json().catch(() => null)) as
     T | { error?: { message?: string } } | null;
   if (response.status === 401) {
-    window.location.assign('/login?next=/runtime-console');
+    window.location.assign(platformAdminLoginPath('/runtime-console'));
     throw new Error('需要登录');
   }
   if (!response.ok) {

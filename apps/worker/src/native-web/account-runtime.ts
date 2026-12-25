@@ -20,6 +20,7 @@ import {
   withDatabaseShortRead,
 } from '@allrice/database';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
+import type { NativeWebOwner } from './owner.js';
 import { DEntryNativeHostReplaced } from '../d-entry/native-owner.js';
 import {
   MicrosandboxPersonVm,
@@ -40,6 +41,7 @@ import {
   type PersonVmLaunchProfile,
   type PersonVmManagedJob,
   type PersonVmRuntimePort,
+  type PersonVmWakeStartup,
   type PersonVmStartingScope,
   type PersonVmStartupTimingObserver,
   type PersonVmStore,
@@ -131,7 +133,10 @@ export type StageAAccountGuestControl = Readonly<{
     canSend: boolean;
   }>;
   activity(signal: AbortSignal): Promise<PersonVmActivity>;
-  assertScheduledReady(signal: AbortSignal): Promise<void>;
+  assertScheduledReady(
+    signal: AbortSignal,
+    expected?: PersonVmWakeStartup['accountSchedules'],
+  ): Promise<void>;
 }>;
 
 type Native = Pick<
@@ -157,7 +162,13 @@ export interface StageAAccountControlPort {
     host: DEntryAccountHostKey,
     signal: AbortSignal,
     frozen?: { owner: string; stopId?: string },
-  ): Promise<{ revision: number; quiet: boolean; busy?: boolean }>;
+    scheduledHandoff?: true,
+  ): Promise<{
+    revision: number;
+    quiet: boolean;
+    busy?: boolean;
+    catalog?: Awaited<ReturnType<NativeWebOwner['readScheduleCatalog']>>;
+  }>;
   idleSampleCurrent?(host: DEntryAccountHostKey, revision: number): boolean;
   adopt?(
     host: DEntryAccountHostKey,
@@ -1647,9 +1658,9 @@ export function createStageAAccountRuntime(input: {
       if (ownsEmptyPhysical(binding)) emptyPhysical.delete(binding.personId);
       clearFirstCleanup(binding);
     },
-    async assertScheduledReady(binding, signal) {
+    async assertScheduledReady(binding, signal, expected) {
       const port = await runningControl(binding, signal);
-      await port.assertScheduledReady(signal);
+      await port.assertScheduledReady(signal, expected);
       signal.throwIfAborted();
     },
     async activity(binding, signal) {

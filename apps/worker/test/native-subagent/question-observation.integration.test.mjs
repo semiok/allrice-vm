@@ -50,6 +50,7 @@ suite(
         const runId = f.task.runId,
           sessionId = randomUUID(),
           threadId = `dsh-${sessionId}`;
+        const connectionId = randomUUID();
         const appeared = gate(),
           resourceEntered = gate(),
           release = gate();
@@ -63,7 +64,7 @@ suite(
                       name: 'cloud_mcp_call',
                       arguments: {
                         action: 'status',
-                        connectionId: randomUUID(),
+                        connectionId,
                       },
                     }
                   : {
@@ -147,6 +148,16 @@ suite(
                 },
               ]
             : [],
+          // This test drives the adapter directly, without the employee Run job wrapper.
+          nativeRunAuthority: (generation) => async () => {
+            expect(generation).toBe(7);
+            const [lease] = await db`
+              select least(lease_expires_at, timeout_at) as valid_until
+              from allrice_jobs where id=${f.worker.jobId}
+              and worker_id=${f.worker.workerId} and lease_token=${f.worker.leaseToken}
+              and status='running' and attempt=2`;
+            return { validUntil: lease?.valid_until.getTime() };
+          },
           nativeQuestionWait: login
             ? { mode: 'timed', seconds: 1 }
             : { mode: 'default' },
@@ -162,7 +173,7 @@ suite(
                 modelContent: JSON.stringify({
                   needsLogin: true,
                   requestId: randomUUID(),
-                  connection: { id: randomUUID() },
+                  connection: { id: connectionId },
                   loginPath: '/fixture-login',
                 }),
               };
