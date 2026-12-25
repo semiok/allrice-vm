@@ -286,7 +286,7 @@ export async function revokeMcpConnection(
       update allrice_user_mcp_connections set
         status='revoked', connection_generation=connection_generation + 1,
         credential_revision=credential_revision + 1,
-        external_account_label=null, encrypted_credentials=null,
+        external_account_label=null, encrypted_credentials=null, feishu_tool_grants='{}'::text[],
         composio_cleanup_account_ids=case when composio_connected_account_id is null
           then composio_cleanup_account_ids else array_append(composio_cleanup_account_ids, composio_connected_account_id) end,
         composio_connected_account_id=null,

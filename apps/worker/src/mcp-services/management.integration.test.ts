@@ -1842,8 +1842,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       mock.handlers.set(tokenPath, () => tokenBody);
       await callback(await feishuLink());
       const scope = { ...mcpServiceScope(user), appKey: 'feishu' as const };
-      const generation = (await readMcpConnection(db, scope))!
-        .connection_generation;
+      const connection = (await readMcpConnection(db, scope))!;
+      const generation = connection.connection_generation;
+      expect(connection.feishu_tool_grants.length).toBeGreaterThan(0);
       const optedOut = await employee(db, user, 'Concurrent employee');
       const writeReady = deferred<number>();
       const finishWrite = deferred<void>();
@@ -1904,6 +1905,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(changed).resolves.toMatchObject({ status: 'active' });
         await observed;
       }
+      await expect(readMcpConnection(db, scope)).resolves.toMatchObject({
+        status: 'revoked',
+        feishu_tool_grants: [],
+      });
       await expect(
         setMcpServiceEmployees(
           user,

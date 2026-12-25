@@ -604,13 +604,12 @@ export function createAccountMcpGateway(options: {
               meta: { acknowledgement: id },
             }),
           );
+        const rejected = receipt.outcome === 'rejected';
         return await publish(
-          textResult(
-            receipt.outcome === 'rejected'
-              ? '对应应用拒绝了原操作。'
-              : '原操作已核对。',
-            { meta: { notDispatched: true } },
-          ),
+          textResult(rejected ? '对应应用拒绝了原操作。' : '原操作已核对。', {
+            ...(rejected && { error: true as const }),
+            meta: { notDispatched: true },
+          }),
         );
       }
 
@@ -768,7 +767,9 @@ export function createAccountMcpGateway(options: {
               'possibly-committed',
             ),
           'mcp-services.runtime-a2-join',
-        );
+        ).catch(() => {
+          console.warn('[mcp-services] write registration close failed');
+        });
       }
     }
   };

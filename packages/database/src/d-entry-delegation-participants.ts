@@ -4,6 +4,7 @@ import {
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { ZodError } from 'zod';
+import { activeDEntryA2Write } from './d-entry-a2-write-revocation.ts';
 import {
   assertDEntryNativeDistribution,
   projectDEntryEmployeeOrigin,
@@ -29,7 +30,7 @@ export function delegationA2Open(tx: Sql | TransactionSql) {
         and (f.workspace_id is null or f.workspace_id=i.workspace_id))
     ) and (f.retry_until>clock_timestamp() or exists (
       select from allrice_d_entry_a2_write_operations w
-      where w.organization_id=f.organization_id and w.finished_at is null
+      where w.organization_id=f.organization_id and ${activeDEntryA2Write(tx, 'w')}
         and w.registration_seq<=f.cutoff and (
           (f.scope_kind='instance' and w.workspace_id=f.workspace_id and w.employee_instance_id=f.subject_id)
           or (f.scope_kind='assignment' and w.workspace_id=f.workspace_id and w.employee_id=f.subject_id)

@@ -1,5 +1,6 @@
 import type { DEntryAccountHostKey, DEntryAccountVm } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
+import { activeDEntryA2Write } from '../d-entry-a2-write-revocation.ts';
 import { dEntryHostToolOperationOrigins } from '../d-entry-business-authority.ts';
 import { readDEntryTeamReturns } from '../d-entry-team-returns.ts';
 import { steerAttemptKey } from './steer.ts';
@@ -153,7 +154,7 @@ export async function readDEntryUpgradeBatch(
           then 'active' else 'unconfirmed' end
         from allrice_d_entry_a2_write_operations writes
         where writes.person_id=scope.person_id and writes.organization_id=scope.organization_id
-          and writes.vm_id=scope.vm_id and writes.finished_at is null
+          and writes.vm_id=scope.vm_id and ${activeDEntryA2Write(tx, 'writes')}
         union all
         select case when ${running !== null}
             and o.origin#>>'{employee,session,instanceId}'=scope.instance_id::text

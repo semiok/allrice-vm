@@ -11,6 +11,7 @@ import type { RequestContext } from '@allrice/contracts';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import type postgres from 'postgres';
 import { activeAssignmentPredicate } from '../employees/employee-instance-policy.ts';
+import { mcpDispatchCutoff } from './dispatch-cutoff.ts';
 import {
   appFilter,
   liveMcpServiceSubject,
@@ -190,7 +191,7 @@ type OperationRow = McpOperationReceipt & {
 };
 
 function expiredMcpDispatch(sql: Sql) {
-  return sql`outcome='dispatching' and created_at <= clock_timestamp() - interval '60 seconds'`;
+  return sql`outcome='dispatching' and created_at <= ${mcpDispatchCutoff(sql)}`;
 }
 
 function pendingMcpOutcome(sql: Sql) {
@@ -225,17 +226,22 @@ export async function claimMcpRuntimeOperation(
       throw new McpServiceError('MCP_CONNECTION_CHANGED');
     return { claimed: false as const, receipt: prior };
   }
-  // A different task can only match as in flight. Keep that verdict even if
-  // the dispatch ages out between the SQL filter and the result projection.
+  // Look up the current task separately from the app's recent dispatches.
+  // The latter uses the connection and timestamp index range, skipping history.
   const [pending] = await tx<McpOperationReceipt[]>`
-    select id, tool, case when task_id=${call.taskId}
-      then ${visibleMcpOutcome(tx)} else outcome end as outcome, provider_reference
-    from allrice_user_mcp_operation_receipts
-    where ${appFilter(tx, scope)} and (
-      (outcome='dispatching' and created_at > clock_timestamp() - interval '60 seconds')
-      or (task_id=${call.taskId} and ${pendingMcpOutcome(tx)})
-    )
-    order by created_at, id limit 1`;
+    select id, tool, outcome, provider_reference from (
+      (select id, tool, ${visibleMcpOutcome(tx)} as outcome, provider_reference, 0 as priority
+       from allrice_user_mcp_operation_receipts
+       where ${appFilter(tx, scope)} and task_id=${call.taskId}
+         and outcome in ('dispatching','unknown')
+       limit 1)
+      union all
+      (select id, tool, outcome, provider_reference, 1 as priority
+       from allrice_user_mcp_operation_receipts
+       where ${appFilter(tx, scope)} and task_id<>${call.taskId}
+         and outcome='dispatching' and created_at > ${mcpDispatchCutoff(tx)}
+       order by created_at desc limit 1)
+    ) pending order by priority limit 1`;
   if (pending) return { claimed: false as const, receipt: pending };
   const [inserted] = await tx<{ id: string }[]>`
     insert into allrice_user_mcp_operation_receipts

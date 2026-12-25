@@ -93,14 +93,9 @@ const hostedReply = z.object({
   log_id: z.unknown().optional(),
 });
 const hostedRejection = z.strictObject({
-  error: z.strictObject({
+  error: z.object({
     code: z.int(),
-    slug: z.string().min(1),
     status: z.int(),
-    message: z.string(),
-    request_id: z.string().optional(),
-    suggested_fix: z.string().optional(),
-    errors: z.array(z.string()).optional(),
   }),
 });
 // Composio documents 3702 as tool request validation and 1800 as a failed
@@ -338,7 +333,13 @@ export async function executeHostedTool(input: {
   );
   if (!response.ok) {
     if (response.status === 400 || response.status === 404) {
-      const rejection = hostedRejection.safeParse(await responseJson(response));
+      let body: unknown;
+      try {
+        body = await responseJson(response);
+      } catch {
+        throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
+      }
+      const rejection = hostedRejection.safeParse(body);
       const error = rejection.data?.error;
       const reason =
         error && hostedRejectionReasons.get(`${error.status}:${error.code}`);
@@ -350,7 +351,10 @@ export async function executeHostedTool(input: {
     throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
   }
   const result = hostedReply.parse(await responseJson(response));
-  if (!result.successful || result.error != null)
+  const hasError =
+    result.error != null &&
+    (typeof result.error !== 'string' || result.error.trim().length > 0);
+  if (!result.successful || hasError)
     throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
   return {
     kind: 'data',

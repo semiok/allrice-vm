@@ -398,6 +398,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         db,
         context,
         host,
+        membershipId: f.membership,
         taskId,
         jobId,
         goal,
@@ -1125,6 +1126,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             database.hasUnsettledDEntryRootEffects(tx, f.root),
           );
         await expect(unsettled()).resolves.toBe(true);
+        await expect(hostStore.hasUnfinishedWrites(f.host)).resolves.toBe(true);
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
         ).resolves.toBeNull();
@@ -1186,6 +1188,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         const terminal = () =>
           queue.terminal(f.host, running!, 'succeeded', 'native-terminal');
         await expect(terminal()).resolves.toBe(false);
+        await expect(hostStore.hasUnfinishedWrites(f.host)).resolves.toBe(true);
         await f.db.begin((tx) =>
           database.finishDEntryA2Write(
             tx,
@@ -1198,7 +1201,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await expect(terminal()).resolves.toBe(true);
         await expect(
           database.hasUnfinishedDEntryA2Writes(f.host, f.db),
-        ).resolves.toBe(true);
+        ).resolves.toBe(false);
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
         ).resolves.toMatchObject({
@@ -1225,6 +1228,106 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         await f.close();
       }
     }, 20_000);
+
+    it.each([
+      ['member', 'expired dispatch'],
+      ['instance', 'settled unknown'],
+    ] as const)(
+      'releases %s revocation and VM write gates after an MCP %s without a physical close',
+      async (kind, outcome) => {
+        const f = await setup(vi.fn<typeof fetch>());
+        const { db } = f;
+        try {
+          const id = await registerOrphanedDispatch(
+            f,
+            f.proof('send_email', 'lost-revocation-write'),
+            { to: 'foo@example.test', subject: 'fixture', body: 'test' },
+          );
+          const store = database.createDEntryAccountHostStore(db);
+          const scope: database.DEntryA2RevocationScope =
+            kind === 'member'
+              ? { kind, ...f.person }
+              : { kind, ...f.person, employeeInstanceId: f.employee.id };
+          const predecessor = () =>
+            store.withWriter(f.host, ({ tx }) =>
+              database.readDEntryUpgradePredecessor(tx, f.host, {
+                generation: f.host.generation,
+                jobId: f.jobId,
+              }),
+            );
+          await expect(store.hasUnfinishedWrites(f.host)).resolves.toBe(true);
+          await expect(predecessor()).resolves.toMatchObject({
+            writeBlocker: 'active',
+          });
+
+          const mutation = database.withDEntryA2RevocationDrain(
+            (run) => db.begin(run),
+            async (tx) => {
+              await database.requireDEntryA2RevocationDrain(tx, scope);
+              if (kind === 'member')
+                await tx`update allrice_memberships set active=false where id=${f.membershipId}`;
+              else
+                await tx`update allrice_employee_instances set archived_at=clock_timestamp() where id=${f.employee.id}`;
+            },
+          );
+          try {
+            await vi.waitFor(async () => {
+              expect(
+                await db`select cutoff from allrice_d_entry_a2_revocation_freezes
+                where organization_id=${f.person.organizationId} and scope_kind=${kind}`,
+              ).toHaveLength(1);
+            });
+            // An abandoned freeze cannot fall through while dispatch is live.
+            await db`update allrice_d_entry_a2_revocation_freezes set retry_until=statement_timestamp()-interval '1 second'
+              where organization_id=${f.person.organizationId} and scope_kind=${kind}`;
+            await expect(
+              database.hasDEntryAccountSourcesA2Freeze(db, f.person, [
+                f.employee.id,
+              ]),
+            ).resolves.toBe(true);
+
+            if (outcome === 'expired dispatch')
+              await db`update allrice_user_mcp_operation_receipts
+                set created_at=statement_timestamp()-interval '61 seconds' where id=${id}`;
+            else
+              await settleMcpRuntimeOperation(
+                db,
+                { ...f.person, appKey: 'gmail' },
+                id,
+                'unknown',
+                null,
+              );
+
+            await expect(mutation).resolves.toBeUndefined();
+          } finally {
+            await Promise.allSettled([mutation]);
+          }
+          if (kind === 'member')
+            expect(
+              await db`select active from allrice_memberships where id=${f.membershipId}`,
+            ).toEqual([{ active: false }]);
+          else
+            expect(
+              await db`select archived_at is not null as archived from allrice_employee_instances where id=${f.employee.id}`,
+            ).toEqual([{ archived: true }]);
+          await expect(store.hasUnfinishedWrites(f.host)).resolves.toBe(false);
+          await expect(predecessor()).resolves.toMatchObject({
+            writeBlocker: null,
+          });
+          await expect(
+            database.hasDEntryAccountSourcesA2Freeze(db, f.person, [
+              f.employee.id,
+            ]),
+          ).resolves.toBe(false);
+          expect(
+            await db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${id}`,
+          ).toEqual([{ finished_at: null }]);
+        } finally {
+          await f.close();
+        }
+      },
+      20_000,
+    );
 
     it.each(['succeeded', 'rejected'] as const)(
       'settles a native terminal after an MCP %s receipt commits before A2 close',
@@ -1254,10 +1357,15 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             outcome,
             null,
           );
+          await f.db`update allrice_user_mcp_operation_receipts
+            set native_session_id=${randomUUID()} where id=${id}`;
+          await expect(terminal()).resolves.toBe(false);
+          await f.db`update allrice_user_mcp_operation_receipts
+            set native_session_id=${f.root.nativeSessionId} where id=${id}`;
           await expect(terminal()).resolves.toBe(true);
           await expect(
             database.hasUnfinishedDEntryA2Writes(f.host, f.db),
-          ).resolves.toBe(true);
+          ).resolves.toBe(false);
           expect(provider).not.toHaveBeenCalled();
         } finally {
           await f.close();
@@ -1352,7 +1460,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           await expect(
             database.hasUnfinishedDEntryA2Writes(f.host, f.db),
-          ).resolves.toBe(true);
+          ).resolves.toBe(false);
           expect(provider).not.toHaveBeenCalled();
         } finally {
           await f.close();
@@ -1415,6 +1523,53 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
+    it('keeps the successful result when the A2 close fails after publication', async () => {
+      const provider = vi.fn<typeof fetch>(async () =>
+        Response.json({ successful: true, error: '', data: { sent: true } }),
+      );
+      const f = await setup(provider);
+      const close = vi
+        .spyOn(database, 'finishDEntryA2Write')
+        .mockRejectedValue(
+          Object.assign(new Error('fixture lock timeout'), { code: '55P03' }),
+        );
+      const warning = vi.spyOn(console, 'warn').mockImplementation(() => {});
+      try {
+        const callId = 'failed-a2-close';
+        const proof = f.proof('send_email', callId);
+        const id = accountMcpOperationId(proof);
+        const response = await f.invoke('send_email', callId, {
+          to: 'foo@example.test',
+          subject: 'fixture',
+          body: 'test',
+        });
+        expect(response.result).toMatchObject({
+          content: [{ type: 'text', text: expect.stringContaining('sent') }],
+          _meta: { [accountMcpResultKey]: { acknowledgement: id } },
+        });
+        await vi.waitFor(() => {
+          expect(warning).toHaveBeenCalledWith(
+            '[mcp-services] write registration close failed',
+          );
+        });
+        await expect(
+          readMcpRuntimeReceipt(f.context, 'gmail', id, f.db),
+        ).resolves.toMatchObject({ outcome: 'succeeded' });
+        expect(
+          await f.db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${id}`,
+        ).toEqual([{ finished_at: null }]);
+        await expect(
+          database.hasUnfinishedDEntryA2Writes(f.host, f.db),
+        ).resolves.toBe(false);
+        expect(provider).toHaveBeenCalledOnce();
+        expect(close).toHaveBeenCalled();
+      } finally {
+        close.mockRestore();
+        warning.mockRestore();
+        await f.close();
+      }
+    }, 20_000);
+
     it('blocks other writes to the same app while a provider dispatch is in flight', async () => {
       const entered = deferred<void>();
       const release = deferred<void>();
@@ -1447,7 +1602,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         });
         const secondTask = randomUUID();
         const wouldDispatch = randomUUID();
-        await expect(
+        const claimFromOtherTask = () =>
           f.db.begin(async (tx) => {
             await lockMcpRuntimeConnections(
               tx,
@@ -1469,10 +1624,21 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 argumentsDigest: mcpArgumentsDigest(args),
               },
             );
-          }),
-        ).resolves.toMatchObject({
+          });
+        await expect(claimFromOtherTask()).resolves.toMatchObject({
           claimed: false,
           receipt: { outcome: 'dispatching' },
+        });
+        const otherUnknown = randomUUID();
+        await f.db`insert into allrice_user_mcp_operation_receipts
+          (id,organization_id,workspace_id,person_id,app_key,employee_instance_id,native_session_id,
+           task_id,tool,connection_generation,arguments_digest,outcome,created_at)
+          select ${otherUnknown},organization_id,workspace_id,person_id,app_key,employee_instance_id,native_session_id,
+            ${secondTask},tool,connection_generation,arguments_digest,'unknown',statement_timestamp()-interval '61 seconds'
+          from allrice_user_mcp_operation_receipts where id=${accountMcpOperationId(f.proof('send_email', 'concurrent-a'))}`;
+        await expect(claimFromOtherTask()).resolves.toMatchObject({
+          claimed: false,
+          receipt: { id: otherUnknown, outcome: 'unknown' },
         });
         expect(provider).toHaveBeenCalledOnce();
         release.resolve();
@@ -1485,9 +1651,22 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           result: { content: expect.any(Array) },
         });
         expect(provider).toHaveBeenCalledTimes(2);
+        for (const callId of ['concurrent-a', 'concurrent-b'])
+          await expect(
+            readMcpRuntimeReceipt(
+              f.context,
+              'gmail',
+              accountMcpOperationId(f.proof('send_email', callId)),
+              f.db,
+            ),
+          ).resolves.toMatchObject({ outcome: 'succeeded' });
         await expect(
           readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
-        ).resolves.toBeNull();
+        ).resolves.toMatchObject({
+          id: otherUnknown,
+          outcome: 'unknown',
+          acknowledged_at: null,
+        });
       } finally {
         release.resolve();
         await Promise.allSettled([first]);
@@ -1495,30 +1674,59 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
-    it('uses one connection and fixed SQL to claim with 0, 1, 8 or 50 older unknown receipts', async () => {
+    async function seedHistoricalMcpReceipts(
+      f: Awaited<ReturnType<typeof setup>>,
+      count: number,
+    ) {
+      await f.db`insert into allrice_user_mcp_operation_receipts
+        (id,organization_id,workspace_id,person_id,app_key,employee_instance_id,
+          native_session_id,task_id,tool,connection_generation,arguments_digest,outcome,created_at)
+        select gen_random_uuid(),${f.person.organizationId},${f.person.workspaceId},${f.person.personId},
+          'gmail',${f.employee.id},${f.root.nativeSessionId},gen_random_uuid(),
+          'mcp__gmail__send_email',1,${mcpArgumentsDigest({})},'unknown',
+          statement_timestamp()-interval '10 minutes'
+        from generate_series(1,${count}::integer)`;
+    }
+
+    function claimGmailProbe(
+      f: Awaited<ReturnType<typeof setup>>,
+      id: string,
+      taskId: string,
+    ) {
+      return f.db.begin(async (tx) => {
+        await lockMcpRuntimeConnections(
+          tx,
+          f.person,
+          [f.employee.id],
+          ['gmail'],
+          true,
+        );
+        return claimMcpRuntimeOperation(
+          tx,
+          { ...f.person, appKey: 'gmail' },
+          {
+            id,
+            taskId,
+            nativeSessionId: f.root.nativeSessionId,
+            employeeInstanceId: f.employee.id,
+            generation: 1,
+            tool: 'mcp__gmail__send_email',
+            argumentsDigest: mcpArgumentsDigest({}),
+          },
+        );
+      });
+    }
+
+    it('uses one connection and three receipt statements independent of older unknown receipts', async () => {
       const f = await setup(vi.fn<typeof fetch>());
       const { db } = f;
       const originalDebug = db.options.debug;
       const scope = { ...f.person, appKey: 'gmail' as const };
-      const call = {
-        taskId: f.taskId,
-        nativeSessionId: f.root.nativeSessionId,
-        employeeInstanceId: f.employee.id,
-        generation: 1,
-        tool: 'mcp__gmail__send_email',
-        argumentsDigest: mcpArgumentsDigest({}),
-      };
       try {
         let previous = 0;
         const samples = [];
-        for (const size of [0, 1, 8, 50]) {
-          await db`insert into allrice_user_mcp_operation_receipts
-            (id,organization_id,workspace_id,person_id,app_key,employee_instance_id,
-              native_session_id,task_id,tool,connection_generation,arguments_digest,outcome)
-            select gen_random_uuid(),${scope.organizationId},${scope.workspaceId},${scope.personId},
-              ${scope.appKey},${call.employeeInstanceId},${call.nativeSessionId},gen_random_uuid(),
-              ${call.tool},${call.generation},${call.argumentsDigest},'unknown'
-            from generate_series(1,${size - previous}::integer)`;
+        for (const size of [0, 1, 8, 50, 600]) {
+          await seedHistoricalMcpReceipts(f, size - previous);
           previous = size;
           const connections = new Set<number>();
           let queries = 0;
@@ -1529,18 +1737,10 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           const id = randomUUID();
           const start = performance.now();
           try {
-            await expect(
-              db.begin(async (tx) => {
-                await lockMcpRuntimeConnections(
-                  tx,
-                  f.person,
-                  [f.employee.id],
-                  ['gmail'],
-                  true,
-                );
-                return claimMcpRuntimeOperation(tx, scope, { ...call, id });
-              }),
-            ).resolves.toEqual({ claimed: true, id });
+            await expect(claimGmailProbe(f, id, f.taskId)).resolves.toEqual({
+              claimed: true,
+              id,
+            });
           } finally {
             db.options.debug = originalDebug;
           }
@@ -1555,6 +1755,116 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       }
     }, 20_000);
 
+    it('bounds recent dispatch index work with 600 older unknown receipts', async () => {
+      // A separate subject keeps dead index entries from the write-count
+      // workload out of this fixture's single-recent-dispatch sample.
+      const f = await setup(vi.fn<typeof fetch>());
+      const { db } = f;
+      const originalDebug = db.options.debug;
+      type Statement = {
+        query: string;
+        parameters: NonNullable<Parameters<typeof db.unsafe>[1]>;
+      };
+      type PlanNode = {
+        'Node Type': string;
+        'Index Name'?: string;
+        'Index Cond'?: string;
+        'Relation Name'?: string;
+        'Actual Rows': number;
+        'Actual Loops': number;
+        'Rows Removed by Filter'?: number;
+        'Heap Fetches'?: number;
+        'Exact Heap Blocks'?: number;
+        'Lossy Heap Blocks'?: number;
+        Plans?: PlanNode[];
+      };
+      function planNodes(node: PlanNode): PlanNode[] {
+        return [node, ...(node.Plans ?? []).flatMap(planNodes)];
+      }
+      async function explain(statement: Statement) {
+        const [row] = await db.unsafe<{ 'QUERY PLAN': [{ Plan: PlanNode }] }[]>(
+          'explain (analyze, buffers, format json) ' + statement.query,
+          statement.parameters,
+        );
+        return planNodes(row!['QUERY PLAN'][0].Plan).filter(
+          (node) =>
+            node['Relation Name'] === 'allrice_user_mcp_operation_receipts' ||
+            node['Index Name']?.startsWith('allrice_user_mcp_receipts_'),
+        );
+      }
+      function assertRecentDispatchIndex(nodes: PlanNode[]) {
+        const range = nodes.find(
+          (node) =>
+            node['Index Name'] === 'allrice_user_mcp_receipts_unresolved',
+        );
+        expect(range?.['Index Cond']).toMatch(
+          /created_at[^\n]*statement_timestamp/,
+        );
+        expect(range!['Actual Rows'] * range!['Actual Loops']).toBe(1);
+        expect(nodes.some((node) => node['Node Type'] === 'Seq Scan')).toBe(
+          false,
+        );
+        for (const node of nodes) {
+          expect(node['Lossy Heap Blocks'] ?? 0).toBe(0);
+          expect(node['Exact Heap Blocks'] ?? 0).toBeLessThanOrEqual(1);
+          expect(node['Heap Fetches'] ?? 0).toBeLessThanOrEqual(1);
+          expect(node['Rows Removed by Filter'] ?? 0).toBeLessThanOrEqual(1);
+        }
+      }
+      try {
+        await seedHistoricalMcpReceipts(f, 600);
+        const inFlight = await registerOrphanedDispatch(
+          f,
+          f.proof('send_email', 'plan-recent'),
+          {},
+        );
+        await db`analyze allrice_user_mcp_operation_receipts`;
+        let claimStatement: Statement | undefined;
+        let rootStatement: Statement | undefined;
+        db.options.debug = (_connection, query, parameters) => {
+          if (query.includes('pending order by priority'))
+            claimStatement = { query, parameters };
+          if (query.includes('with recent_mcp_dispatches'))
+            rootStatement = { query, parameters };
+        };
+        try {
+          await expect(
+            claimGmailProbe(f, randomUUID(), randomUUID()),
+          ).resolves.toMatchObject({
+            claimed: false,
+            receipt: { id: inFlight, outcome: 'dispatching' },
+          });
+          await expect(
+            db.begin('read only', (tx) =>
+              database.hasUnsettledDEntryRootEffects(tx, f.root),
+            ),
+          ).resolves.toBe(true);
+        } finally {
+          db.options.debug = originalDebug;
+        }
+        if (!claimStatement) throw Error('Missing receipt admission statement');
+        if (!rootStatement) throw Error('Missing root effects statement');
+        const claimPlan = await explain(claimStatement);
+        console.info(
+          '[mcp-services] receipt admission against 600 historical rows',
+          JSON.stringify(claimPlan),
+        );
+        assertRecentDispatchIndex(claimPlan);
+        expect(claimPlan.map((node) => node['Index Name'])).toContain(
+          'allrice_user_mcp_receipts_task_pending',
+        );
+
+        const rootPlan = await explain(rootStatement);
+        console.info(
+          '[mcp-services] root effects against 600 historical receipts',
+          JSON.stringify(rootPlan),
+        );
+        assertRecentDispatchIndex(rootPlan);
+      } finally {
+        await f.close();
+      }
+    }, 20_000);
+
     it('settles explicit provider refusals without leaking details or blocking subsequent writes', async () => {
       const provider = vi.fn<typeof fetch>();
       provider
@@ -1564,8 +1874,8 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               error: {
                 message: 'private supplier validation',
                 code: 3702,
-                slug: 'fixture_invalid_parameters',
                 status: 400,
+                errors: [{ field: 'fixture_private_field' }],
               },
             },
             { status: 400 },
@@ -1585,7 +1895,7 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ),
         )
         .mockResolvedValueOnce(
-          Response.json({ successful: true, data: { sent: true } }),
+          Response.json({ successful: true, error: '', data: { sent: true } }),
         );
       const f = await setup(provider);
       try {
@@ -1609,12 +1919,28 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               f.db,
             ),
           ).resolves.toMatchObject({ outcome: 'rejected' });
+          await expect(
+            f.invoke('send_email', callId, args),
+          ).resolves.toMatchObject({
+            result: {
+              isError: true,
+              _meta: { [accountMcpResultKey]: { notDispatched: true } },
+            },
+          });
         }
         await expect(
           f.invoke('send_email', 'corrected', args),
         ).resolves.toMatchObject({
           result: { content: expect.any(Array) },
         });
+        await expect(
+          readMcpRuntimeReceipt(
+            f.context,
+            'gmail',
+            accountMcpOperationId(f.proof('send_email', 'corrected')),
+            f.db,
+          ),
+        ).resolves.toMatchObject({ outcome: 'succeeded' });
         expect(provider).toHaveBeenCalledTimes(3);
       } finally {
         await f.close();

@@ -5,12 +5,13 @@ import {
   type DEntryAccountVm,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
-import type { Sql, TransactionSql } from 'postgres';
+import type { ISql, Sql, TransactionSql } from 'postgres';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
+import { mcpDispatchCutoff } from './mcp-services/dispatch-cutoff.ts';
 
 export type DEntryA2RevocationScope = { organizationId: string } & (
   | { kind: 'instance'; workspaceId: string; employeeInstanceId: string }
@@ -169,7 +170,7 @@ async function currentWriteTarget(
     and (f.retry_until > clock_timestamp() or exists (
       select 1 from allrice_d_entry_a2_write_operations w
       where w.organization_id=f.organization_id
-        and w.finished_at is null and w.registration_seq <= f.cutoff
+        and ${activeDEntryA2Write(tx, 'w')} and w.registration_seq <= f.cutoff
         and (
           (f.scope_kind='instance' and w.workspace_id=f.workspace_id
             and w.employee_instance_id=f.subject_id)
@@ -241,39 +242,28 @@ function hostScope(
   return tx`${physicalScope(tx, host)} and generation=${host.generation} and job_id=${jobId}`;
 }
 
-/** Missing completion evidence is work. An account Host restart on the same
- * physical VM does not make its predecessor's registered writes disappear. */
+/** MCP provider dispatches have a bounded lifetime and an exact receipt.
+ * Other registered writes still need physical completion evidence. */
+export function activeDEntryA2Write(sql: ISql, tableAlias: string) {
+  const row = sql(tableAlias);
+  return sql`${row}.finished_at is null and not exists (
+    select 1 from allrice_user_mcp_operation_receipts receipt
+    where receipt.id=${row}.operation_id and receipt.organization_id=${row}.organization_id
+      and receipt.workspace_id=${row}.workspace_id and receipt.person_id=${row}.person_id
+      and receipt.employee_instance_id=${row}.employee_instance_id
+      and receipt.native_session_id=${row}.native_session_id
+      and (receipt.outcome <> 'dispatching'
+        or receipt.created_at <= ${mcpDispatchCutoff(sql)})
+  )`;
+}
+
+/** A Host restart on the same physical VM retains the predecessor's active writes. */
 export async function hasUnfinishedDEntryA2Writes(
   binding: DEntryAccountVm,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
 ): Promise<boolean> {
-  const [open] = await sql`select 1 from allrice_d_entry_a2_write_operations
-    where ${physicalScope(sql, binding)} and finished_at is null limit 1`;
-  return Boolean(open);
-}
-
-// In task settlement, an exact MCP receipt replaces the physical A2 close
-// as evidence of whether the provider call is still in flight.
-function noMcpReceiptPastDispatch(tx: TransactionSql) {
-  return tx`not exists (
-    select 1 from allrice_user_mcp_operation_receipts receipt
-    where receipt.id=w.operation_id and receipt.organization_id=w.organization_id
-      and receipt.workspace_id=w.workspace_id and receipt.person_id=w.person_id
-      and receipt.employee_instance_id=w.employee_instance_id
-      and receipt.native_session_id=w.native_session_id
-      and (receipt.outcome <> 'dispatching'
-        or receipt.created_at <= clock_timestamp() - interval '60 seconds')
-  )`;
-}
-
-/** Goal settlement retains the physical VM scope for other A2 writes. */
-export async function hasUnfinishedDEntryGoalWrites(
-  tx: TransactionSql,
-  host: DEntryAccountVm,
-): Promise<boolean> {
-  const [open] = await tx`select 1 from allrice_d_entry_a2_write_operations w
-    where ${physicalScope(tx, host)} and w.finished_at is null
-      and ${noMcpReceiptPastDispatch(tx)} limit 1`;
+  const [open] = await sql`select 1 from allrice_d_entry_a2_write_operations w
+    where ${physicalScope(sql, binding)} and ${activeDEntryA2Write(sql, 'w')} limit 1`;
   return Boolean(open);
 }
 
@@ -293,7 +283,7 @@ export async function hasUnfinishedDEntryTaskWrites(
   const [pending] = await tx`select 1 from allrice_d_entry_a2_write_operations w
     where w.organization_id=${host.organizationId} and w.person_id=${host.personId}
       and w.vm_id=${host.vmId} and w.workspace_id=${root.workspaceId}
-      and w.employee_instance_id=${root.employeeInstanceId} and w.finished_at is null
+      and w.employee_instance_id=${root.employeeInstanceId} and ${activeDEntryA2Write(tx, 'w')}
       and (w.native_session_id=${root.nativeSessionId} or exists (
         select 1 from allrice_d_entry_employee_sessions s
         where s.vm_id=w.vm_id and s.native_session_id=w.native_session_id and s.thread_id=${root.threadId}
@@ -302,7 +292,6 @@ export async function hasUnfinishedDEntryTaskWrites(
       ))
       and not (${allowCurrentPageTerminals} and w.page_terminal and w.generation=${host.generation}
         and w.instance_id=${host.instanceId} and w.lease_epoch=${host.leaseEpoch})
-      and ${noMcpReceiptPastDispatch(tx)}
     limit 1`;
   return Boolean(pending);
 }
@@ -533,8 +522,8 @@ async function openWriteCutoff(
         : tx`person_id=${scope.personId}
             and (${scope.workspaceId}::uuid is null or workspace_id=${scope.workspaceId})`;
   const [open] = await tx<{ cutoff: string | null }[]>`
-    select max(registration_seq) as cutoff from allrice_d_entry_a2_write_operations
-    where organization_id=${scope.organizationId} and finished_at is null and ${matches}`;
+    select max(registration_seq) as cutoff from allrice_d_entry_a2_write_operations w
+    where organization_id=${scope.organizationId} and ${activeDEntryA2Write(tx, 'w')} and ${matches}`;
   return open?.cutoff ?? null;
 }
 

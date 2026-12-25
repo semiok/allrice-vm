@@ -21,6 +21,7 @@ export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
 export { nativePromptAccepted } from './d-entry-first-prompt.ts';
 export {
+  activeDEntryA2Write,
   assertDEntryA2WriteOpen,
   DEntryA2WriteFrozenError,
   finishDEntryA2Write,
