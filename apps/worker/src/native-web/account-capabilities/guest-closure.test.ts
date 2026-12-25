@@ -1,7 +1,10 @@
-import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
-import { zstdCompressSync } from 'node:zlib';
+import { Context } from '@deepseek-ai/cordis';
+import { SessionId } from '@deepseek-ai/dsh-session';
+import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { afterEach, expect, it } from 'vitest';
 import type { NativeWebModelAdapter } from '../launch.js';
 import { setupNativeWebFixture } from '../owner.native.fixture.js';
@@ -69,12 +72,6 @@ it(
     const employee = '84ac6304-46d7-45f1-ad72-10846db1e745';
     const nativeSessionId = 'session-d210f445-8284-43fb-96c4-597113b8dfea';
     const cwd = '/work/employees/' + employee;
-    const retainedJournal = join(
-      home,
-      'sessions',
-      '--work-employees-' + employee + '--',
-      nativeSessionId,
-    );
     const original = await readFile(
       new URL(
         '../../harness/fixtures/dsh-journal-v4/contract-2/ordinary-tool/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000001/session.v4.jsonl',
@@ -82,18 +79,30 @@ it(
       ),
       'utf8',
     );
-    const [header, ...events] = original.split('\n');
-    await mkdir(retainedJournal, { recursive: true, mode: 0o700 });
-    await writeFile(
-      join(retainedJournal, 'session.v4.jsonl.zstd'),
-      zstdCompressSync(
-        [
-          JSON.stringify({ ...JSON.parse(header!), cwd, id: nativeSessionId }),
-          ...events,
-        ].join('\n'),
-      ),
-      { mode: 0o600 },
-    );
+    const [header, ...events] = original.trimEnd().split('\n');
+    const context = new Context();
+    const persistencePlugin = context.plugin(JsonlPersistence, {
+      root: join(home, 'sessions'),
+    });
+    try {
+      await persistencePlugin.await();
+      const persistence = context.get(
+        'sessionPersistence',
+      ) as SessionPersistence;
+      const writer = await persistence.create({
+        ...JSON.parse(header!),
+        cwd,
+        id: SessionId(nativeSessionId),
+      });
+      try {
+        await writer.append(events.map((line) => JSON.parse(line)));
+        await writer.flush();
+      } finally {
+        await writer.close();
+      }
+    } finally {
+      await persistencePlugin.dispose();
+    }
     const readTrajectory = (owner: typeof first.owner) =>
       owner.readAccountControl(
         '3'.repeat(64),
