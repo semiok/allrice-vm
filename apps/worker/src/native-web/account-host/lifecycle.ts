@@ -611,6 +611,7 @@ export function createAccountHostLifecycle(
               },
               secret,
               ...(configuration.nativeGoalEnabled && { goalEnabled: true }),
+              ...(configuration.nativeMcpServices && { mcpServices: true }),
             },
           },
           host,
@@ -634,6 +635,7 @@ export function createAccountHostLifecycle(
         secret,
         goalExpected: configuration.nativeGoalEnabled === true,
         stop: new AbortController(),
+        ...(configuration.nativeMcpServices && { mcpServices: true as const }),
         profiles: new Map(
           roster.entries.map((profile) => [
             profile.employeeInstanceId,
@@ -743,6 +745,9 @@ export function createAccountHostLifecycle(
           adapter,
           secret: recovered.data.secret,
           stop: new AbortController(),
+          ...(input.configuration.nativeMcpServices && {
+            mcpServices: true as const,
+          }),
           profiles: new Map(
             roster.entries.map((profile) => [
               profile.employeeInstanceId,

@@ -1218,6 +1218,8 @@ export function mountNativeModel({
             !selection.teamGrantEpoch &&
             !selection.teamHistorySubjects &&
             !selection.teamHistoryReturns &&
+            !selection.mcpHistory &&
+            !selection.mcpTools &&
             !selection.returnFileProofIds &&
             !selection.brandMediaGrant &&
             !selection.brandMediaHistory
@@ -1285,6 +1287,15 @@ export function mountNativeModel({
             throw Error(nativeModelDenial(session, selection, response));
           }
           const { reference } = await response.json();
+          const mcpModelExecution = response.headers.get(
+            'x-allrice-mcp-model-execution',
+          );
+          if (selection.mcpTools && opening && mcpModelExecution)
+            account?.recordMcpModelAttempt?.(
+              selection.sessionId,
+              mcpModelExecution,
+              opening,
+            );
           active.throwIfAborted();
           const liveLogins = response.headers.get(
             'x-allrice-live-disclosure-logins',

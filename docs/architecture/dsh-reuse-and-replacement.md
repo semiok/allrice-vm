@@ -842,6 +842,8 @@ MET-230 Stop Q（用户 2026-10-31 接受）：同一 `allrice-jsonrpc-lifecycle
 
 `allrice-managed-native-mcp-public-v2` composes official SDK 2.2 transport with the exported DSH tool-definition adapter. Per-request AllRice authorization, DNS-pinned egress, cancellation, frozen names/schema, unknown-effect classification and zero automatic transport reconnect retries remain required. It does not copy the upstream client plugin.
 
+`allrice-account-mcp-call-provenance-v1` mounts the public DSH rc.4 `McpClientHost` in the executing Agent's Cordis scope. DSH owns tool discovery, on-demand schemas and result handling. AllRice uses the public tool execution signal and token to constrain one managed HTTP request to the committed native assistant call and current Account Host task. The provider account and credentials stay on the Worker. The Worker admits writes through the Postgres receipt ledger and the model and Web publication seams recheck source authority. The compatibility evidence is `apps/worker/src/mcp-services/g0-dsh-on-demand-seam.test.ts` and `apps/worker/src/native-web/account-capabilities/mcp/registration.test.ts`.
+
 `allrice-private-v4-payload-validation-v2` keeps the four exact AllRice event payloads and chronology in AllRice. Historical private V0/V3 files are never opened as new V4 roots or rewritten: the installed generation refuses them, and no Worker keeps an older reader (retained slots were removed in MET-221). Unsupported migration remains an explicit refusal.
 
 The five physical 0.1.5 patches and the old administrator host were removed with that generation (MET-221, 2026-10-25). The workspace now resolves one DSH generation, so no importer can borrow another generation's Cordis/DSH services; `pnpm dsh:verify` enforces it.

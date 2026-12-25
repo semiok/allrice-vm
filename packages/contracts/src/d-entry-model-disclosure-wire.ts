@@ -75,6 +75,24 @@ export function modelSourceHistoryProofSchema(z: typeof Zod) {
   ]);
 }
 
+export const mcpModelHistoryLimit = 128;
+
+export function mcpModelHistoryPinSchema(z: typeof Zod) {
+  return z.strictObject({
+    workspaceId: z.uuid(),
+    employeeInstanceId: z.uuid(),
+    appKey: z.enum(['feishu', 'notion', 'github', 'linear', 'gmail']),
+    generation: z.int().positive(),
+    feishuAppId: z.string().min(1).max(256).optional(),
+    feishuRevision: z.int().nonnegative().optional(),
+    feishuTool: z.string().min(1).max(64).optional(),
+  });
+}
+
+export type McpModelHistoryPin = Zod.infer<
+  ReturnType<typeof mcpModelHistoryPinSchema>
+>;
+
 /** Shared by the Web publisher and the sealed Guest journal. */
 export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
   return z
@@ -107,6 +125,10 @@ export function dEntryModelDisclosureProofSchema(z: typeof Zod) {
             .max(modelSourceHistoryLimit)
             .optional(),
         })
+        .optional(),
+      mcpHistory: z
+        .array(mcpModelHistoryPinSchema(z))
+        .max(mcpModelHistoryLimit)
         .optional(),
       liveLoginIds: z.array(z.uuid()).min(1).optional(),
     })

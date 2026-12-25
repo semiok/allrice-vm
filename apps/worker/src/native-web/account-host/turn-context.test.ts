@@ -130,7 +130,14 @@ it.each([
       loginSessionId: randomUUID(),
       input: source,
     };
-    const tx = vi.fn().mockResolvedValueOnce([]).mockResolvedValueOnce([task]);
+    const query = vi
+      .fn()
+      .mockResolvedValueOnce([])
+      .mockResolvedValueOnce([task]);
+    // postgres.js builds SQL fragments lazily. Only an awaited query reads rows.
+    const tx = (): PromiseLike<unknown[]> => ({
+      then: (resolve, reject) => query().then(resolve, reject),
+    });
     vi.mocked(withDatabaseShortRead).mockImplementation((signal, read) =>
       read(tx as never, signal),
     );
@@ -186,6 +193,8 @@ it.each([
             }
           : null,
       });
+      await expect(result).resolves.not.toHaveProperty('mcpCandidate');
+      expect(query).toHaveBeenCalledTimes(2);
       expect(readGuestBrandMediaGrant).toHaveBeenCalledTimes(brandReads);
       expect(prepareAccountGuestVocationalRead).toHaveBeenCalledTimes(
         catalogReads,

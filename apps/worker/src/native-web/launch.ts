@@ -79,6 +79,7 @@ export type NativeWebConfiguration = Readonly<{
           seal: { runtimeDigest: string; bwrapSha256: string };
           secret: string;
           goalEnabled?: true;
+          mcpServices?: true;
         }>;
       }>
   );
@@ -364,6 +365,7 @@ export async function prepareNativeWebLaunch(
         reverseOrigin: modelAdapter.origin,
         ...(modelAdapter.webSearchEnabled && { webSearchEnabled: true }),
         ...(goalEnabled && { goalEnabled: true }),
+        ...(config.account.mcpServices && { mcpServices: true }),
         attachmentUploadMaxBytes: accountAttachmentMaxBytes,
         previewMaxBytes: accountPreviewMaxBytes,
         egressCapability: modelAdapter.capability,

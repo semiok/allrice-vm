@@ -1,3 +1,4 @@
+import { feishuToolGrants } from '../providers/feishu-scopes.js';
 import { addAbortListener } from 'node:events';
 import type { RequestContext } from '@allrice/contracts';
 import {
@@ -16,6 +17,26 @@ import {
 import type { OrganizationFeishuApp } from '../organization-feishu.js';
 import type { createFeishuOAuth } from './feishu.js';
 
+const refreshAdvanceMs = 15_000;
+type Refreshed = ReturnType<typeof decryptFeishuCredentials> & {
+  credentialRevision: number;
+};
+const refreshing = new WeakMap<
+  ReturnType<typeof mcpDatabase>,
+  Map<string, Promise<Refreshed>>
+>();
+
+function waitForRefresh(settlement: Promise<Refreshed>, signal: AbortSignal) {
+  signal.throwIfAborted();
+  let listener!: ReturnType<typeof addAbortListener>;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    listener = addAbortListener(signal, () => reject(signal.reason));
+  });
+  return Promise.race([settlement, stopped]).finally(() =>
+    listener[Symbol.dispose](),
+  );
+}
+
 export async function refreshFeishuCredentials(
   context: RequestContext,
   binding: OrganizationFeishuApp,
@@ -23,10 +44,11 @@ export async function refreshFeishuCredentials(
   signal: AbortSignal,
   lifetime: AbortSignal,
   sql = mcpDatabase(),
+  expected?: NonNullable<Awaited<ReturnType<typeof readMcpConnection>>>,
 ) {
   signal.throwIfAborted();
   const scope = { ...mcpServiceScope(context), appKey: 'feishu' as const };
-  const row = await readMcpConnection(sql, scope);
+  const row = expected ?? (await readMcpConnection(sql, scope));
   if (
     !row ||
     row.status !== 'active' ||
@@ -49,18 +71,57 @@ export async function refreshFeishuCredentials(
   );
   const now = Date.now();
   signal.throwIfAborted();
-  if (read.accessExpiresAt > now + 5_000 && !row.refresh_unconfirmed)
-    return read;
+  if (read.accessExpiresAt > now + refreshAdvanceMs && !row.refresh_unconfirmed)
+    return { ...read, credentialRevision: version.credentialRevision };
   if (read.refreshExpiresAt <= now && !row.refresh_unconfirmed) {
     await expireMcpFeishuCredentials(context, version, sql);
     throw new McpServiceError('MCP_REAUTHORIZATION_REQUIRED');
   }
   signal.throwIfAborted();
-  const lease = await claimMcpFeishuRefresh(context, version, sql);
+  let pending = refreshing.get(sql);
+  if (!pending) refreshing.set(sql, (pending = new Map()));
+  const identity = JSON.stringify([
+    scope.organizationId,
+    scope.workspaceId,
+    scope.personId,
+    binding.appId,
+    binding.revision,
+    version.generation,
+    version.credentialRevision,
+  ]);
+  const existing = pending.get(identity);
+  if (existing) return waitForRefresh(existing, signal);
 
   // Once claimed, the rotating token is owned by the Worker. Caller
   // cancellation stops delivery, while the Worker still persists the result.
-  const settlement = (async () => {
+  const settlement: Promise<Refreshed> = (async () => {
+    lifetime.throwIfAborted();
+    const current = await readMcpConnection(sql, scope);
+    if (
+      current?.status !== 'active' ||
+      !current.encrypted_credentials ||
+      current.connection_generation !== version.generation ||
+      current.oauth_app_id !== binding.appId ||
+      current.oauth_app_revision !== binding.revision
+    )
+      throw new McpServiceError('MCP_CONNECTION_CHANGED');
+    if (current.credential_revision !== version.credentialRevision) {
+      if (current.refresh_unconfirmed)
+        throw new McpServiceError('MCP_REFRESH_IN_PROGRESS');
+      return {
+        ...decryptFeishuCredentials(
+          current.encrypted_credentials,
+          binding.key,
+          scope,
+          {
+            ...version,
+            credentialRevision: current.credential_revision,
+          },
+        ),
+        credentialRevision: current.credential_revision,
+      };
+    }
+    const lease = await claimMcpFeishuRefresh(context, version, sql);
     let next;
     try {
       next = await provider.refresh(
@@ -79,7 +140,12 @@ export async function refreshFeishuCredentials(
       credentialRevision: nextRevision,
     });
     try {
-      await settleMcpFeishuRefresh(context, lease, envelope, sql);
+      await settleMcpFeishuRefresh(
+        context,
+        lease,
+        { envelope, tools: feishuToolGrants(next.scope) },
+        sql,
+      );
     } catch (error) {
       // The exact ciphertext witnesses a commit whose acknowledgement was lost.
       const current = await readMcpConnection(sql, scope);
@@ -94,16 +160,10 @@ export async function refreshFeishuCredentials(
       )
         throw error;
     }
-    return next;
+    return { ...next, credentialRevision: nextRevision };
   })();
 
-  let listener!: ReturnType<typeof addAbortListener>;
-  const stopped = new Promise<never>((_resolve, reject) => {
-    listener = addAbortListener(signal, () => reject(signal.reason));
-  });
-  try {
-    return await Promise.race([settlement, stopped]);
-  } finally {
-    listener[Symbol.dispose]();
-  }
+  pending.set(identity, settlement);
+  void settlement.finally(() => pending.delete(identity)).catch(() => {});
+  return waitForRefresh(settlement, signal);
 }

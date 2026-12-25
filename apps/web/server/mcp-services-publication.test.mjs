@@ -1,11 +1,24 @@
 import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
-import { createServer, get } from 'node:http';
+import { createServer, request } from 'node:http';
 import { deferMcpServicesHttpReply } from '@allrice/database/mcp-services';
 import { expect, it } from 'vitest';
 import { handleMcpServicesHttpPublication } from './mcp-services-publication.mjs';
 
-it('publishes HTML through ServerResponse only after admission and drops a disconnected response', async () => {
+const receipts = '/api/v1/me/mcp-services/feishu/receipts';
+const receipt = `${receipts}/c34698b2-45c6-4bc6-849e-ce24e5e7b4c6`;
+
+it.each([
+  ['GET', '/api/v1/mcp/oauth/feishu/callback'],
+  ['GET', receipts],
+  ['GET', receipt],
+  ['POST', receipt],
+])(
+  '%s %s waits for admission and drops a disconnected response',
+  verifyPublication,
+);
+
+async function verifyPublication(method, path) {
   const scenario = () => ({
     started: Promise.withResolvers(),
     release: Promise.withResolvers(),
@@ -44,13 +57,17 @@ it('publishes HTML through ServerResponse only after admission and drops a disco
       });
       response.flushHeaders();
       response.end();
-      exchange.started.resolve({ deferred, headersSent: response.headersSent });
+      exchange.started.resolve({
+        deferred,
+        headersSent: response.headersSent,
+      });
     });
   });
   server.listen(0, '127.0.0.1');
   await once(server, 'listening');
-  const url = `http://127.0.0.1:${server.address().port}/api/v1/mcp/oauth/feishu/callback`;
-  const kept = get(url);
+  const url = `http://127.0.0.1:${server.address().port}${path}`;
+  const sendRequest = (url) => request(url, { method }).end();
+  const kept = sendRequest(url);
   let dropped;
   try {
     const incoming = once(kept, 'response');
@@ -73,7 +90,7 @@ it('publishes HTML through ServerResponse only after admission and drops a disco
     expect(Buffer.concat(chunks).toString()).toBe(body);
     expect(admitted.writes).toBe(1);
 
-    dropped = get(`${url}?abandon`);
+    dropped = sendRequest(`${url}?abandon`);
     const disconnected = once(dropped, 'error');
     expect(await abandoned.started.promise).toEqual({
       deferred: true,
@@ -93,4 +110,4 @@ it('publishes HTML through ServerResponse only after admission and drops a disco
     server.closeAllConnections();
     await new Promise((resolve) => server.close(resolve));
   }
-});
+}

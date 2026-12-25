@@ -6,6 +6,9 @@ const connection = /^\/api\/v1\/me\/mcp-services\/[^/]+$/u;
 const connect = /^\/api\/v1\/me\/mcp-services\/[^/]+\/connect$/u;
 const oauthCallback = /^\/api\/v1\/mcp\/oauth\/(?:feishu|composio)\/callback$/u;
 const employeeMatrix = /^\/api\/v1\/me\/mcp-services\/[^/]+\/employees$/u;
+const pendingReceipt = /^\/api\/v1\/me\/mcp-services\/[^/]+\/receipts$/u;
+const operationReceipt =
+  /^\/api\/v1\/me\/mcp-services\/[^/]+\/receipts\/[^/]+$/u;
 
 export function handleMcpServicesHttpPublication(request, response, handle) {
   let path;
@@ -20,7 +23,10 @@ export function handleMcpServicesHttpPublication(request, response, handle) {
   }
   if (!(
     (request.method === 'GET' &&
-      (path === directory || oauthCallback.test(path))) ||
+      (path === directory ||
+        oauthCallback.test(path) ||
+        pendingReceipt.test(path))) ||
+    (['GET', 'POST'].includes(request.method) && operationReceipt.test(path)) ||
     (['GET', 'PUT'].includes(request.method) && employeeMatrix.test(path)) ||
     (request.method === 'POST' && connect.test(path)) ||
     (request.method === 'DELETE' && connection.test(path))

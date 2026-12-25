@@ -39,6 +39,16 @@ export const writingGetCalls: readonly {
     reason:
       'MCP-PR1 S1 final response publication holds the native login, scope and membership locks through the synchronous response write. Reads and provider calls before this transaction stay audited.',
   })),
+  ...[
+    'apps/web/app/api/v1/me/mcp-services/[app]/receipts/route.ts',
+    'apps/web/app/api/v1/me/mcp-services/[app]/receipts/[receiptId]/route.ts',
+  ].map((route) => ({
+    route,
+    file: 'packages/database/src/mcp-services/http-publication.ts',
+    owner: 'publishMcpServicesReply',
+    reason:
+      'MCP-PR2 S1 final receipt publication uses the existing login and membership locks through the synchronous response write. The receipt query remains audited.',
+  })),
   ...[MCP_DIRECTORY, MCP_EMPLOYEES].map((route) => ({
     route,
     file: 'packages/database/src/mcp-services/connections.ts',

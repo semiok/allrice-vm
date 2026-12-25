@@ -1,6 +1,6 @@
 import { accountTeamHistoryReferenceLimit } from '../account-capabilities/team-lease-wire.js';
 import { randomUUID, timingSafeEqual } from 'node:crypto';
-import type { ServerResponse } from 'node:http';
+import type { IncomingMessage, ServerResponse } from 'node:http';
 import { sameDEntryAccountVm, type RequestContext } from '@allrice/contracts';
 import {
   DataAccessError,
@@ -181,11 +181,17 @@ export function createAccountHostReverseService(
   }: Pick<AccountHostNative, 'assertExact'> &
     Partial<Pick<AccountHostNative, 'withDedicatedRead'>>,
   dispatchCapability: AccountHostCapabilityHandler,
+  protocol?: {
+    path: string;
+    timeoutMs: number;
+    decode(request: IncomingMessage, body: unknown): AccountHostReverseCommand;
+  },
 ): ProductionAccountControlService {
   return {
     id: 'account-control',
-    path: '/v1/account-control',
+    path: protocol?.path ?? '/v1/account-control',
     method: 'POST',
+    ...(protocol && { methodNotAllowed: true, timeoutMs: protocol.timeoutMs }),
     admissionOwner: 'service',
     async resolve(request, binding, signal) {
       const received = performance.now();
@@ -210,7 +216,9 @@ export function createAccountHostReverseService(
         chunks.push(chunk);
       }
       const raw: unknown = JSON.parse(Buffer.concat(chunks).toString('utf8'));
-      const parsed = reverseRequest.safeParse(raw);
+      const parsed = protocol
+        ? { success: true as const, data: protocol.decode(request, raw) }
+        : reverseRequest.safeParse(raw);
       if (!parsed.success) {
         if (raw && typeof raw === 'object' && 'command' in raw) {
           if (raw.command === 'brand-media')
@@ -227,6 +235,7 @@ export function createAccountHostReverseService(
           : 0;
       if (
         bytes > 4096 &&
+        !protocol &&
         !(
           body.command === 'brand-media-ai' ||
           (body.command === 'brand-media' &&

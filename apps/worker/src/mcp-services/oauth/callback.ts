@@ -1,3 +1,5 @@
+import { feishuToolGrants } from '../providers/feishu-scopes.js';
+import { pinnedMcpProviderFetch } from '../providers/execute.js';
 import { randomBytes } from 'node:crypto';
 import type { RequestContext } from '@allrice/contracts';
 import type {
@@ -45,11 +47,11 @@ export function createMcpServicesOAuth(
     sql?: ReturnType<typeof mcpDatabase>;
     lifetime?: AbortSignal;
     fetchProvider?: typeof fetch;
-    configuration?: ReturnType<typeof configuration>;
+    configuration?: ReturnType<typeof mcpServicesConfiguration>;
   } = {},
 ) {
-  const fetchProvider = options.fetchProvider ?? fetch;
-  const config = options.configuration ?? configuration();
+  const fetchProvider = options.fetchProvider ?? pinnedMcpProviderFetch;
+  const config = options.configuration ?? mcpServicesConfiguration();
   const lifetime = options.lifetime ?? new AbortController().signal;
   const feishu = createFeishuOAuth(fetchProvider);
   const hosted = createComposioOAuth(fetchProvider);
@@ -427,6 +429,7 @@ export function createMcpServicesOAuth(
           );
           return {
             label,
+            feishuToolGrants: feishuToolGrants(credentials.scope),
             sealCredentials: (credentialRevision: number) =>
               encryptFeishuCredentials(credentials, app.key, scope, {
                 generation: attempt.target_connection_generation,
@@ -541,7 +544,7 @@ export function createMcpServicesOAuth(
   };
 }
 
-function configuration() {
+export function mcpServicesConfiguration() {
   return {
     callbackOrigin: process.env.ALLRICE_MCP_OAUTH_CALLBACK_ORIGIN,
     feishu: {

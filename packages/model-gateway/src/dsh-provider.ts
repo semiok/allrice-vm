@@ -1,3 +1,4 @@
+import type { McpModelHistoryPin } from '@allrice/contracts/d-entry-model-disclosure-wire';
 import {
   MODEL_PERSONAL_MEMORY_HEADER,
   MODEL_PERSONAL_MEMORY_FIELD,
@@ -45,6 +46,8 @@ type TeamHistory = {
 };
 
 type TeamModelProof = TeamHistory & {
+  mcpHistory?: readonly McpModelHistoryPin[];
+  mcpTools?: readonly McpModelHistoryPin[];
   delegationOffered?: true;
   grantEpoch?: string;
   subagentGrantEpoch?: string;
@@ -123,6 +126,8 @@ type ManagedGuestModelCall = {
         teamGrantEpoch?: string;
         teamDelegationOffered?: true;
         subagentGrantEpoch?: string;
+        mcpHistory?: readonly McpModelHistoryPin[];
+        mcpTools?: readonly McpModelHistoryPin[];
         brandMediaGrant?: string;
         brandMediaHistory?: readonly BrandMediaHistoryProof[];
         skillHistoryFence?: string;
@@ -377,6 +382,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
           ...(team?.teamHistoryReturns?.length && {
             teamHistoryReturns: team.teamHistoryReturns,
           }),
+          ...(team?.mcpHistory?.length && { mcpHistory: team.mcpHistory }),
+          ...(team?.mcpTools?.length && { mcpTools: team.mcpTools }),
           ...(team?.subagentGrantEpoch && {
             subagentGrantEpoch: team.subagentGrantEpoch,
           }),

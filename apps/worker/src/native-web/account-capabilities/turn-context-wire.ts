@@ -76,6 +76,7 @@ export function accountTurnContextReceipts(z: typeof Zod) {
       vocational: z.array(z.string()).optional(),
     }),
     brandMediaGrant: accountBrandMediaGrantReceipt(z).nullable(),
+    mcpCandidate: z.boolean().optional(),
   });
   const pending = z.strictObject({
     status: z.literal(accountTurnBindingPending.status),

@@ -1,3 +1,9 @@
+import { mcpServicesConfiguration } from '../mcp-services/oauth/callback.js';
+import {
+  createAccountMcpGateway,
+  decodeAccountMcpRequest,
+} from '../mcp-services/runtime/gateway.js';
+import { accountMcpPath } from './account-capabilities/mcp/wire.js';
 import { createAccountHostCapabilityHandler } from './account-host/capabilities.js';
 import { createAccountHostDelegate } from './account-host/delegation.js';
 import { createAccountHostDocument } from './account-host/document.js';
@@ -27,6 +33,13 @@ export {
 export { AccountGuestReadSessionRequestSchema } from './account-host/wire.js';
 
 export function createProductionStageAAccountControl(input: AccountHostInput) {
+  const configuration = mcpServicesConfiguration();
+  const mcpEnabled = Boolean(
+    configuration.feishu.credentialsKey ||
+    (configuration.hosted.apiKey &&
+      configuration.hosted.entitySecret &&
+      Object.values(configuration.hosted.apps).some(Boolean)),
+  );
   const entries = new Map<string, Entry>();
   const uploads: AccountHostUploads = new Map();
   const state = { entries, uploads };
@@ -40,7 +53,18 @@ export function createProductionStageAAccountControl(input: AccountHostInput) {
     recover,
     recoverPromptAcceptance,
     close,
-  } = createAccountHostLifecycle(input, entries, uploads, native, inbox);
+  } = createAccountHostLifecycle(
+    mcpEnabled
+      ? {
+          ...input,
+          configuration: { ...input.configuration, nativeMcpServices: true },
+        }
+      : input,
+    entries,
+    uploads,
+    native,
+    inbox,
+  );
   const dispatch = createAccountHostCapabilityHandler(
     input,
     state,
@@ -48,10 +72,23 @@ export function createProductionStageAAccountControl(input: AccountHostInput) {
     delegate,
   );
   const service = createAccountHostReverseService(entries, native, dispatch);
+  const mcpService = mcpEnabled
+    ? createAccountHostReverseService(
+        entries,
+        native,
+        createAccountMcpGateway({ lifetime: input.lifetime, configuration }),
+        {
+          path: accountMcpPath,
+          timeoutMs: 45_000,
+          decode: decodeAccountMcpRequest,
+        },
+      )
+    : undefined;
 
   return {
     control,
     service,
+    mcpService,
     currentModel,
     runJournalOwners,
     recover,

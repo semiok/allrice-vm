@@ -14,6 +14,8 @@ import {
 } from '@allrice/contracts/mcp-services';
 import { isPlatformAdmin, withQueuedDatabaseRead } from '@allrice/database';
 import {
+  acknowledgeMcpRuntimeReceipt,
+  readMcpRuntimeReceipt,
   McpServiceError,
   mcpServiceProblem,
   mcpServiceScope,
@@ -542,4 +544,70 @@ export async function getMcpOAuthCallback(request: Request, route: OAuthRoute) {
   } catch (error) {
     return popup('failed', notificationOrigin, mcpServiceProblem(error));
   }
+}
+
+type ReceiptRoute = { params: Promise<{ app: string; receiptId: string }> };
+
+async function projectMcpReceipt(
+  context: Awaited<ReturnType<typeof authority>>,
+  app: McpServiceAppKey,
+  id: string | null,
+  tx?: McpServiceReadTransaction,
+) {
+  const row = await readMcpRuntimeReceipt(context, app, id, tx);
+  return {
+    receipt: row && {
+      id: row.id,
+      tool: row.tool,
+      outcome: row.outcome,
+      providerReference: row.provider_reference,
+    },
+  };
+}
+
+export function getPendingMcpServiceReceipt(request: Request, route: AppRoute) {
+  return publishResource(request, async (publish) => {
+    const app = await parseApp(route);
+    const context = await authority(request);
+    await publish(context, (tx) => projectMcpReceipt(context, app, null, tx));
+  });
+}
+
+async function parseReceipt(route: ReceiptRoute) {
+  const { app, receiptId } = await route.params;
+  return {
+    app: McpServiceAppKeySchema.parse(app),
+    id: z.uuid().parse(receiptId),
+  };
+}
+
+export function getMcpServiceReceipt(request: Request, route: ReceiptRoute) {
+  return publishResource(request, async (publish) => {
+    const { app, id } = await parseReceipt(route);
+    const context = await authority(request);
+    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
+  });
+}
+
+export function acknowledgeMcpServiceReceipt(
+  request: Request,
+  route: ReceiptRoute,
+) {
+  return publishResource(request, async (publish) => {
+    const { app, id } = await parseReceipt(route);
+    writeOrigin(request);
+    z.strictObject({ checkedProvider: z.literal(true) }).parse(
+      await bodyJson(request),
+    );
+    const context = await authority(request);
+    await acknowledgeMcpRuntimeReceipt(context, app, id, undefined, {
+      portalExpiresAt: brandMediaPortalDeadline(
+        request,
+        context,
+        context.workspaceId,
+      ),
+      signal: request.signal,
+    });
+    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
+  });
 }

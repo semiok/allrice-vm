@@ -48,7 +48,7 @@ import {
   accountTeamToolHistory,
 } from './team-history.js';
 
-type AccountGuestReverse = {
+export type AccountGuestReverse = {
   host: DEntryAccountHostKey;
   secret: string;
   reverseOrigin: string;

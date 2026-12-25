@@ -7,11 +7,13 @@ export {
   isConfirmedMcpPublicationRollback,
   mcpServiceScope,
   type Envelope,
+  type McpServiceAppScope,
   type McpServiceScope,
   type McpOAuthAppBinding,
   type McpOAuthProvider,
 } from './common.ts';
 export {
+  bplabsFeishuOrganizationId,
   readOrganizationFeishuSettings,
   isBplabsFeishuOrganization,
   type OrganizationFeishuSettings,
@@ -56,3 +58,19 @@ export {
   withMcpServicesHttpPublication,
   type McpServiceReadTransaction,
 } from './http-publication.ts';
+export {
+  acknowledgeDeliveredMcpOperation,
+  acknowledgeMcpRuntimeReceipt,
+  claimMcpRuntimeOperation,
+  lockMcpRuntimeConnections,
+  pinMcpGoalModelAttempt,
+  readMcpRuntimeConnections,
+  readMcpRuntimeDisclosure,
+  readMcpRuntimeReceipt,
+  settleMcpRuntimeOperation,
+  mcpDisclosureKey,
+  type McpDisclosurePin,
+  type McpReceiptIdentity,
+  type McpRuntimePrincipal,
+} from './runtime.ts';
+export { withMcpServiceTransaction } from './common.ts';

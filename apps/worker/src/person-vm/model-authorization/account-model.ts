@@ -1,3 +1,10 @@
+import type { McpModelHistoryPin } from '@allrice/contracts/d-entry-model-disclosure-wire';
+import {
+  lockMcpRuntimeConnections,
+  mcpDisclosureKey,
+  mcpServiceScope,
+  readMcpRuntimeDisclosure,
+} from '@allrice/database/mcp-services';
 import { deliverAccountModel } from './account-model-delivery.js';
 import { assertTeamModelGrant } from './account-model-team.js';
 import {
@@ -1157,16 +1164,51 @@ export function createProductionAccountModel(
       teamReturnTask !== null ||
       protectTeamHistory ||
       protectMaterialHistory ||
+      Boolean(wanted.mcpHistory?.length) ||
       capability !== undefined ||
       forwardedFiles ||
       Boolean(wanted.returnFileProofIds?.length);
     const assertSubagentGrant = createAccountSubagentModelCheck();
+    const offeredMcp = wanted.mcpTools ?? [];
+    if (
+      offeredMcp.length &&
+      (teamReturnTask ||
+        offeredMcp.some(
+          (pin) =>
+            pin.workspaceId !== session.workspaceId ||
+            pin.employeeInstanceId !== session.employeeInstanceId,
+        ))
+    )
+      return denied();
+    const mcpHistory = wanted.mcpHistory ?? [];
+    const mcpAtFirstWrite = [...offeredMcp, ...mcpHistory];
+    async function assertMcpAccess(
+      tx: BusinessTransaction,
+      pins: readonly McpModelHistoryPin[],
+      locked: boolean,
+    ) {
+      if (!pins.length) return;
+      const scope = mcpServiceScope(context);
+      if (locked)
+        await lockMcpRuntimeConnections(
+          tx,
+          scope,
+          [...new Set(pins.map((pin) => pin.employeeInstanceId))],
+          [...new Set(pins.map((pin) => pin.appKey))],
+          false,
+          [...new Set(pins.map((pin) => pin.workspaceId))],
+        );
+      const allowed = await readMcpRuntimeDisclosure(tx, scope, pins);
+      if (!pins.every((pin) => allowed.has(mcpDisclosureKey(pin))))
+        return denied();
+    }
     async function assertPluginGrants(
       signal: AbortSignal,
       tx?: BusinessTransaction,
       readLockedPrincipal?: () => Promise<ContentPrincipal | null>,
       pinnedLoginDeadline?: number,
       sources: readonly ModelSourceHistoryProof[] | undefined = materialHistory,
+      mcpPins: readonly McpModelHistoryPin[] = mcpAtFirstWrite,
     ) {
       const checks: (() => void)[] = [];
       const readGrants = async (
@@ -1201,6 +1243,7 @@ export function createProductionAccountModel(
             tx !== undefined,
           );
         await assertTeamGrant(active, sql, tx);
+        await assertMcpAccess(sql, mcpPins, tx !== undefined);
       };
       if (tx) await readGrants(tx, signal);
       else if (capability?.locksOnRead)
@@ -1209,7 +1252,8 @@ export function createProductionAccountModel(
         capability ||
         sources?.length ||
         wanted.subagentGrantEpoch ||
-        wanted.teamGrantEpoch
+        wanted.teamGrantEpoch ||
+        mcpPins.length
       )
         await withDatabaseShortRead(signal, readGrants, getDatabase());
       const assertHistoryCurrent =
@@ -1307,6 +1351,7 @@ export function createProductionAccountModel(
         capability ||
         materialHistory?.length ||
         currentMaterial?.length ||
+        wanted.mcpHistory?.length ||
         wanted.returnFileProofIds?.length,
       );
       const allowSucceeded = allowSucceededTerminal && kind === 'session-title';
@@ -1449,6 +1494,7 @@ export function createProductionAccountModel(
                   active,
                   true,
                 );
+                await assertMcpAccess(tx, mcpHistory, true);
                 assertCurrent = () => {
                   assertMaterial?.();
                   assertCapability?.();
@@ -1681,6 +1727,7 @@ export function createProductionAccountModel(
         readLockedPrincipal,
         pinnedLoginDeadline,
         sources,
+        phase === 'first-write' ? mcpAtFirstWrite : mcpHistory,
       );
       if (teamReturnTask && !wanted.teamGrantEpoch)
         await assertFirstWriteRecipient(signal, tx);
@@ -1846,6 +1893,7 @@ export function createProductionAccountModel(
       !wanted.teamGrantEpoch &&
       !wanted.teamHistorySubjects &&
       !wanted.teamHistoryReturns &&
+      !mcpAtFirstWrite.length &&
       !capability;
     const admitted = new WeakSet<NativeModelBusinessAdmission>();
     const sessionGate = createDEntryEmployeeSessionGate(proofSessions);
@@ -2086,6 +2134,7 @@ export function createProductionAccountModel(
       requiresCompleteModelRequest: Boolean(
         draftSkills ||
         protectMaterialHistory ||
+        wanted.mcpHistory?.length ||
         capability?.requiresCompleteModelRequest ||
         forwardedFiles ||
         wanted.returnFileProofIds?.length,
@@ -2132,7 +2181,8 @@ export function createProductionAccountModel(
         materialHistory ||
         wanted.subagentGrantEpoch ||
         wanted.skillHistoryFence ||
-        wanted.returnFileProofIds?.length
+        wanted.returnFileProofIds?.length ||
+        mcpAtFirstWrite.length
           ? async (...args: Parameters<typeof lockPluginModelDispatch>) => {
               if (teamMemberTask) await lockTaskAdmission(args[0], args[1]);
               return lockPluginModelDispatch(...args);
@@ -2152,7 +2202,8 @@ export function createProductionAccountModel(
         (capability ||
           protectMaterialHistory ||
           wanted.skillHistoryFence ||
-          wanted.returnFileProofIds?.length) &&
+          wanted.returnFileProofIds?.length ||
+          wanted.mcpHistory?.length) &&
         !teamReturnTask
           ? withProtectedDelivery
           : undefined,

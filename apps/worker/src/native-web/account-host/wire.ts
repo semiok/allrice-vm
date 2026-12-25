@@ -9,6 +9,7 @@ import {
   DEntryGoalScopeSchema,
 } from '@allrice/contracts';
 import { z } from 'zod';
+import type { AccountMcpReverseCommand } from '../account-capabilities/mcp/wire.js';
 import { accountTeamToolHistorySchema } from '../account-capabilities/team-lease-wire.js';
 import { accountTurnContextCommands } from '../account-capabilities/turn-context-wire.js';
 
@@ -257,4 +258,5 @@ export const reverseRequest = z.discriminatedUnion('command', [
     args: reverseWriteArgs,
   }),
 ]);
-export type AccountHostReverseCommand = z.infer<typeof reverseRequest>;
+export type AccountHostReverseCommand =
+  z.infer<typeof reverseRequest> | AccountMcpReverseCommand;

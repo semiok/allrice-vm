@@ -1,3 +1,10 @@
+import { scanMcpHistory } from './account-capabilities/mcp/history.js';
+import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
+import {
+  accountMcpDispatchRecord,
+  accountMcpToolRecord,
+} from './account-capabilities/mcp/wire.js';
+import type { McpModelDispatch } from './account-capabilities/mcp/history.js';
 import { inspectNativeSession } from './native-session-observation.js';
 import { installModelDisclosureHistory } from './account-capabilities/model-disclosure.js';
 import { isTeamReturnVocationalToolName } from './account-delegation-wire.js';
@@ -237,6 +244,7 @@ type Configuration = {
     'provider' | 'model' | 'reasoningEffort'
   >;
   webSearchEnabled?: true;
+  mcpServices?: true;
   goalEnabled?: true;
   brandMedia?: AccountBrandMediaDescriptor;
 };
@@ -1143,6 +1151,39 @@ export async function apply(ctx: Context, config: Configuration) {
     await ant.close();
     await preferences.close();
   });
+  const mcp = registerAccountMcp({
+    enabled: config.mcpServices === true,
+    ctx,
+    config,
+    lifetime: closing.signal,
+    z,
+    maybeEnabled(context) {
+      const prep = turnContext?.prepFor(context);
+      return prep && !('status' in prep) ? prep.mcpCandidate : undefined;
+    },
+    subagentEpoch: subagentAuthority.childEpoch,
+    finishAttachment(id, operationId) {
+      return submitAccountWriteReceipt(
+        (active) =>
+          observeWrite('discard-tool-a2-write', id, operationId, active),
+        closing.signal,
+        true,
+      );
+    },
+    async binding(agent, signal) {
+      const session = await readSession(agent.id, signal);
+      if (!session || session.revoked.aborted)
+        throw Error('MCP_FILE_PUBLICATION_DENIED');
+      assertNativeEmployeeAgent(ctx, agent, session.binding);
+      return session.binding;
+    },
+    recordDispatch(session, data: McpModelDispatch) {
+      appendPluginRecord(session, accountMcpDispatchRecord, data);
+    },
+    recordResult(session, data) {
+      appendPluginRecord(session, accountMcpToolRecord, data);
+    },
+  });
   const modelDisclosure = installModelDisclosureHistory(ctx, z, {
     appendPluginRecord,
     pluginRecordOf,
@@ -1841,7 +1882,8 @@ export async function apply(ctx: Context, config: Configuration) {
       const origin = await readSession(id, signal);
       if (!origin || origin.binding.parentNativeSessionId !== null)
         throw Error('D_ENTRY_DELEGATION_DENIED');
-      return nativeDelegationResult(
+      return projectDelegationText(
+        z,
         await inspectNativeSession(ctx, id as SessionId, signal),
         messageId,
         requestId,
@@ -1891,7 +1933,8 @@ export async function apply(ctx: Context, config: Configuration) {
             if (!allowed.has(item.id))
               return { ok: false, error: 'D_ENTRY_DELEGATION_DENIED' };
             try {
-              const result = nativeDelegationResult(
+              const result = projectDelegationText(
+                z,
                 await inspectNativeSession(ctx, item.id as SessionId, signal),
                 item.messageId,
                 item.requestId,
@@ -2541,10 +2584,42 @@ export async function apply(ctx: Context, config: Configuration) {
   });
   ctx.provide('allriceAccountGuestReady', {
     recordModelDisclosure: modelDisclosure.record,
+    recordMcpModelAttempt: mcp.recordModelAttempt,
     readModelDisclosure: modelDisclosure.read,
     admitMemoryTools,
     admitScienceProxyTool,
-    prepareTeamModelRequest,
+    async prepareTeamModelRequest(
+      ...args: Parameters<NonNullable<typeof prepareTeamModelRequest>>
+    ) {
+      const [original, , , evidence] = args;
+      const active = evidence?.signal ?? original.signal ?? closing.signal;
+      const mcpProjection = await mcp.prepareModel(original, active);
+      const prepared = await prepareTeamModelRequest?.(...args);
+      if (!mcpProjection) return prepared;
+      const request = mcpProjection.project(prepared?.request ?? original);
+      return {
+        ...prepared,
+        request,
+        finalize(outgoing: GenerateOptions) {
+          const final = prepared?.finalize?.(outgoing);
+          const projected = mcpProjection.project(final?.request ?? outgoing);
+          return {
+            ...(final ?? prepared),
+            request: projected,
+            mcpHistory: mcpProjection.sources(projected),
+            mcpTools: mcpProjection.offered(projected),
+            async assertCurrent(signal: AbortSignal) {
+              await final?.assertCurrent?.(signal);
+              await mcpProjection.assertCurrent(signal);
+            },
+            recordDispatch() {
+              final?.recordDispatch?.();
+              mcpProjection.record(projected);
+            },
+          };
+        },
+      };
+    },
     prepareSkillHistory(
       request: GenerateOptions,
       signal: AbortSignal,
@@ -2982,4 +3057,26 @@ export function createAccountSteerInboxCommands(
       };
     },
   };
+}
+
+export function projectDelegationText(
+  z: typeof Zod,
+  inspection: Parameters<typeof nativeDelegationResult>[0],
+  messageId: string,
+  requestId: string,
+  returning: boolean,
+) {
+  const source = scanMcpHistory(inspection.events, z);
+  return nativeDelegationResult(
+    inspection,
+    messageId,
+    requestId,
+    returning,
+    (id) => {
+      // The existing return and status contracts carry plain text. Keep
+      // results with missing or protected provenance in the member thread.
+      const pins = source.sourcesForAssistant(id);
+      return pins !== 'unconfirmed' && pins.length === 0;
+    },
+  );
 }

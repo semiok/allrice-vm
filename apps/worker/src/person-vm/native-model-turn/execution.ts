@@ -2278,7 +2278,10 @@ export function createProductionNativeModelExecution(
               ((wanted.skillHistoryFence || wanted.returnFileProofIds) &&
                 (!authorizeAccount || kind === 'session-title')) ||
               ((wanted.brandMediaGrant || wanted.brandMediaHistory) &&
-                (!authorizeAccount || kind === 'session-title'))
+                (!authorizeAccount || kind === 'session-title')) ||
+              (wanted.mcpHistory?.length && !authorizeAccount) ||
+              (wanted.mcpTools?.length &&
+                (!authorizeAccount || kind !== 'assistant'))
             )
               return reject();
             if (
@@ -3232,6 +3235,15 @@ export function createProductionNativeModelExecution(
                       response.setHeader(
                         'x-allrice-team-return-disclosure',
                         JSON.stringify(teamReturnDisclosure),
+                      );
+                    if (
+                      kind === 'assistant' &&
+                      wanted.mcpTools &&
+                      accountAdmission
+                    )
+                      response.setHeader(
+                        'x-allrice-mcp-model-execution',
+                        accountAdmission.execution.executionId,
                       );
                     response.writeHead(200, {
                       'content-type': 'application/json',

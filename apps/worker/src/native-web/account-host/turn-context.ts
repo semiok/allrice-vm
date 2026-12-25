@@ -1,3 +1,4 @@
+import { bplabsFeishuOrganizationId } from '@allrice/database/mcp-services';
 import {
   UuidSchema,
   brandMediaPluginPublished,
@@ -60,7 +61,32 @@ export type AccountTurnContextCommand = Extract<
 export const accountTurnBindingBlocked = Symbol('account turn binding blocked');
 
 type ManagedCandidate = Extract<AccountTurnCandidate, { authority: unknown }>;
-type TurnHost = Pick<Entry, 'adapter' | 'stop' | 'host'>;
+type TurnHost = Pick<Entry, 'adapter' | 'stop' | 'host' | 'mcpServices'>;
+
+/** Fold the optional presence hint into the existing admitted turn read.
+ * This carries no authorization or provider data. The gateway revalidates. */
+function mcpCandidate(tx: Transaction, entry: TurnHost) {
+  return entry.mcpServices
+    ? tx`q.input->>'teamReturnToLead' is distinct from 'true' and exists (
+        select 1 from allrice_user_mcp_connections c
+        join allrice_organizations org on org.id=c.organization_id and org.archived_at is null
+        left join allrice_organization_oauth_apps f
+          on c.app_key='feishu' and f.organization_id=c.organization_id and f.provider='feishu'
+        where c.organization_id=q.organization_id and c.workspace_id=q.workspace_id
+          and c.person_id=q.person_id and c.status='active'
+          and (c.app_key<>'feishu' or case when f.provider is null then
+            org.id=${bplabsFeishuOrganizationId} and org.slug='bplabs' and c.oauth_app_revision=0
+            else f.enabled and f.encrypted_app_secret is not null
+              and f.app_id=c.oauth_app_id and f.revision=c.oauth_app_revision end)
+          and not exists (
+            select 1 from allrice_user_mcp_employee_exclusions x
+            where x.organization_id=c.organization_id and x.workspace_id=c.workspace_id
+              and x.person_id=c.person_id and x.app_key=c.app_key
+              and x.employee_instance_id=q.employee_instance_id
+          )
+      )`
+    : tx`null::boolean`;
+}
 const offeredTurns = new WeakMap<TurnHost, Map<string, ManagedCandidate>>();
 
 export function trackAccountTurnClaim(
@@ -187,10 +213,12 @@ export async function pushAccountTurnPreparation(input: {
             employee_instance_id: string;
             thread_id: string;
             input: Record<string, unknown>;
+            mcp_candidate: boolean | null;
           }[]
         >`
-          select id, login_session_id, workspace_id, employee_instance_id, thread_id, input
-          from allrice_d_entry_task_queue
+          select id, login_session_id, workspace_id, employee_instance_id, thread_id, input,
+            ${mcpCandidate(tx, entry)} as mcp_candidate
+          from allrice_d_entry_task_queue q
           where source='prompt'
             and person_id=${host.personId} and organization_id=${host.organizationId}
             and vm_id=${host.vmId}
@@ -288,6 +316,9 @@ export async function pushAccountTurnPreparation(input: {
             vocational,
           },
           brandMediaGrant,
+          ...(armed.mcp_candidate !== null && {
+            mcpCandidate: armed.mcp_candidate,
+          }),
         };
         const candidate: AccountTurnCandidate = carrier
           ? {
@@ -512,9 +543,12 @@ export function readAccountTurnContext(
                   requestId: string;
                   loginSessionId: string | null;
                   input: Record<string, unknown>;
+                  mcpCandidate: boolean | null;
                 }[]
               >`
-            select id,input,request_id as "requestId",login_session_id as "loginSessionId" from allrice_d_entry_task_queue q
+            select id,input,request_id as "requestId",login_session_id as "loginSessionId",
+              ${mcpCandidate(tx, entry)} as "mcpCandidate"
+            from allrice_d_entry_task_queue q
             where person_id=${binding.personId} and organization_id=${binding.organizationId}
               and vm_id=${binding.vmId} and workspace_id=${binding.workspaceId}
               and employee_instance_id=${binding.employeeInstanceId}
@@ -529,6 +563,7 @@ export function readAccountTurnContext(
               return {
                 sessionBinding,
                 brandSource: brandMediaTurnSource(task?.input),
+                mcpPresence: task?.mcpCandidate ?? undefined,
                 teamIntent:
                   task &&
                   (readBuiltInDelegationEvidence(task.input, binding, task) ??
@@ -546,7 +581,7 @@ export function readAccountTurnContext(
       );
       if (observed === accountTurnBindingBlocked)
         return accountTurnBindingPending;
-      const { sessionBinding, teamIntent, brandSource } = observed;
+      const { sessionBinding, teamIntent, brandSource, mcpPresence } = observed;
       if (claim) return { sessionBinding, modelRoute: null };
 
       const verifyBeforeModelRetry = async (
@@ -632,6 +667,7 @@ export function readAccountTurnContext(
           },
           ...modelReceipt(selected),
           ...(teamIntent && { teamIntent }),
+          ...(mcpPresence !== undefined && { mcpCandidate: mcpPresence }),
           brandMediaGrant,
         };
       } catch (error) {

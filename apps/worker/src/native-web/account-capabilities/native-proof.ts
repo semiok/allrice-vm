@@ -1413,6 +1413,7 @@ export function nativeDelegationResult(
   messageId: string,
   requestId: string,
   forTeamReturn = false,
+  allowResult?: (assistantId: string) => boolean,
 ) {
   if (
     forTeamReturn &&
@@ -1456,6 +1457,10 @@ export function nativeDelegationResult(
         .join('\n')
         .trim();
       if (!text) continue;
+      if (allowResult && !allowResult(event.data.message.id)) {
+        result = null;
+        continue;
+      }
       if (!forTeamReturn) result = text.slice(0, 2048);
       else if (text.length <= DEntryDelegationReturnTextLimit) result = text;
       else {
