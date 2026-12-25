@@ -5,16 +5,19 @@ import {
   type NativeTaskQueuePendingSubmission,
 } from '../app/chatflow/4.0/native-task-queue-status';
 import { FirstPromptDisplay } from '../../../packages/dsh-web-composition/src/employee-session-display';
+import { observeNativeSearchCitations } from '../../../packages/dsh-web-composition/src/employee-chat-display';
 import { Button } from '@allrice/ui/workbench';
 import { useNativeTaskQueue } from '../lib/d-entry/use-native-task-queue';
 import '../app/dsh-upstream/design-platform.css';
 import '../app/dsh-upstream/base.css';
 import '@allrice/ui/tokens.css';
+import '../../../packages/dsh-web-composition/src/employee-brand.css';
 
 declare global {
   interface Window {
     __SET_QUEUE_FIXTURE__?: (patch: {
       pendingSubmissions?: readonly NativeTaskQueuePendingSubmission[];
+      composerSubmission?: { sessionId: string; requestId: string } | null;
       running?: boolean;
       queueMutable?: boolean;
       refreshNow?: true;
@@ -25,13 +28,17 @@ declare global {
 }
 
 const params = new URLSearchParams(location.search);
+document.documentElement.classList.add('allrice-employee-profile');
 if (params.get('theme') === 'dark')
   document.body.setAttribute('data-ds-dark-theme', '');
 const threadId = params.get('thread')!;
+const sessionId = params.get('session') ?? 'fixture-session';
 const initialAccountId = params.get('account') ?? undefined;
 const initialRunning = params.get('running') === '1';
 const withShell = params.get('shell') === '1';
 const useNotify = params.get('notify') === '1';
+if (params.get('citations') === '1')
+  observeNativeSearchCitations(document.body);
 
 function QueueFixture() {
   const [viewer, setViewer] = useState(params.get('viewer')!);
@@ -40,6 +47,10 @@ function QueueFixture() {
   const [pendingSubmissions, setPendingSubmissions] = useState<
     readonly NativeTaskQueuePendingSubmission[]
   >([]);
+  const [composerSubmission, setComposerSubmission] = useState<{
+    sessionId: string;
+    requestId: string;
+  } | null>(null);
   const [toast, setToast] = useState<string | null>(null);
 
   const queue = useNativeTaskQueue(
@@ -70,6 +81,8 @@ function QueueFixture() {
     window.__SET_QUEUE_FIXTURE__ = (patch) => {
       if (patch.pendingSubmissions !== undefined)
         setPendingSubmissions(patch.pendingSubmissions);
+      if (patch.composerSubmission !== undefined)
+        setComposerSubmission(patch.composerSubmission);
       if (patch.running !== undefined) setRunning(patch.running);
       if (patch.queueMutable !== undefined) setQueueMutable(patch.queueMutable);
       if (patch.scheduleEnqueueBurst)
@@ -120,6 +133,8 @@ function QueueFixture() {
         <NativeTaskQueueStatus
           queue={queue}
           threadId={threadId}
+          sessionId={sessionId}
+          composerSubmission={composerSubmission ?? undefined}
           pendingSubmissions={pendingSubmissions}
           running={running}
           queueMutable={queueMutable}

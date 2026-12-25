@@ -462,6 +462,47 @@ suite('installed employee topbar and native Start', () => {
       await globe.click();
       await tab('云端浏览器').waitFor();
       await reachable(catalog(), '原生子智能体目录');
+      await page.setViewportSize({ width: 390, height: 844 });
+      const browserTab = tab('云端浏览器');
+      for (const theme of ['light', 'dark'] as const) {
+        await command('setTheme', theme);
+        await expect
+          .poll(() =>
+            browserTab.evaluate((chip) => {
+              const title = chip.querySelector('[data-dockkit-tab-title]')!;
+              const close = chip.querySelector('[data-dockkit-tab-close]')!;
+              const bounds = title.getBoundingClientRect();
+              const closeBox = close.getBoundingClientRect();
+              const text = document.createRange();
+              text.selectNodeContents(title);
+              const ink = text.getBoundingClientRect();
+              return {
+                text: title.textContent,
+                fullyVisible:
+                  ink.left >= bounds.left - 0.5 &&
+                  ink.right <= bounds.right + 0.5,
+                separateClose: bounds.right <= closeBox.left,
+                mask: getComputedStyle(title).maskImage,
+                closeHit: close.contains(
+                  document.elementFromPoint(
+                    closeBox.left + closeBox.width / 2,
+                    closeBox.top + closeBox.height / 2,
+                  ),
+                ),
+              };
+            }),
+          )
+          .toEqual({
+            text: '云端浏览器',
+            fullyVisible: true,
+            separateClose: true,
+            mask: 'none',
+            closeHit: true,
+          });
+        await shot('sidebar-browser-390-tab-' + theme);
+      }
+      await command('setTheme', 'light');
+      await page.setViewportSize({ width: 1440, height: 900 });
       const panel = page.getByRole('region', {
         name: '云端浏览器',
         exact: true,

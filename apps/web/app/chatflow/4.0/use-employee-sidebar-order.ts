@@ -1,6 +1,6 @@
 'use client';
 
-import { useEffect, useRef, useState } from 'react';
+import { useLayoutEffect, useRef, useState } from 'react';
 import {
   EmployeeSidebarOrderSchema,
   type EmployeeSidebarOrder,
@@ -14,8 +14,9 @@ export function useEmployeeSidebarOrder(
   workspace: Workspace | null,
   management?: EmployeeSidebarManagement,
 ) {
+  const revision = workspace?.employeeOrderRevision;
   const scope =
-    workspace?.writable === true && management
+    workspace?.writable === true && management && revision !== undefined
       ? [
           management.scopeId,
           workspace.organizationId,
@@ -28,10 +29,23 @@ export function useEmployeeSidebarOrder(
     order: EmployeeSidebarOrder;
   }>();
   const [notice, setNotice] = useState<{ scope: string; message: string }>();
-  const [busy, setBusy] = useState(false);
-  const controller = useRef<AbortController>(null);
-  useEffect(() => () => controller.current?.abort(), [scope]);
-  const revision = workspace?.employeeOrderRevision;
+  const [optimistic, setOptimistic] = useState<{
+    scope: string;
+    baseRevision: number;
+    ids: string[];
+  }>();
+  const request = useRef<{ scope: string; controller: AbortController }>(null);
+  useLayoutEffect(() => {
+    setOptimistic((pending) =>
+      pending?.scope === scope ? pending : undefined,
+    );
+    return () => {
+      const pending = request.current;
+      if (pending?.scope !== scope) return;
+      request.current = null;
+      pending.controller.abort();
+    };
+  }, [scope]);
   if (workspace?.writable !== true || !management || revision === undefined)
     return;
   const authoritative =
@@ -44,12 +58,17 @@ export function useEmployeeSidebarOrder(
           ),
         };
 
+  const pending = optimistic?.scope === scope ? optimistic : undefined;
   return {
-    ids: authoritative.employeeInstanceIds,
-    busy,
+    ids:
+      pending?.baseRevision === authoritative.revision
+        ? pending.ids
+        : authoritative.employeeInstanceIds,
+    busy: pending !== undefined,
     notice: notice?.scope === scope ? notice.message : undefined,
     async move(id: string, target: string, position: 'before' | 'after') {
-      if (controller.current || id === target) return;
+      if (request.current || id === target || management.lifetime?.aborted)
+        return;
       const ids = authoritative.employeeInstanceIds.filter(
         (item) => item !== id,
       );
@@ -57,12 +76,14 @@ export function useEmployeeSidebarOrder(
       if (index < 0 || !authoritative.employeeInstanceIds.includes(id)) return;
       ids.splice(index + (position === 'after' ? 1 : 0), 0, id);
       const requestId = crypto.randomUUID();
-      const current = new AbortController();
-      controller.current = current;
+      const controller = new AbortController();
+      const current = { scope, controller };
+      const move = { scope, baseRevision: authoritative.revision, ids };
+      request.current = current;
       const signal = management.lifetime
-        ? AbortSignal.any([management.lifetime, current.signal])
-        : current.signal;
-      setBusy(true);
+        ? AbortSignal.any([management.lifetime, controller.signal])
+        : controller.signal;
+      setOptimistic(move);
       setNotice(undefined);
       let finish: ReturnType<typeof beginEmployeePageWrite>;
       try {
@@ -112,10 +133,8 @@ export function useEmployeeSidebarOrder(
         });
         management.onDirectoryChanged?.();
       } finally {
-        if (controller.current === current) {
-          controller.current = null;
-          setBusy(false);
-        }
+        if (request.current === current) request.current = null;
+        setOptimistic((pending) => (pending === move ? undefined : pending));
       }
     },
   };

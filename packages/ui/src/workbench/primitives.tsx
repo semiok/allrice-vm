@@ -22,7 +22,8 @@ export interface ButtonProps extends ComponentPropsWithRef<typeof BaseButton> {
     | 'tile'
     | 'compact'
     | 'menu-trigger'
-    | 'menu-item';
+    | 'menu-item'
+    | 'sidebar-action';
   tone?: 'neutral' | 'danger' | 'success';
   loading?: boolean;
   startIcon?: ReactNode;

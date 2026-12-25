@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import {
   mkdir,
   mkdtemp,
@@ -21,6 +21,7 @@ import {
   BrowserObservationSchema,
   nilObjectId,
   staticBrowserImageV1,
+  type BrowserAction,
   type BrowserObservation,
   type StoragePort,
   type SidebarBrowserControl,
@@ -54,6 +55,7 @@ import {
   dEntryReleasePolicyKey,
   executeDEntryProjectWorkspace,
   finishDEntryBrowserRun,
+  getEmployeeInstance,
   getWorkbenchArtifact,
   hasUnfinishedDEntryHostToolOperations,
   listDEntryNativeRunCandidates,
@@ -78,6 +80,7 @@ import {
   readOfficialSkillSources,
   requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
+  readDEntryEmployeeSessionOrigin,
   readArtifactBrowserVerification,
   lockDEntrySidebarBrowserView,
   lockDEntrySidebarFrameTargets,
@@ -87,6 +90,7 @@ import {
   recordRecoveredDEntryBrowserStops,
   readMissingSidebarBrowserStopWorkspaces,
   reserveDEntryBrowserRun,
+  requireDEntryNativeIdentity,
   readDEntryRunInputFile,
   readDEntryVocationalDocumentFile,
   readDEntryDelegatedArtifacts,
@@ -120,6 +124,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import * as database from '../../../../packages/database/src/core/client.ts';
 import * as dEntryAuthority from '../../../../packages/database/src/d-entry-authority.ts';
 import * as dEntryBrowserRuns from '../../../../packages/database/src/d-entry-browser-run.ts';
+import * as employeeInstances from '../../../../packages/database/src/employees/employee-instances.ts';
 import { createSidebarBrowserGateway } from '../../../web/server/sidebar-browser.mjs';
 import { withDedicatedCallerTransaction } from '../../../../packages/database/src/business-runtime/caller-transaction.ts';
 import { transactionRetryCounts } from '../../../../packages/database/src/core/transaction-retries.ts';
@@ -143,7 +148,10 @@ import {
   type BrowserDriverFactory,
 } from '../browser-control/driver.js';
 import * as browserDrivers from '../browser-control/driver.js';
-import { stopDEntryBrowserWorkspaces } from '../browser-control/d-entry-workspace.js';
+import {
+  currentSidebarBrowserOwner,
+  stopDEntryBrowserWorkspaces,
+} from '../browser-control/d-entry-workspace.js';
 import { CloudRunnerBackend } from '../cloud-runner/backend.js';
 import {
   recoverCloudCommandOperations,
@@ -181,6 +189,16 @@ import {
   readAccountDelegationStatuses,
   resolveAccountTeamReturn,
 } from './account-host/delegation.js';
+
+const webLogin = vi.hoisted(() => ({ token: undefined as string | undefined }));
+vi.mock('../../../web/node_modules/next/headers.js', () => ({
+  cookies: async () => ({
+    get: (name: string) =>
+      name === 'allrice_session' && webLogin.token
+        ? { value: webLogin.token }
+        : undefined,
+  }),
+}));
 
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' ? describe : describe.skip;
@@ -221,12 +239,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
-    // Cutover advisory locks are shared across schemas in a database.
     isolated = await createRuntimeFixtureDatabase({
       ownSchemaOnly: true,
+      // Release policy advisory locks are shared by all schemas in a database.
       ownDatabase: true,
     });
-    if (!isolated.databaseUrl) throw Error('A5 needs a dedicated database');
+    if (!isolated.databaseUrl)
+      throw Error('A5 needs its own advisory lock namespace');
     vi.stubEnv('DATABASE_URL', isolated.databaseUrl);
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
   }, 120_000);
@@ -373,6 +392,56 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     const hostStore = createDEntryAccountHostStore(db);
     return { a, b, login, context, initial, hostStore, jobId };
   }
+
+  const renamedEmployee = 'Queue A renamed';
+  async function renameSidebarEmployee(f: Awaited<ReturnType<typeof setup>>) {
+    const { a, context, login } = f;
+    const before = await getEmployeeInstance(context, a.employeeInstanceId);
+    expect(before.revision).toBe(1);
+    const route = '../../../web/app/api/v1/employee-instances/[id]/route.ts';
+    const { PATCH } = (await import(route)) as {
+      PATCH(
+        request: Request,
+        context: { params: Promise<{ id: string }> },
+      ): Promise<Response>;
+    };
+    webLogin.token = login.token;
+    try {
+      const response = await PATCH(
+        new Request(
+          `http://127.0.0.1/api/v1/employee-instances/${a.employeeInstanceId}`,
+          {
+            method: 'PATCH',
+            headers: {
+              origin: 'http://127.0.0.1',
+              'content-type': 'application/json',
+              'x-allrice-expected-session-id': context.sessionId!,
+            },
+            body: JSON.stringify({
+              workspaceId: a.workspaceId,
+              expectedRevision: before.revision,
+              expectedSource: before.source,
+              requestId: randomUUID(),
+              profile: { ...before.profile, name: renamedEmployee },
+            }),
+          },
+        ),
+        { params: Promise.resolve({ id: a.employeeInstanceId }) },
+      );
+      expect(response.status).toBe(200);
+      expect(await response.json()).toMatchObject({
+        instance: {
+          id: a.employeeInstanceId,
+          revision: 2,
+          source: before.source,
+          profile: { name: renamedEmployee },
+        },
+      });
+    } finally {
+      webLogin.token = undefined;
+    }
+  }
+
   async function openModelGate() {
     const gate = createDEntryCutoverGateStore(isolated.db);
     if (!(await gate.read()).gate) {
@@ -521,13 +590,17 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'completed'],
     ['browser', 'prelaunch_failure'],
     ['workspace', 'completed'],
+    ['workspace', 'screenshot_stage_quota_failed'],
+    ['workspace', 'screenshot_stage_write_failed'],
     ['workspace', 'heartbeat_retry'],
     ['workspace', 'capacity_admission_retry'],
     ['workspace', 'revoked'],
     ...(process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
       ? [
           ['workspace', 'sidebar_login'] as const,
+          ['workspace', 'sidebar_login_rename_first'] as const,
           ['workspace', 'sidebar_login_revoked_handoff'] as const,
+          ['workspace', 'screenshot_stage_recovery'] as const,
         ]
       : []),
     ['static', 'completed'],
@@ -559,7 +632,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
       const revokeHandoff = outcome === 'sidebar_login_revoked_handoff';
-      const sidebarLogin = outcome === 'sidebar_login' || revokeHandoff;
+      const renameFirst = outcome === 'sidebar_login_rename_first';
+      const sidebarLogin =
+        outcome === 'sidebar_login' || renameFirst || revokeHandoff;
       const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
         ALLRICE_BROWSER_CONTROL_ENABLED: '1',
@@ -583,6 +658,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       try {
         const f = await setup();
         await openModelGate();
+        // This root is already bound before first send, as in draft prebuild.
+        if (revokeHandoff) await renameSidebarEmployee(f);
         const db = isolated.db;
         const nativeQueue = createDEntryTaskQueue(db, f.hostStore);
         const reconciliationInputs =
@@ -2402,11 +2479,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
               { db, ...options },
             );
-          // Match the production admission retry while the live sidebar's
-          // heartbeat can own Root. Never retry browser dispatch here.
-          return sidebarLogin
+          // Match production admission while the open workspace heartbeat
+          // can own Root. Never retry physical browser dispatch here.
+          return sidebarLogin || outcome === 'screenshot_stage_recovery'
             ? withRetryableTransaction(db, transactionWork, {
-                site: 'test_d_entry_sidebar_browser_admission',
+                site: 'test_d_entry_browser_admission',
                 signal,
                 ...dEntryBrowserAdmissionRetry,
               })
@@ -2878,15 +2955,15 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           return;
         }
         if (sidebarLogin) {
-          const firstIdentity = {
-            organizationId,
+          const selection = {
             workspaceId,
-            personId,
             threadId,
             employeeInstanceId: f.a.employeeInstanceId,
-            employeeRevision: f.a.preset.employeeRevision,
-            employeeVersionId: f.a.preset.employeeVersionId,
           };
+          const firstIdentity = await requireDEntryNativeIdentity(
+            f.context,
+            selection,
+          );
           expect(
             await readDEntrySidebarBrowserStatus(
               firstIdentity,
@@ -2969,12 +3046,33 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           const password = 'synthetic-private-319';
           let authorizedPosts = 0;
           const gateway = createSidebarBrowserWorkerSocket();
-          const server = createServer();
-          server.on(
-            'upgrade',
-            (request, socket, head) =>
-              void gateway.upgrade(request, socket, head),
-          );
+          const sidebarRoute =
+            '../../../web/app/api/v1/d-entry/sidebar-browser/route.ts';
+          const { GET: readDirect, HEAD: authorizePortal } = (await import(
+            sidebarRoute
+          )) as {
+            GET(request: Request): Promise<Response>;
+            HEAD(request: Request): Response;
+          };
+          const server = createServer((request, response) => {
+            const host = request.headers.host!;
+            const result = authorizePortal(
+              new Request(`http://${host}${request.url}`, {
+                method: 'HEAD',
+                headers: { host, cookie: request.headers.cookie ?? '' },
+              }),
+            );
+            response
+              .writeHead(result.status, Object.fromEntries(result.headers))
+              .end();
+          });
+          let web: ReturnType<typeof createSidebarBrowserGateway> | undefined;
+          server.on('upgrade', (request, socket, head) => {
+            const transport = gateway.matches(request) ? gateway : web;
+            if (transport) void transport.upgrade(request, socket, head);
+            else socket.destroy();
+          });
+          const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
           const html =
             '<title>Research archive</title><form method="post" action="/sign-in">' +
             '<input name="user"><input name="password" type="password"><button>Sign in</button></form>';
@@ -3207,6 +3305,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           const cleanUpSidebarScenario = async (scenarioFailure: unknown) => {
             releaseQueuedStart.resolve();
             const cleanup = await Promise.allSettled([
+              web?.close(),
               gateway.close(),
               server.listening
                 ? new Promise<void>((resolve, reject) =>
@@ -3224,6 +3323,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 browser.close(),
               ])),
             );
+            if (previousWorkerUrl === undefined)
+              delete process.env.ALLRICE_WORKER_INTERNAL_URL;
+            else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
             const cleanupErrors = cleanup.flatMap((result) =>
               result.status === 'rejected' ? [result.reason] : [],
             );
@@ -3277,15 +3379,113 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .poll(async () => (await workspace())?.state, { timeout: 8000 })
               .toBe('paused');
             const paused = (await workspace())!;
-            const pausedIdentity = {
-              organizationId,
-              workspaceId,
-              personId,
-              threadId,
-              employeeInstanceId: f.a.employeeInstanceId,
-              employeeRevision: f.a.preset.employeeRevision,
-              employeeVersionId: f.a.preset.employeeVersionId,
-            };
+            if (renameFirst) {
+              const auditLocked = deferred();
+              const releaseAudit = deferred();
+              let auditPid: number | undefined;
+              const audit = db.begin(async (tx) => {
+                // Pause the real rename at its final audit write. It already
+                // owns the employee row and has updated the profile revision.
+                await tx`lock table allrice_audit_events in share mode`;
+                const [row] = await tx<
+                  { pid: number }[]
+                >`select pg_backend_pid() as pid`;
+                auditPid = row!.pid;
+                auditLocked.resolve();
+                await releaseAudit.promise;
+              });
+              void audit.catch(() => {});
+              let rename: Promise<void> | undefined;
+              try {
+                await Promise.race([auditLocked.promise, audit]);
+                rename = renameSidebarEmployee(f);
+                void rename.catch(() => {});
+                let renamePid: number | undefined;
+                await expect
+                  .poll(
+                    async () => {
+                      const [row] = await db<
+                        { pid: number }[]
+                      >`select pid from pg_stat_activity
+                    where ${auditPid!}=any(pg_blocking_pids(pid))
+                      and query like '%insert into allrice_audit_events%'`;
+                      return (renamePid = row?.pid);
+                    },
+                    { timeout: 4000, interval: 10 },
+                  )
+                  .toBeTypeOf('number');
+                await expect
+                  .poll(
+                    async () => db`select 1 as waiting from pg_stat_activity
+                  where ${renamePid!}=any(pg_blocking_pids(pid))
+                    and query like '%allrice_employee_instances i%'`,
+                    { timeout: 3500, interval: 10 },
+                  )
+                  .not.toEqual([]);
+              } finally {
+                releaseAudit.resolve();
+                await Promise.allSettled([audit, rename]);
+              }
+              await audit;
+              await rename;
+            } else if (!revokeHandoff) {
+              const releaseEmployeeRead = deferred();
+              const readEmployee = employeeInstances.getEmployeeInstance;
+              let heartbeatPid: number | undefined;
+              const holdHeartbeat = vi
+                .spyOn(employeeInstances, 'getEmployeeInstance')
+                .mockImplementation(async (context, id, sql) => {
+                  const employee = await readEmployee(context, id, sql);
+                  if (
+                    sql &&
+                    id === f.a.employeeInstanceId &&
+                    heartbeatPid === undefined
+                  ) {
+                    const [row] = await sql<
+                      { pid: number }[]
+                    >`select pg_backend_pid() as pid`;
+                    heartbeatPid = row!.pid;
+                    await releaseEmployeeRead.promise;
+                  }
+                  return employee;
+                });
+              let rename: Promise<void> | undefined;
+              try {
+                // The browser is waiting for login, so its heartbeat is the
+                // only caller reading this employee in a transaction.
+                await expect
+                  .poll(() => heartbeatPid, { timeout: 8000, interval: 10 })
+                  .toBeTypeOf('number');
+                rename = renameSidebarEmployee(f);
+                void rename.catch(() => {});
+                await expect
+                  .poll(
+                    async () =>
+                      db`select 1 as blocked from pg_stat_activity
+                        where ${heartbeatPid!}=any(pg_blocking_pids(pid))
+                          and query like '%select revision,profile,archived_at from allrice_employee_instances%'`,
+                    { timeout: 1500, interval: 10 },
+                  )
+                  .toEqual([{ blocked: 1 }]);
+              } finally {
+                releaseEmployeeRead.resolve();
+                holdHeartbeat.mockRestore();
+                await Promise.allSettled([rename]);
+              }
+              await rename;
+            }
+            const pausedIdentity = await requireDEntryNativeIdentity(
+              f.context,
+              selection,
+            );
+            expect(pausedIdentity.employeeRevision).toBe(2);
+            expect(pausedIdentity.employeeVersionId).toBe(
+              f.a.preset.employeeVersionId,
+            );
+            expect(
+              await readDEntryEmployeeSessionOrigin(f.a, db),
+            ).toMatchObject({ binding: { preset: f.a.preset } });
+            expect(f.a.preset.employeeRevision).toBe(1);
             const noWorkspace = randomUUID();
             await expect(
               readMissingSidebarBrowserStopWorkspaces(
@@ -3294,19 +3494,50 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               ),
             ).resolves.toEqual([noWorkspace]);
             const pausedTarget = { id: paused.id, fence: paused.control_fence };
-            const staged = await readDEntrySidebarBrowser(
+            const authorized = await readDEntrySidebarBrowser(
               pausedIdentity,
               f.context.sessionId!,
               pausedTarget,
               db,
             );
-            expect(staged?.view.mode).toBe('login');
+            expect(authorized).toMatchObject({
+              view: { mode: 'login' },
+              opening: {
+                vmId: f.a.vmId,
+                nativeSessionId: f.a.nativeSessionId,
+                presetId: f.a.preset.agentPreset,
+              },
+            });
+            expect(
+              currentSidebarBrowserOwner(
+                pausedIdentity,
+                f.context.sessionId!,
+                authorized!,
+              ).canView(pausedTarget.fence),
+            ).toBe(true);
+            for (const key of [
+              'claimId',
+              'vmId',
+              'nativeSessionId',
+              'presetId',
+            ] as const) {
+              expect(() =>
+                currentSidebarBrowserOwner(
+                  pausedIdentity,
+                  f.context.sessionId!,
+                  {
+                    ...authorized!,
+                    opening: { ...authorized!.opening, [key]: randomUUID() },
+                  },
+                ),
+              ).toThrow('BROWSER_CONTROLLER_UNAVAILABLE');
+            }
             await expect(
               db.begin((tx) =>
                 lockDEntrySidebarBrowserView(
                   pausedIdentity,
                   f.context.sessionId!,
-                  staged!.view,
+                  authorized!.view,
                   pausedTarget,
                   tx,
                 ),
@@ -3316,8 +3547,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const frameTarget = {
               ...pausedIdentity,
               ...pausedTarget,
-              grantId: staged!.watch.grantId,
-              targetId: staged!.watch.targetId,
+              grantId: authorized!.watch.grantId,
+              targetId: authorized!.watch.targetId,
               loginSessionId: f.context.sessionId!,
             };
             await expect(
@@ -3357,7 +3588,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   lockDEntrySidebarBrowserView(
                     pausedIdentity,
                     f.context.sessionId!,
-                    staged!.view,
+                    authorized!.view,
                     pausedTarget,
                     tx,
                   ),
@@ -3369,6 +3600,42 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     activeLogins,
                   ),
                 ).resolves.toEqual({ allowed: new Set(), pending: new Set() });
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
+            await expect(
+              db.begin(async (tx) => {
+                const nextVersion = randomUUID();
+                await tx`insert into allrice_employee_versions
+                  (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+                  select ${nextVersion},organization_id,workspace_id,employee_id,version+1,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
+                  from allrice_employee_versions where id=${pausedIdentity.employeeVersionId}`;
+                await tx`update allrice_employee_assignments a set employee_version_id=${nextVersion}
+                  from allrice_employee_instances i
+                  where i.id=${f.a.employeeInstanceId} and a.id=i.assignment_id`;
+                const updatedIdentity = await requireDEntryNativeIdentity(
+                  f.context,
+                  selection,
+                  { tx, deferDenialAudit: () => {} },
+                );
+                expect(updatedIdentity.employeeVersionId).toBe(nextVersion);
+                for (const identity of [pausedIdentity, updatedIdentity]) {
+                  await expect(
+                    readDEntrySidebarBrowser(
+                      identity,
+                      f.context.sessionId!,
+                      pausedTarget,
+                      tx,
+                    ),
+                  ).resolves.toBeNull();
+                  await expect(
+                    readDEntrySidebarBrowserStatus(
+                      identity,
+                      f.context.sessionId!,
+                      tx,
+                    ),
+                  ).resolves.toEqual({ availability: 'available', view: null });
+                }
                 throw rollback;
               }),
             ).rejects.toBe(rollback);
@@ -3484,25 +3751,79 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             const socketAddress = server.address();
             if (!socketAddress || typeof socketAddress === 'string')
               throw Error('Missing fixture WebSocket port');
-            const connect = (token: string, fence: number) => {
-              const target = new URLSearchParams({
-                organizationId,
-                workspaceId,
-                employeeInstanceId: f.a.employeeInstanceId,
-                threadId,
+            const host = `127.0.0.1:${socketAddress.port}`;
+            const origin = `http://${host}`;
+            process.env.ALLRICE_WORKER_INTERNAL_URL = origin;
+            web = createSidebarBrowserGateway({
+              port: socketAddress.port,
+              browserSession: (request: IncomingMessage) =>
+                request.headers.cookie?.slice('allrice_session='.length),
+            });
+            const statusQuery = new URLSearchParams({
+              organizationId,
+              ...selection,
+            });
+            const targetQuery = (fence: number) =>
+              new URLSearchParams({
+                ...Object.fromEntries(statusQuery),
                 id: paused.id,
                 fence: String(fence),
               });
-              return new WebSocket(
-                `ws://127.0.0.1:${socketAddress.port}/internal/d-entry/sidebar-browser?${target}`,
+            const direct = (query: URLSearchParams, token = f.login.token) =>
+              readDirect(
+                new Request(
+                  `${origin}/api/v1/d-entry/sidebar-browser?${query}`,
+                  {
+                    headers: { host, cookie: `allrice_session=${token}` },
+                  },
+                ),
+              );
+            const connect = (query: URLSearchParams, token = f.login.token) =>
+              new WebSocket(
+                `ws://${host}/api/v1/d-entry/sidebar-browser?${query}`,
                 {
-                  headers: { authorization: `Bearer ${token}` },
-                  handshakeTimeout: 5000,
+                  origin,
+                  headers: { cookie: `allrice_session=${token}` },
+                  handshakeTimeout: 6000,
                 },
               );
+            async function expectNoSidebarUpgrade(
+              query: URLSearchParams,
+              token?: string,
+            ) {
+              const socket = connect(query, token);
+              try {
+                await expect(once(socket, 'open')).rejects.toThrow(
+                  'Unexpected server response: 403',
+                );
+              } finally {
+                socket.terminate();
+              }
+            }
+            const status = await direct(statusQuery);
+            expect(status.status).toBe(200);
+            const loginView = {
+              id: paused.id,
+              fence: paused.control_fence,
+              mode: 'login',
             };
+            expect(await status.json()).toEqual({
+              view: { ...loginView, address: null, occupyingEmployee: null },
+            });
+            const loginQuery = targetQuery(paused.control_fence);
+            expect((await direct(loginQuery)).status).toBe(200);
             const otherLogin = await createSession(personId);
-            const foreign = connect(otherLogin.token, paused.control_fence);
+            expect((await direct(loginQuery, otherLogin.token)).status).toBe(
+              404,
+            );
+            await expectNoSidebarUpgrade(loginQuery, otherLogin.token);
+            const foreign = new WebSocket(
+              `ws://${host}/internal/d-entry/sidebar-browser?${loginQuery}`,
+              {
+                headers: { authorization: `Bearer ${otherLogin.token}` },
+                handshakeTimeout: 5000,
+              },
+            );
             await new Promise<void>((resolve, reject) => {
               foreign.once('error', () => resolve());
               foreign.once('open', () =>
@@ -3510,7 +3831,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               );
             });
             async function attach(fence: number, mode: string) {
-              const socket = connect(f.login.token, fence);
+              const socket = connect(targetQuery(fence));
               let frame: Buffer | undefined;
               let currentMode: string | undefined;
               let notice: string | undefined;
@@ -3578,6 +3899,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .toBe('human');
             const human = (await workspace())!;
             expect(human).toMatchObject({ state: 'human', observation: null });
+            expect((await direct(loginQuery)).status).toBe(404);
+            await expectNoSidebarUpgrade(loginQuery);
             const deniedAction = await witness({
               command: 'act',
               workspaceId: human.id,
@@ -3635,7 +3958,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(
               await db`select origin from allrice_sidebar_browser_logins where owner_id=${personId}`,
             ).toEqual([{ origin: 'https://example.com' }]);
-            expect(humanViewer.socket.readyState).toBe(WebSocket.CLOSED);
+            await expect
+              .poll(() => humanViewer.socket.readyState)
+              .toBe(WebSocket.CLOSED);
+            const afterLogin = await direct(statusQuery);
+            expect(afterLogin.status).toBe(200);
+            expect(await afterLogin.json()).toMatchObject({
+              view: { id: safe.id, mode: 'agent', fence: safe.control_fence },
+            });
             const { runId: secondRunId, start: startQueued } =
               await prepareOtherEmployee();
             const secondIdentity = {
@@ -3689,7 +4019,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ),
               )
               .toMatchObject({
-                view: { mode: 'queued', occupyingEmployee: 'Queue A' },
+                view: { mode: 'queued', occupyingEmployee: renamedEmployee },
               });
             expect(queuedBrowser).toBeUndefined();
 
@@ -3865,6 +4195,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await expect(readHandoff).rejects.toThrow(
                 'BROWSER_CONTROL_CHANGED',
               );
+              const revokedQuery = targetQuery(returned.control_fence);
+              expect((await direct(revokedQuery)).status).toBe(404);
+              await expectNoSidebarUpgrade(revokedQuery);
               // Join shutdown while the second employee's lease has no start
               // acknowledgment. Revocation must settle it without launching.
               const stopping = stopDEntryBrowserWorkspaces();
@@ -3944,23 +4277,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               select id,control_fence from allrice_browser_workspaces where run_id=${secondRunId}`;
             if (!secondWorkspace)
               throw Error('Missing queued browser workspace');
-            const portal = createServer((_request, response) =>
-              response.writeHead(204).end(),
-            );
-            portal.listen(0, '127.0.0.1');
-            await once(portal, 'listening');
-            const address = portal.address();
-            if (!address || typeof address === 'string')
-              throw Error('Missing portal fixture port');
-            const web = createSidebarBrowserGateway({
-              port: address.port,
-              browserSession: () => f.login.token,
-            });
-            portal.on('upgrade', (request, socket, head) => {
-              void web.upgrade(request, socket, head);
-            });
-            const previousWorkerUrl = process.env.ALLRICE_WORKER_INTERNAL_URL;
-            process.env.ALLRICE_WORKER_INTERNAL_URL = `http://127.0.0.1:${socketAddress.port}`;
             const allowWitness = deferred();
             let witnessedEgress = false;
             const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
@@ -3992,28 +4308,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               id: secondWorkspace.id,
               fence: String(secondWorkspace.control_fence),
             });
-            const sidebarRoute =
-              '../../../web/app/api/v1/d-entry/sidebar-browser/route.ts';
-            const { GET: readDirect } = (await import(sidebarRoute)) as {
-              GET: (request: Request) => Promise<Response>;
-            };
-            const direct = () =>
-              readDirect(
-                new Request(
-                  `http://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
-                  {
-                    headers: {
-                      host: `127.0.0.1:${address.port}`,
-                      cookie: `allrice_session=${f.login.token}`,
-                    },
-                  },
-                ),
-              );
             const offered = vi.spyOn(WebSocket.prototype, 'send');
-            const wire = new WebSocket(
-              `ws://127.0.0.1:${address.port}/api/v1/d-entry/sidebar-browser?${query}`,
-              { origin: `http://127.0.0.1:${address.port}` },
-            );
+            const wire = connect(query);
             try {
               const messages: number[] = [];
               wire.on('message', (data) => {
@@ -4050,10 +4346,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 )
                 .toEqual({ state: true, jpeg: true });
               expect(messages).toEqual([]);
-              expect((await direct()).status).toBe(200);
+              expect((await direct(query)).status).toBe(200);
               const disconnected = once(wire, 'close');
               await db`update allrice_execution_targets set state='offline' where id=${targetId}`;
-              expect((await direct()).status).toBe(404);
+              expect((await direct(query)).status).toBe(404);
               allowWitness.resolve();
               await disconnected;
               expect(messages).toEqual([]);
@@ -4062,13 +4358,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               observation.mockRestore();
               offered.mockRestore();
               wire.terminate();
-              if (previousWorkerUrl === undefined)
-                delete process.env.ALLRICE_WORKER_INTERNAL_URL;
-              else process.env.ALLRICE_WORKER_INTERNAL_URL = previousWorkerUrl;
-              await web.close();
-              await new Promise<void>((resolve, reject) =>
-                portal.close((error) => (error ? reject(error) : resolve())),
-              );
             }
             await expect.poll(() => queuedBrowser?.isConnected()).toBe(false);
             expect(
@@ -4199,6 +4488,99 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             launch.mockRestore();
             release.resolve();
             await blocker;
+          }
+          return;
+        }
+        if (kind === 'workspace' && outcome === 'screenshot_stage_recovery') {
+          const browser = await chromium.launch({
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+            headless: true,
+          });
+          try {
+            const context = await browser.newContext();
+            await context.route(browserArgs.url, (route) =>
+              route.fulfill({
+                contentType: 'text/html',
+                body: `<button id="details">Details</button><output>Clicks: 0</output>
+                  <script>
+                    const output = document.querySelector('output');
+                    let clicks = 0;
+                    document.getElementById('details').onclick = () => {
+                      output.textContent = 'Clicks: ' + ++clicks;
+                    };
+                  </script>`,
+              }),
+            );
+            type WorkspaceView = {
+              workspaceId: string;
+              profileId: string;
+              fence: number;
+              observation: BrowserObservation;
+            };
+            const open = await prepare(authority, {
+              browser: async (options) => {
+                options.onStarting?.();
+                return attachControlledContext(
+                  context,
+                  browser,
+                  options,
+                  async () => {},
+                );
+              },
+            });
+            const opened = (await open()) as WorkspaceView;
+            const output = context.pages()[0]!.locator('output');
+            const act = async (view: WorkspaceView, action: BrowserAction) => {
+              const call = await witness({
+                command: 'act',
+                workspaceId: view.workspaceId,
+                profileId: view.profileId,
+                fence: view.fence,
+                observationId: view.observation.id,
+                action,
+              });
+              const dispatch = await prepare(call);
+              return (await dispatch()) as WorkspaceView;
+            };
+            const click = (view: WorkspaceView): BrowserAction => {
+              const button = view.observation.elements.find(
+                ({ label }) => label === 'Details',
+              );
+              if (!button)
+                throw Error('Missing Details button in the observation');
+              return { type: 'click', elementId: button.id };
+            };
+            const storageWrite = vi
+              .spyOn(LocalStorageAdapter.prototype, 'put')
+              .mockRejectedValueOnce(Error('Screenshot write failed'));
+            try {
+              await expect(act(opened, click(opened))).rejects.toThrow(
+                'BROWSER_CONTROLLER_UNAVAILABLE',
+              );
+              expect(storageWrite).toHaveBeenCalledOnce();
+            } finally {
+              storageWrite.mockRestore();
+            }
+            expect(await output.textContent()).toBe('Clicks: 1');
+            await expect(act(opened, click(opened))).rejects.toThrow(
+              'BROWSER_CONTROLLER_UNAVAILABLE',
+            );
+            expect(await output.textContent()).toBe('Clicks: 1');
+            const fresh = await act(opened, { type: 'observe' });
+            expect(fresh.observation.id).not.toBe(opened.observation.id);
+            expect(fresh.observation.screenshotObjectId).toBeTruthy();
+            expect(fresh.observation.screenshotObjectId).not.toBe(
+              opened.observation.screenshotObjectId,
+            );
+            expect(fresh.observation.text).toContain('Clicks: 1');
+            const updated = await act(fresh, click(fresh));
+            expect(updated.observation.revision).toBe(
+              fresh.observation.revision + 1,
+            );
+            expect(await output.textContent()).toBe('Clicks: 2');
+          } finally {
+            await stopDEntryBrowserWorkspaces();
+            await browser.close();
           }
           return;
         }
@@ -4401,17 +4783,67 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               });
             }
             const dispatch = await prepareWithRetry(act);
-            const next = (await dispatch()) as typeof opened;
-            expect(next.observation.revision).toBe(
-              opened.observation.revision + 1,
-            );
-            expect(next.observation.screenshotObjectId).toBeTruthy();
+            const quotaFailure = outcome === 'screenshot_stage_quota_failed';
+            const writeFailure = outcome === 'screenshot_stage_write_failed';
+            if (quotaFailure || writeFailure) {
+              if (quotaFailure)
+                await db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+                  select ${organizationId},${workspaceId},sum(size_bytes)
+                  from allrice_storage_objects where organization_id=${organizationId}
+                    and workspace_id=${workspaceId} and state<>'deleted'`;
+              const write = vi.spyOn(LocalStorageAdapter.prototype, 'put');
+              if (writeFailure)
+                write.mockRejectedValueOnce(Error('Screenshot write failed'));
+              try {
+                await expect(dispatch()).rejects.toThrow(
+                  'BROWSER_CONTROLLER_UNAVAILABLE',
+                );
+                expect(write).toHaveBeenCalledTimes(writeFailure ? 1 : 0);
+              } finally {
+                write.mockRestore();
+              }
+              expect(opened.observation.screenshotObjectId).toBeTruthy();
+              expect(
+                await db`select observation from allrice_browser_workspaces
+                  where id=${opened.workspaceId}`,
+              ).toEqual([{ observation: opened.observation }]);
+              expect(
+                await db`select o.snapshot->>'status' as status,i.result,
+                  r.disposition,u.settled_amount::int
+                  from allrice_browser_operation_inputs i
+                  join allrice_runtime_operations o on o.id=i.operation_id
+                  join allrice_runtime_operation_receipts r on r.operation_id=o.id
+                    and r.payload->'signal'->>'type'='operation.stopped'
+                  join allrice_runtime_reservations u on u.operation_id=o.id
+                    and u.metric='tool_calls'
+                  where i.browser_workspace_id=${opened.workspaceId}
+                    and i.payload#>>'{action,type}'='click'`,
+              ).toEqual([
+                {
+                  status: 'canceled',
+                  result: { stopped: true },
+                  disposition: 'applied',
+                  settled_amount: 1,
+                },
+              ]);
+              expect(
+                await db`select id from allrice_storage_objects
+                  where organization_id=${organizationId} and workspace_id=${workspaceId}
+                    and category='exports' and media_type='image/png' and state='ready'`,
+              ).toEqual([{ id: opened.observation.screenshotObjectId }]);
+            } else {
+              const next = (await dispatch()) as typeof opened;
+              expect(next.observation.revision).toBe(
+                opened.observation.revision + 1,
+              );
+              expect(next.observation.screenshotObjectId).toBeTruthy();
+              const stale = await witness(act.arguments);
+              await expect(prepareWithRetry(stale)).rejects.toThrow(
+                'browser_authority_unavailable',
+              );
+            }
             expect(browser).toHaveBeenCalledOnce();
             expect(perform).toHaveBeenCalledTimes(2);
-            const stale = await witness(act.arguments);
-            await expect(prepareWithRetry(stale)).rejects.toThrow(
-              'browser_authority_unavailable',
-            );
             if (outcome === 'revoked') {
               await revokeSession(f.login.token);
               await closing.promise;

@@ -224,6 +224,53 @@
     ) {
     padding: 0 var(--settings-gutter) var(--settings-gutter);
   }
+
+  :global(html:not([data-platform], [data-windows-titlebar]))
+    .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings']
+        div:has(> div:first-child > div + div):has(
+          > span > button[aria-haspopup='menu']
+        )
+    ) {
+    gap: var(--ar-space-3);
+  }
+
+  :global(html:not([data-platform], [data-windows-titlebar]))
+    .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings']
+        div:has(> div:first-child > div + div):has(
+          > span > button[aria-haspopup='menu']
+        )
+        > div:first-child
+    ) {
+    padding-inline-end: 0;
+    overflow-wrap: anywhere;
+  }
+
+  :global(html:not([data-platform], [data-windows-titlebar]))
+    .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings']
+        div:has(> div:first-child > div + div)
+        > span:has(> button[aria-haspopup='menu'])
+    ) {
+    flex: none;
+    max-inline-size: 60%;
+  }
+
+  :global(html:not([data-platform], [data-windows-titlebar]))
+    .workbenchAppearance
+    :global(
+      [data-shortcut-modal='settings']
+        div:has(> div:first-child > div + div)
+        > span
+        > button[aria-haspopup='menu']
+    ) {
+    max-inline-size: 100%;
+    white-space: normal;
+  }
 }
 
 @media (max-width: 600px) {

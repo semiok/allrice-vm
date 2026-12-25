@@ -74,6 +74,7 @@ const browserSkillNames = browserSkills.map(({ name }) => name);
 type BrowserSkillEmployee = {
   owner_id: string;
   instance_id: string;
+  employee_version_id: string;
   vocational_settings: unknown;
 };
 
@@ -88,7 +89,7 @@ function browserSkillEmployees(tx: postgres.Sql | Tx, scope: Scope) {
   const { organizationId, workspaceId } = scope;
   const orgKey = organizationId.toLowerCase();
   return tx<BrowserSkillEmployee[]>`
-    select i.owner_id,i.id as instance_id,s.value as vocational_settings
+    select i.owner_id,i.id as instance_id,a.employee_version_id,s.value as vocational_settings
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
       and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id

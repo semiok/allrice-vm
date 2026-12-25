@@ -72,6 +72,10 @@ function sidebarBrowserAvailability(authority: AvailabilityRow): Availability {
 
 type Row = {
   id: string;
+  a5_call_id: string;
+  vm_id: string;
+  native_session_id: string;
+  preset_id: string;
   grant_id: string;
   target_id: string;
   control_fence: number;
@@ -105,7 +109,8 @@ function sidebarBrowserRowQuery(
     o.lease_expires_at>clock_timestamp()
     and o.snapshot->>'status' in ('dispatched','running','cancel_requested')`;
   return db<Row[]>`
-    select w.id,w.grant_id,t.target_id,w.control_fence,t.status task_status,
+    select w.id,w.a5_call_id,root.vm_id,root.native_session_id,root.preset_id,
+      w.grant_id,t.target_id,w.control_fence,t.status task_status,
       case when w.stopped_at is null and case
         when w.state='close_pending' then not coalesce((${closing}),false)
         when w.state='closed' then t.status='running' and not coalesce((${live}),false)
@@ -139,6 +144,18 @@ function sidebarBrowserRowQuery(
     join allrice_run_events e on e.id=w.a5_call_id and e.run_id=w.run_id
     join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
       and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id
+    join allrice_d_entry_employee_sessions root
+      on root.vm_id=(e.payload#>>'{session,vmId}')::uuid
+      and root.native_session_id=e.payload#>>'{session,nativeSessionId}'
+      and root.parent_native_session_id is null
+      and root.organization_id=w.organization_id and root.workspace_id=w.workspace_id
+      and root.person_id=w.owner_id and root.thread_id=w.session_id
+      and root.employee_instance_id=${identity.employeeInstanceId}
+      and root.native_workspace_id=e.payload#>>'{session,nativeWorkspaceId}'
+    join allrice_d_entry_employee_presets preset on preset.id=root.preset_id
+      and preset.id=e.payload#>>'{session,preset,agentPreset}'
+      and preset.employee_revision::text=e.payload#>>'{session,preset,employeeRevision}'
+      and preset.employee_version_id=${identity.employeeVersionId}
     join allrice_browser_control_grants g on g.id=w.grant_id
       and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id
     left join allrice_execution_targets execution on execution.id=g.target_id and execution.id=t.target_id
@@ -155,7 +172,6 @@ function sidebarBrowserRowQuery(
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
       and e.payload->>'loginSessionId'=${loginSessionId}
       and e.payload#>>'{session,employeeInstanceId}'=${identity.employeeInstanceId}
-      and e.payload#>>'{session,preset,employeeRevision}'=${String(identity.employeeRevision)}
       and e.payload#>>'{session,preset,employeeVersionId}'=${identity.employeeVersionId}
       and e.payload#>>'{session,parentNativeSessionId}' is null
       ${
@@ -204,7 +220,10 @@ async function readCurrentSidebarBrowser(
   return {
     availability,
     observed:
-      availability === 'available' && current.browser
+      availability === 'available' &&
+      current.browser &&
+      current.skill?.employee?.employee_version_id ===
+        identity.employeeVersionId
         ? describeSidebarBrowser(current.browser)
         : null,
   };
@@ -415,6 +434,12 @@ function describeSidebarBrowser(row: Row) {
       address: row.address,
       occupyingEmployee: row.occupying_employee,
     }),
+    opening: {
+      claimId: row.a5_call_id,
+      vmId: row.vm_id,
+      nativeSessionId: row.native_session_id,
+      presetId: row.preset_id,
+    },
     watch: {
       browserId: row.id,
       grantId: row.grant_id,

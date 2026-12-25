@@ -102,10 +102,7 @@ import {
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
-import {
-  WorkspaceStarting,
-  UnavailableSavedSession,
-} from './employee-account-navigation-panels';
+import { UnavailableSavedSession } from './employee-account-navigation-panels';
 import {
   bindEmployeeAutomationNavigation,
   bindEmployeeAutomations,
@@ -905,17 +902,6 @@ export function bindEmployeeAccountWorkbench(
           RetrySessionPanel,
         ),
       );
-      function ShowWorkspaceStarting() {
-        const pending = useSyncExternalStore(subscribe, () =>
-          request?.creating && !request.signal.aborted ? request : undefined,
-        );
-        return pending
-          ? createElement(WorkspaceStarting, {
-              key: pending.order,
-              startedAt: pending.workspaceStartedAt,
-            })
-          : null;
-      }
       function SavedConversationPanel() {
         const target = useSyncExternalStore(subscribe, () => expired);
         if (!target) return createElement(StatusNotice, null, '当前会话不可用');
@@ -934,15 +920,6 @@ export function bindEmployeeAccountWorkbench(
         native.slots.register(
           { name: 'main', key: unavailable },
           SavedConversationPanel,
-        ),
-      );
-      native.slots.inject('shell.overlay', () =>
-        native.slots.register(
-          {
-            name: 'shell.overlay',
-            id: 'allrice.employee-account.workspace-start',
-          },
-          ShowWorkspaceStarting,
         ),
       );
       type NativeId = SessionReference['sessionId'];
@@ -2705,8 +2682,7 @@ export function bindEmployeeAccountWorkbench(
             catalogTarget(root) === root.target.nativeSessionId &&
             reusableBlank(root)
           ) {
-            if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
-              native.layout.selectPanel(null);
+            native.layout.selectPanel(null);
             prepareComposer(view, options.prefill);
             return Promise.resolve(view);
           }

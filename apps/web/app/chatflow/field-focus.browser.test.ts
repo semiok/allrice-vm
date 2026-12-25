@@ -271,6 +271,7 @@ suite('fields retain one native focus owner without a fill jump', () => {
         try {
           for (const [name, control] of [
             ['deliverables', { role: 'combobox', name: '按员工筛选' }],
+            ['employee-edit', { label: '表达偏好' }],
             ['automation', { role: 'combobox', name: '筛选员工' }],
             ['settings', { label: '外观' }],
           ] as const) {
@@ -305,6 +306,10 @@ suite('fields retain one native focus owner without a fill jump', () => {
               return {
                 outerLabel: node.closest('label') !== null,
                 appearance: inner.appearance,
+                lineHeight: inner.lineHeight,
+                contentCenterOffset:
+                  (native.top + native.bottom - box.top - box.bottom) / 2,
+                verticalPadding: [inner.paddingTop, inner.paddingBottom],
                 height: box.height,
                 contentInset: [
                   native.left -
@@ -324,6 +329,16 @@ suite('fields retain one native focus owner without a fill jump', () => {
             });
             expect(geometry.outerLabel).toBe(false);
             expect(geometry.appearance).not.toBe('none');
+            if (
+              width === 390 &&
+              (name === 'deliverables' || name === 'employee-edit')
+            ) {
+              expect(geometry.lineHeight).toBe('normal');
+              expect(geometry.verticalPadding).toEqual(['0px', '0px']);
+              expect(
+                Math.abs(geometry.contentCenterOffset),
+              ).toBeLessThanOrEqual(0.5);
+            }
             const expectedHeight =
               name === 'deliverables' ? 38 : width > 700 ? 40 : 44;
             expect(

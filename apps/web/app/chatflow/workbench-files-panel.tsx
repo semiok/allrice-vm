@@ -624,6 +624,7 @@ export function WorkbenchFilesPanel(props: {
         <SelectField
           className={css.scopePicker}
           aria-label="按员工筛选"
+          data-center-option
           disabled={category === 'favorite'}
           value={employeeId}
           onChange={(event) =>

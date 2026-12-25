@@ -7,10 +7,7 @@ import {
 } from '@allrice/contracts';
 import { createContext, useContext, useSyncExternalStore } from 'react';
 import { EmployeeAvatar } from '../../../apps/web/app/chatflow/employee-avatar';
-import {
-  employeeChoice,
-  sessionEmployeeKey,
-} from '../../../apps/web/app/chatflow/employee-instances';
+import { employeeChoice } from '../../../apps/web/app/chatflow/employee-instances';
 
 const tail = 'conversation.chat.turnTail';
 export const EmployeeDelegationAvatar = createContext<
@@ -20,55 +17,36 @@ export const EmployeeDelegationAvatar = createContext<
 export function bindEmployeeChatAvatar(ctx: Context) {
   const port = ctx.allriceEmployeeSidebar;
 
-  function ChatAvatar({
-    sessionId,
-    turn,
-    useSession,
-  }: PropsRuntime<typeof tail>) {
-    const running = useSession((session) => Boolean(session.running));
-    const member = useContext(EmployeeDelegationAvatar);
+  function DelegationAvatar({
+    member,
+  }: {
+    member: DEntryDelegationTeam['lead'];
+  }) {
     const color = useSyncExternalStore(port.subscribe, () => {
-      const snapshot = port.getSnapshot();
-      if (member && member.nativeSessionId === sessionId) {
-        const workspace = snapshot?.tree.workspace;
-        const manifest =
-          workspace?.workspaceId === member.workspaceId
-            ? employeeChoice(workspace, member.employeeInstanceId)
-                ?.currentVersion.manifest
-            : undefined;
-        return resolveEmployeeAccent(
-          manifest?.name ?? member.employeeName,
-          manifest?.appearance?.accentColor ?? member.accentColor,
-        );
-      }
-      if (!snapshot) return;
-      const { tree, nativeSessionIds, activeNativeEmployee } = snapshot;
-      const session = nativeSessionIds
-        ? tree.workspace.sessions.find(
-            (item) => nativeSessionIds.get(item.id) === sessionId,
-          )
-        : undefined;
-      const employeeId =
-        activeNativeEmployee?.sessionId === sessionId
-          ? activeNativeEmployee.employeeInstanceId
-          : session && sessionEmployeeKey(session);
-      if (!employeeId) return;
-      const employee = employeeChoice(tree.workspace, employeeId);
+      const workspace = port.getSnapshot()?.tree.workspace;
+      const manifest =
+        workspace?.workspaceId === member.workspaceId
+          ? employeeChoice(workspace, member.employeeInstanceId)?.currentVersion
+              .manifest
+          : undefined;
       return resolveEmployeeAccent(
-        employee?.currentVersion.manifest.name ?? session?.employeeName ?? '',
-        employee?.currentVersion.manifest.appearance?.accentColor,
+        manifest?.name ?? member.employeeName,
+        manifest?.appearance?.accentColor ?? member.accentColor,
       );
     });
-    if (!color) return null;
     return (
       <span data-allrice-chat-avatar="">
-        <EmployeeAvatar
-          accentColor={color}
-          size={24}
-          working={turn.status === 'open' && running}
-        />
+        <EmployeeAvatar accentColor={color} size={24} />
       </span>
     );
+  }
+
+  function ChatAvatar({ sessionId }: PropsRuntime<typeof tail>) {
+    const member = useContext(EmployeeDelegationAvatar);
+    // The native Turn tail only renders for completed turns. Its avatar
+    // identifies a member in the read-only delegation conversation.
+    if (!member || member.nativeSessionId !== sessionId) return null;
+    return <DelegationAvatar member={member} />;
   }
 
   ctx.slots.inject(tail, () =>

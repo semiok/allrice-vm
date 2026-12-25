@@ -3521,6 +3521,161 @@ export function registerVocationalCatalogTests() {
           );
 
           await shelf.waitFor({ state: 'hidden' });
+          // Test changes to the roster after the existing employee-write and collapse checks.
+          const desktopViewport = page.viewportSize()!;
+          await openCatalog(page);
+          try {
+            await page.setViewportSize({ width: 390, height: 844 });
+            await select(/^通用技能 /);
+            const back = shelf.getByRole('button', {
+              name: '返回聊天',
+              exact: true,
+            });
+            expect(
+              await back.evaluate((node) => {
+                const panel = node.closest('[data-global-panel]')!;
+                return {
+                  padding: getComputedStyle(panel).paddingBlockStart,
+                  x: node.getBoundingClientRect().x,
+                };
+              }),
+            ).toEqual({ padding: '0px', x: 16 });
+            const bar = back.locator('..');
+            const originalTop = (await bar.boundingBox())!.y;
+            expect(originalTop).toBe(0);
+            expect(
+              await shelf.evaluate((el) => {
+                el.scrollTop = 72;
+                return el.scrollTop;
+              }),
+            ).toBe(72);
+            expect((await bar.boundingBox())!.y).toBe(originalTop);
+            const expectReachableTab = async (
+              list: Locator,
+              choice: Locator,
+            ) => {
+              const before = await shelf.evaluate(
+                (element) => element.scrollTop,
+              );
+              await list.evaluate((element) => {
+                element.scrollLeft = 0;
+              });
+              await choice.evaluate((element) =>
+                (element as HTMLElement).click(),
+              );
+              await expect
+                .poll(() =>
+                  choice.evaluate((element) => {
+                    const rail = element.closest('[role="tablist"]')!;
+                    const viewport = rail.getBoundingClientRect();
+                    const box = element.getBoundingClientRect();
+                    const text = document.createRange();
+                    text.selectNodeContents(element);
+                    const ink = text.getBoundingClientRect();
+                    return {
+                      active: element.getAttribute('aria-selected'),
+                      scrollable: rail.scrollWidth > rail.clientWidth,
+                      visible:
+                        box.left >= viewport.left - 0.5 &&
+                        box.right <= viewport.right + 0.5,
+                      unclipped:
+                        ink.left >= box.left - 0.5 &&
+                        ink.right <= box.right + 0.5,
+                    };
+                  }),
+                )
+                .toEqual({
+                  active: 'true',
+                  scrollable: true,
+                  visible: true,
+                  unclipped: true,
+                });
+              expect(await shelf.evaluate((element) => element.scrollTop)).toBe(
+                before,
+              );
+            };
+            await shelf.evaluate((element) => {
+              element.scrollTop = 0;
+            });
+            await expectReachableTab(
+              filters,
+              filters.getByRole('tab', { name: /^文档办公 / }),
+            );
+            // Keep both destination panes scrollable so clamping cannot hide a vertical reset.
+            const scrollRange = await page.addStyleTag({
+              content:
+                '[data-allrice-vocational-catalog] [role="tabpanel"] { min-block-size: 1200px; }',
+            });
+            try {
+              expect(
+                await shelf.evaluate((element) => {
+                  element.scrollTop = 300;
+                  return element.scrollTop;
+                }),
+              ).toBe(300);
+              await expectReachableTab(
+                filters,
+                filters.getByRole('tab').last(),
+              );
+            } finally {
+              await scrollRange.evaluate((element) => element.remove());
+              await shelf.evaluate((element) => {
+                element.scrollTop = 0;
+              });
+            }
+            const extras = [
+              {
+                employeeInstanceId: uuid(90),
+                displayName: '桌面与移动兼容性验证员工',
+              },
+              {
+                employeeInstanceId: uuid(91),
+                displayName: '负责文档整理和项目协作的员工',
+              },
+            ];
+            const updateDirectory = (change: object) =>
+              page.evaluate((detail) => {
+                window.dispatchEvent(
+                  new CustomEvent('fixture-vocational-directory-update', {
+                    detail,
+                  }),
+                );
+              }, change);
+            try {
+              for (const hired of extras) {
+                mcpFixture.addEmployee(hired);
+                await updateDirectory({ hired });
+              }
+              await expectReachableTab(
+                tabs,
+                tabs.getByRole('tab', { name: /^员工启停 4/ }),
+              );
+              expect(await employeeTabs.getByRole('tab').count()).toBe(4);
+              for (const employee of extras) {
+                await expectReachableTab(
+                  employeeTabs,
+                  employeeTabs.getByRole('tab', {
+                    name: new RegExp('^' + employee.displayName + ' '),
+                  }),
+                );
+              }
+              await page.screenshot({
+                path: join(out, 'vocational-scrollable-employee-tabs-390.png'),
+                animations: 'disabled',
+              });
+            } finally {
+              await back.click();
+              await shelf.waitFor({ state: 'hidden' });
+              for (const { employeeInstanceId } of extras) {
+                mcpFixture.removeEmployeeFromDirectory(employeeInstanceId);
+                await updateDirectory({
+                  removedEmployeeId: employeeInstanceId,
+                });
+              }
+            }
+          } finally {
+            await page.setViewportSize(desktopViewport);
+          }
           await stale();
           const expiredStarted = Promise.withResolvers<void>();
           const expiredReply = Promise.withResolvers<void>();

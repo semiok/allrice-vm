@@ -1,5 +1,6 @@
 import {
   isTeamReturnVocationalTool,
+  sidebarBrowserEnabled,
   type DEntryAccountHostKey,
   type RequestContext,
   type RuntimeActionBinding,
@@ -419,7 +420,15 @@ async function withDEntryNativeToolCallAuthority<
   )
     throw denied();
   return withDEntryBusinessAuthority(
-    { address: session, host, source },
+    {
+      address: session,
+      host,
+      source,
+      // A live browser lease can wait within the authority transaction's
+      // lock budget for a profile edit to commit before reading the roster.
+      ...(proof.tool === 'browser.workspace' &&
+        sidebarBrowserEnabled() && { waitForEmployeeLocks: true }),
+    },
     signal,
     async (current, transaction, active) => {
       await assertDEntryBusinessRunOrigin(

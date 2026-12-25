@@ -363,6 +363,7 @@ export function EmployeeProfileForm({
                 <label htmlFor={`${id}-expression-style`}>表达偏好</label>
                 <SelectField
                   id={`${id}-expression-style`}
+                  data-center-option
                   value={values.expressionStyle}
                   onChange={(event) =>
                     update(

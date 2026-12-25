@@ -1,9 +1,5 @@
 import type { Context } from '@deepseek-ai/cordis';
 import { useEffect, type ComponentType } from 'react';
-import {
-  Button,
-  IconChevronLeftOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { ExpandButtonProps } from '@deepseek-ai/dsh-client-ui-sidebar-right/client';
 import type {
@@ -461,36 +457,21 @@ export function apply(ctx: Context) {
     ['allriceEmployeeSidebar', 'layout', 'sidebarRight', 'slots'],
     (scope) => {
       const name = 'conversation.hero.options';
-      function HeroSidebarEntry({ sessionId }: PropsRuntime<typeof name>) {
+      function CloseRetiredHeroWorkflow({
+        sessionId,
+      }: PropsRuntime<typeof name>) {
         useEffect(() => {
-          // A blank page has no header contribution, but it still adopts the
-          // native right dock and may restore tabs from a retired release.
+          // A blank page can still restore right-dock tabs from a retired release.
           for (const tab of scope.sidebarRight.tabsIn(sessionId))
             if (tab.kind === 'allrice-employee-panels.workflow')
               scope.sidebarRight.closeIn(sessionId, tab.id);
         }, [sessionId]);
-        return (
-          <div data-allrice-hero-sidebar="" className={mobileCss.panelMenuBar}>
-            <Button
-              size="sm"
-              variant="ghost"
-              type="button"
-              className={mobileCss.menuButton}
-              aria-label="展开侧边栏"
-              onClick={() => scope.layout.toggleSidebar()}
-            >
-              <IconChevronLeftOutlineRegular
-                className={mobileCss.menuIcon}
-                size={15}
-              />
-            </Button>
-          </div>
-        );
+        return null;
       }
       scope.slots.inject(name, () =>
         scope.slots.register(
-          { name, id: 'allrice-mobile-hero-sidebar' },
-          HeroSidebarEntry,
+          { name, id: 'allrice-close-retired-hero-workflow' },
+          CloseRetiredHeroWorkflow,
         ),
       );
     },
