@@ -6,6 +6,7 @@ import {
   mcpCallIsReadOnly,
   McpCallInputSchema,
   McpDescribeInputSchema,
+  McpError,
   McpExecutionPayloadSchema,
   RuntimeActionBindingSchema,
   RuntimeOperationSnapshotSchema,
@@ -154,7 +155,18 @@ export async function readMcpModelConnectionTools(
   database: Database = getDatabase(),
 ) {
   const active = await readMcpRuntimeRun(input.context, database);
-  const connectionId = UuidSchema.parse(input.connectionId);
+  return currentMcpConnectionTools(
+    active,
+    UuidSchema.parse(input.connectionId),
+    database,
+  );
+}
+
+async function currentMcpConnectionTools(
+  active: Awaited<ReturnType<typeof readMcpRuntimeRun>>,
+  connectionId: string,
+  database: Database,
+) {
   const scope = {
     scope: active.scope,
     employeeAssignmentId: active.run.employee_assignment_id,
@@ -250,12 +262,23 @@ export async function describeMcpRuntimeTool(
 ) {
   const args = McpDescribeInputSchema.parse(input.arguments);
   await managedMcpRunContext(input.context, database);
-  const tools = await readMcpModelConnectionTools(
-    { context: input.context, connectionId: args.connectionId },
+  const active = await readMcpRuntimeRun(input.context, database);
+  const tools = await currentMcpConnectionTools(
+    active,
+    args.connectionId,
     database,
   );
   const tool = tools.find(({ name }) => name === args.tool);
-  if (!tool) throw new RuntimePolicyError('mcp_frozen_tool_not_allowed');
+  if (!tool) {
+    if (
+      active.frozen.mcpTools.some(
+        ({ connectionId, name }) =>
+          connectionId === args.connectionId && name === args.tool,
+      )
+    )
+      throw new McpError('MCP_DENIED');
+    throw new RuntimePolicyError('mcp_frozen_tool_not_allowed');
+  }
   await managedMcpRunContext(input.context, database);
   return {
     connectionId: tool.connectionId,

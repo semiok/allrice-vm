@@ -702,8 +702,14 @@ async function schedulingRuntime(
       resolve(root, 'node_modules'),
       'dir',
     );
+    const dshRoot = resolve(import.meta.dirname, '../../dsh');
+    const mcpProjection = 'allrice-mcp-model-projection.mjs';
+    await symlink(
+      resolve(dshRoot, mcpProjection),
+      resolve(root, mcpProjection),
+    );
     const profile = await readFile(
-      resolve(import.meta.dirname, '../../dsh/allrice-restricted.cordis.yml'),
+      resolve(dshRoot, 'allrice-restricted.cordis.yml'),
       'utf8',
     );
     expect(profile).toContain('        api: openai-completions\n');
