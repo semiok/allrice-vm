@@ -28,6 +28,8 @@ const fixture = vi.hoisted(() => ({
   accountKind: undefined,
   publish: undefined,
   frozenLogin: undefined,
+  loginSessionId: randomUUID(),
+  denialBatches: [],
 }));
 vi.mock('@allrice/contracts', async (original) => ({
   ...(await original()),
@@ -39,12 +41,14 @@ vi.mock('@allrice/database', async (original) => {
     ...(await original()),
     browserControlEnabled: () => true,
     readAccountDisabledLogin: async () => fixture.frozenLogin,
-    readAccountDisabledLogins: async (logins) =>
-      new Set(
+    readAccountDisabledLogins: async (logins) => {
+      fixture.denialBatches.push(logins);
+      return new Set(
         logins
           .map(({ loginSessionId }) => loginSessionId)
           .filter((id) => id === fixture.frozenLogin),
-      ),
+      );
+    },
     publishCurrentDEntryLogins: async (logins, _signal, enqueue) =>
       enqueue(
         fixture.publish?.(logins) ??
@@ -57,7 +61,7 @@ vi.mock('@allrice/database', async (original) => {
         ? {
             context: {
               ...scope,
-              sessionId: 'login',
+              sessionId: fixture.loginSessionId,
               actor: { type: 'user', id: 'owner' },
             },
             expiresAt: new Date(fixture.expiresAt),
@@ -331,7 +335,7 @@ describe('sidebar browser Web host transport', () => {
         try {
           frozen.send(JSON.stringify({ kind: 'both' }));
           await queued.promise;
-          fixture.frozenLogin = randomUUID();
+          fixture.frozenLogin = fixture.loginSessionId;
           fixture.publish = () => new Set();
           const closed = once(frozen, 'close');
           allowEgress.resolve();
@@ -370,8 +374,28 @@ describe('sidebar browser Web host transport', () => {
         for (const peer of pair) peer.send(JSON.stringify({ kind: 'ready' }));
         await Promise.all(replies);
         expect(witnesses).toBe(1);
-        for (const peer of pair) peer.terminate();
-        fixture.observe = undefined;
+        try {
+          fixture.frozenLogin = fixture.loginSessionId;
+          fixture.publish = () => new Set();
+          fixture.denialBatches.length = 0;
+          const closes = pair.map((peer) => once(peer, 'close'));
+          for (const peer of pair) peer.send(JSON.stringify({ kind: 'ready' }));
+          expect((await Promise.all(closes)).map(([code]) => code)).toEqual([
+            accountDisabledSocketCode,
+            accountDisabledSocketCode,
+          ]);
+          expect(fixture.denialBatches).toEqual([
+            [
+              {
+                loginSessionId: fixture.loginSessionId,
+                personId: 'owner',
+              },
+            ],
+          ]);
+        } finally {
+          for (const peer of pair) peer.terminate();
+          fixture.publish = fixture.frozenLogin = fixture.observe = undefined;
+        }
 
         for (const expiry of ['login', 'portal']) {
           const deadline = Date.now() + 1200;

@@ -341,32 +341,41 @@ integration('MET-161 company and employee account administration', () => {
     const before = (
       await listOrganizationPeople(admin, c.organizationId)
     ).people.find((person) => person.userId === e.userId)!;
-    const locked = Promise.withResolvers<void>();
-    const reached = Promise.withResolvers<void>();
-    const release = Promise.withResolvers<void>();
+    let writerReady!: () => void;
+    let readReached!: () => void;
+    let releaseLock!: () => void;
+    const locked = new Promise<void>((resolve) => {
+      writerReady = resolve;
+    });
+    const reached = new Promise<void>((resolve) => {
+      readReached = resolve;
+    });
+    const released = new Promise<void>((resolve) => {
+      releaseLock = resolve;
+    });
     const db = fixture.db;
     const targetLock = db.begin(async (tx) => {
       await tx`select id from allrice_users where id=${e.userId} for update`;
-      locked.resolve();
-      await release.promise;
+      writerReady();
+      await released;
     });
     void targetLock.catch(() => {});
     const debug = db.options.debug;
     let update: ReturnType<typeof setOrganizationAccountStatus> | undefined;
     try {
-      await Promise.race([locked.promise, targetLock]);
+      await Promise.race([locked, targetLock]);
       db.options.debug = (_, query) => {
         if (query === 'select id from allrice_users where id=$1 for update')
-          reached.resolve();
+          readReached();
       };
       update = setOrganizationAccountStatus(stale, c.organizationId, e.userId, {
         active: false,
         expectedVersion: before.version,
       });
       void update.catch(() => {});
-      await Promise.race([reached.promise, update]);
+      await Promise.race([reached, update]);
       await revokeSession(issuer.token);
-      release.resolve();
+      releaseLock();
       await expect(update).rejects.toMatchObject({
         code: 'authorization_denied',
       });
@@ -376,7 +385,7 @@ integration('MET-161 company and employee account administration', () => {
       ).resolves.toBeUndefined();
     } finally {
       db.options.debug = debug;
-      release.resolve();
+      releaseLock();
       await targetLock.catch(() => {});
       await update?.catch(() => {});
     }

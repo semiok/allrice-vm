@@ -1429,12 +1429,12 @@ suite('4.1 single-document workbench entry', () => {
             });
           case '/api/v1/d-entry/account/entry':
             sent.push(request.headers()['x-allrice-expected-session-id']);
-            return route.fulfill({ status: 403 });
-          case '/api/v1/auth/session':
             return route.fulfill({
               status: 403,
               headers: { [accountEntrySessionHeader]: old },
             });
+          case '/api/v1/auth/session':
+            throw Error('A denied entry must use its own login proof');
           case '/api/v1/auth/logout': {
             expect(request.method()).toBe('POST');
             const bound = request.headers()['x-allrice-expected-session-id'];

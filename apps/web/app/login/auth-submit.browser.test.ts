@@ -321,9 +321,12 @@ suite('auth submission before and after hydration', () => {
     const context = await browser.newContext();
     const page = await context.newPage();
     const sibling = await context.newPage();
-    const hydration = Promise.withResolvers<void>();
+    let hydrate!: () => void;
+    const hydration = new Promise<void>((resolve) => {
+      hydrate = resolve;
+    });
     await page.route('**/app.js', async (route) => {
-      await hydration.promise;
+      await hydration;
       await route.continue();
     });
     try {
@@ -346,14 +349,14 @@ suite('auth submission before and after hydration', () => {
           }),
         );
       });
-      hydration.resolve();
+      hydrate();
       await expect
         .poll(() => form.getAttribute('data-allrice-login-fallback'))
         .toBeNull();
       expect(await alert.count()).toBe(0);
       expect(new URL(page.url()).pathname).toBe('/login');
     } finally {
-      hydration.resolve();
+      hydrate();
       await context.close();
     }
   });

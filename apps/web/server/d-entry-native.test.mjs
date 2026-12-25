@@ -57,12 +57,28 @@ async function fixture(connect, installPublisher = true) {
     peers = [];
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
+  const loginSessionId = randomUUID();
   const probe = vi.fn(async () =>
-    Response.json({
-      mount: dEntryClientMount(worker.identity, '4.0', worker.owner.bindingRef),
-      controlReady: true,
-    }),
+    Response.json(
+      {
+        mount: dEntryClientMount(
+          worker.identity,
+          '4.0',
+          worker.owner.bindingRef,
+        ),
+        controlReady: true,
+      },
+      { headers: { [accountEntrySessionHeader]: loginSessionId } },
+    ),
   );
+  const sendLoginFrame = vi.fn(async (login, signal, send) => {
+    signal.throwIfAborted();
+    expect(login).toEqual({
+      loginSessionId,
+      personId: worker.identity.personId,
+    });
+    return send();
+  });
   const publishAccount = vi.fn(async (_proof, _token, signal, write) => {
     signal.throwIfAborted();
     write();
@@ -72,6 +88,7 @@ async function fixture(connect, installPublisher = true) {
     port: server.address().port,
     probe,
     connect,
+    sendLoginFrame,
     ...(installPublisher && { publishAccount }),
   });
   const next = vi.fn((_request, socket) => socket.destroy());

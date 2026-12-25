@@ -1699,6 +1699,9 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
       await row.getByText('已停用', { exact: true }).waitFor();
       await expect(
         login({ username, password: `${username}@123` }),
+      ).rejects.toMatchObject({ code: 'account_disabled' });
+      await expect(
+        login({ username, password: 'incorrect-fixture-password' }),
       ).rejects.toMatchObject({ code: 'authentication_failed' });
       await row.locator('summary').click();
       await row.getByRole('button', { name: '启用账号', exact: true }).click();

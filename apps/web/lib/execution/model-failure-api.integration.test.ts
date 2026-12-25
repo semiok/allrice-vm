@@ -271,7 +271,16 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
       await db.db`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
         values(${f.org},${f.workspace},${f.run},100,'run.succeeded',
           ${json({ text: 'protected-final-sink-marker' })})`;
-      const queued = Promise.withResolvers<void>();
+      let noteQueued!: () => void;
+      let setupFailed!: (cause: unknown) => void;
+      let allowWrite!: () => void;
+      const queued = new Promise<void>((resolve, reject) => {
+        noteQueued = resolve;
+        setupFailed = reject;
+      });
+      const release = new Promise<void>((resolve) => {
+        allowWrite = resolve;
+      });
       const aborted = new AbortController();
       const server = createServer((incoming, response) => {
         void handleDEntryLoginHttp(incoming, response, async () => {
@@ -292,7 +301,7 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
           Object.defineProperty(response, 'writableNeedDrain', {
             configurable: true,
             get() {
-              if (blocked) queued.resolve();
+              if (blocked) noteQueued();
               return blocked;
             },
           });
@@ -306,7 +315,7 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
             );
             if (format === 'json') response.end(chunk.value);
             else response.write(chunk.value);
-            void release.promise.then(() => {
+            void release.then(() => {
               blocked = false;
               response.emit('drain');
             });
@@ -314,11 +323,10 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
             reader.releaseLock();
           }
         }).catch((error: unknown) => {
-          queued.reject(error);
+          setupFailed(error);
           response.destroy();
         });
       });
-      const release = Promise.withResolvers<void>();
       server.listen(0, '127.0.0.1');
       await once(server, 'listening');
       const address = server.address();
@@ -332,13 +340,13 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
       const pending = fetch(url, { signal: aborted.signal });
       void pending.catch(() => {});
       try {
-        await queued.promise;
+        await queued;
         await db.db.begin(async (tx) => {
           await tx`update allrice_users set status='disabled' where id=${f.user}`;
           await tx`update allrice_sessions set revoked_at=clock_timestamp(),
             revocation_reason='account_disabled' where id=${login.id}`;
         });
-        release.resolve();
+        allowWrite();
         const reply = await pending;
         const body = await reply.text();
         expect(body).not.toContain('protected-final-sink-marker');
@@ -354,7 +362,7 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
           );
         }
       } finally {
-        release.resolve();
+        allowWrite();
         aborted.abort();
         server.closeAllConnections();
         await new Promise<void>((resolve) => server.close(() => resolve()));
