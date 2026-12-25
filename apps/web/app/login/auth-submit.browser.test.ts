@@ -317,6 +317,47 @@ suite('auth submission before and after hydration', () => {
     },
   );
 
+  it('discards a frozen fallback result when a sibling login was committed before hydration', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const sibling = await context.newPage();
+    const hydration = Promise.withResolvers<void>();
+    await page.route('**/app.js', async (route) => {
+      await hydration.promise;
+      await route.continue();
+    });
+    try {
+      await page.goto(origin + '/login', { waitUntil: 'commit' });
+      const form = page.locator('form');
+      await form.locator('[name=username]').fill('disabled-fixture');
+      await form.locator('[name=password]').fill(password);
+      await form.getByRole('button', { name: /^登录/ }).click();
+      const alert = page.getByRole('alert').filter({ hasText: frozenCopy });
+      await alert.waitFor();
+      await sibling.goto(origin + '/freeze-workbench');
+      await sibling.evaluate(() => {
+        localStorage.setItem(
+          'allrice:auth-authority:epoch',
+          JSON.stringify({
+            epoch: 'replacement-login',
+            kind: 'login',
+            sourceId: 'fixture',
+            at: Date.now(),
+          }),
+        );
+      });
+      hydration.resolve();
+      await expect
+        .poll(() => form.getAttribute('data-allrice-login-fallback'))
+        .toBeNull();
+      expect(await alert.count()).toBe(0);
+      expect(new URL(page.url()).pathname).toBe('/login');
+    } finally {
+      hydration.resolve();
+      await context.close();
+    }
+  });
+
   it('coalesces concurrent failures across tabs and ignores a freeze receipt after a cookie switch', async () => {
     const context = await browser.newContext();
     try {

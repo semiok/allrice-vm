@@ -39,6 +39,12 @@ vi.mock('@allrice/database', async (original) => {
     ...(await original()),
     browserControlEnabled: () => true,
     readAccountDisabledLogin: async () => fixture.frozenLogin,
+    readAccountDisabledLogins: async (logins) =>
+      new Set(
+        logins
+          .map(({ loginSessionId }) => loginSessionId)
+          .filter((id) => id === fixture.frozenLogin),
+      ),
     publishCurrentDEntryLogins: async (logins, _signal, enqueue) =>
       enqueue(
         fixture.publish?.(logins) ??

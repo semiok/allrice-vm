@@ -63,6 +63,7 @@ import {
   publishDEntryAccountSocketOutput,
 } from '@allrice/database';
 import { accountDisabledReply } from '../lib/api-problem.ts';
+import { sendCurrentLoginFrame } from './login-socket-publication.mjs';
 import { createPendingWork } from './pending-work.mjs';
 
 const accountRevocationPrefix = Buffer.from(
@@ -456,6 +457,7 @@ export function createDEntryNativeGateway({
   probe = fetch,
   connect = connectWorkerSocket,
   publishAccount,
+  sendLoginFrame,
 }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw Error('INVALID_LOOPBACK_PORT');
@@ -466,6 +468,11 @@ export function createDEntryNativeGateway({
     publishAccount ??
     (probe === fetch || connect === connectWorkerSocket
       ? publishDEntryAccountOutput
+      : undefined);
+  const forwardLoginFrame =
+    sendLoginFrame ??
+    (probe === fetch || connect === connectWorkerSocket
+      ? sendCurrentLoginFrame
       : undefined);
   const webPublicationSecret =
     process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
@@ -676,6 +683,15 @@ export function createDEntryNativeGateway({
               (mount && mount.executionGeneration !== '4.0'))
           )
             throw Error('D_ENTRY_BINDING');
+          let login;
+          if (!account && forwardLoginFrame) {
+            login = {
+              loginSessionId: UuidSchema.parse(
+                response.headers.get(accountEntrySessionHeader),
+              ),
+              personId: identity.personId,
+            };
+          }
           const base = new URL(
             process.env.ALLRICE_WORKER_INTERNAL_URL?.trim() ||
               `http://127.0.0.1:${process.env.ALLRICE_WORKER_PORT ?? '3101'}`,
@@ -779,10 +795,10 @@ export function createDEntryNativeGateway({
           let requestedCloseCode;
           let firstDownlinkFailure;
           let downlinkFrame;
-          const closeAccountPeer = (code) => {
+          const closeAccountPeer = (code, reason) => {
             if (peer.readyState !== WebSocket.OPEN) return;
             requestedCloseCode = code;
-            peer.close(code);
+            peer.close(code, reason);
             // A paused browser can indefinitely hold a pending send or a
             // close handshake. Retire both hops when the grace expires.
             closeDeadline ??= setTimeout(terminate, 500).unref();
@@ -1553,7 +1569,11 @@ export function createDEntryNativeGateway({
                     trackSharedStream(message) === false
                   )
                     continue;
-                  await send(message);
+                  if (to === peer && login)
+                    await forwardLoginFrame(login, abort.signal, () =>
+                      send(message),
+                    );
+                  else await send(message);
                   continue;
                 }
                 const delivered =
@@ -2162,7 +2182,20 @@ export function createDEntryNativeGateway({
                   await browserClosed;
                 })
                 .catch(async (error) => {
-                  if (!account) throw error;
+                  if (!account) {
+                    if (
+                      !abort.signal.aborted &&
+                      error instanceof IdentityError &&
+                      error.code === 'account_disabled'
+                    ) {
+                      closeAccountPeer(
+                        accountDisabledSocketCode,
+                        error.loginSessionId,
+                      );
+                      await browserClosed;
+                    }
+                    throw error;
+                  }
                   if (abort.signal.aborted) {
                     if (
                       error !== abort.signal.reason &&

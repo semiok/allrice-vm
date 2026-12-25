@@ -29,6 +29,7 @@ import {
   loadOrganizationDepartmentOptions,
 } from './organization-departments';
 import { OrganizationAiAssignments } from './organization-ai-assignments';
+import { OrganizationFeishuAppSettings } from './organization-feishu-app';
 import { OrganizationAiDirectory } from './organization-ai-directory';
 import { TenantIndustryPacks } from './tenant-industry-packs';
 import { TenantResourceEditor } from './tenant-resource-editor';
@@ -1259,25 +1260,34 @@ function CompanyConfiguration({
       organization.workspaces[0]?.id ??
       '',
   );
-  const [dirty, setDirty] = useState(false),
-    [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [feishuDirty, setFeishuDirty] = useState(false);
+  const [feishuBusy, setFeishuBusy] = useState(false);
   useEffect(() => {
-    onBusy(busy);
+    onBusy(busy || feishuBusy);
     return () => onBusy(false);
-  }, [busy, onBusy]);
+  }, [busy, feishuBusy, onBusy]);
   useEffect(() => {
-    onDirty(dirty);
+    onDirty(dirty || feishuDirty);
     return () => onDirty(false);
-  }, [dirty, onDirty]);
+  }, [dirty, feishuDirty, onDirty]);
   return (
     <div className={styles.configuration}>
+      {view === 'environments' && (
+        <OrganizationFeishuAppSettings
+          organizationId={organization.id}
+          onBusy={setFeishuBusy}
+          onDirty={setFeishuDirty}
+        />
+      )}
       {organization.workspaces.length > 1 && view !== 'industry-packs' && (
         <label className={styles.workspaceSelector}>
           历史工作区
           <SelectField
             aria-label="历史工作区"
             value={workspaceId}
-            disabled={busy}
+            disabled={busy || feishuBusy}
             onChange={(event) => {
               if (!dirty || window.confirm('放弃尚未保存的修改？')) {
                 setWorkspaceId(event.target.value);

@@ -332,6 +332,56 @@ integration('MET-161 company and employee account administration', () => {
     }
   });
 
+  it('rechecks the issuer after acquiring the account lock before freezing any sessions', async () => {
+    const c = await company();
+    const e = await employee(c.organizationId);
+    const login = await createSession(e.userId);
+    const issuer = await createSession(admin.actor.id);
+    const stale = (await authenticateSession(issuer.token))!;
+    const before = (
+      await listOrganizationPeople(admin, c.organizationId)
+    ).people.find((person) => person.userId === e.userId)!;
+    const locked = Promise.withResolvers<void>();
+    const reached = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    const db = fixture.db;
+    const targetLock = db.begin(async (tx) => {
+      await tx`select id from allrice_users where id=${e.userId} for update`;
+      locked.resolve();
+      await release.promise;
+    });
+    void targetLock.catch(() => {});
+    const debug = db.options.debug;
+    let update: ReturnType<typeof setOrganizationAccountStatus> | undefined;
+    try {
+      await Promise.race([locked.promise, targetLock]);
+      db.options.debug = (_, query) => {
+        if (query === 'select id from allrice_users where id=$1 for update')
+          reached.resolve();
+      };
+      update = setOrganizationAccountStatus(stale, c.organizationId, e.userId, {
+        active: false,
+        expectedVersion: before.version,
+      });
+      void update.catch(() => {});
+      await Promise.race([reached.promise, update]);
+      await revokeSession(issuer.token);
+      release.resolve();
+      await expect(update).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+      expect(await authenticateSession(login.token)).not.toBeNull();
+      await expect(
+        readAccountDisabledLogin({ token: login.token }),
+      ).resolves.toBeUndefined();
+    } finally {
+      db.options.debug = debug;
+      release.resolve();
+      await targetLock.catch(() => {});
+      await update?.catch(() => {});
+    }
+  });
+
   it('uses one PG connection and a fixed account freeze budget across 0/1/8/50 sessions and memberships', async () => {
     const companyId = (await company()).organizationId;
     const db = fixture.db;
@@ -342,12 +392,17 @@ integration('MET-161 company and employee account administration', () => {
         gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,gen_random_uuid(),
         'budget-job','budget-session' from generate_series(1,4096)`;
     await db`analyze allrice_d_entry_a2_write_operations`;
+    await db`insert into allrice_sessions(user_id,token_hash,expires_at)
+      select ${admin.actor.id},replace(gen_random_uuid()::text||gen_random_uuid()::text,'-',''),
+        now()+interval '1 day' from generate_series(1,4096)`;
+    await db`analyze allrice_sessions`;
     const counts: number[] = [];
     const elapsedMs: number[] = [];
     let productionQuery!: {
       query: string;
       params: Parameters<typeof db.unsafe>[1];
     };
+    let sessionPlan: unknown;
     for (const size of [0, 1, 8, 50]) {
       const target = await employee(companyId);
       await db`with extra as (
@@ -363,6 +418,12 @@ integration('MET-161 company and employee account administration', () => {
       const before = (
         await listOrganizationPeople(admin, companyId)
       ).people.find((person) => person.userId === target.userId)!;
+      if (size === 50) {
+        await db`analyze allrice_sessions`;
+        sessionPlan = await db`explain (analyze,buffers,format json)
+          select id from allrice_sessions where user_id=${target.userId} and revoked_at is null
+          order by id for no key update`;
+      }
       const debug = db.options.debug;
       const connections = new Set<number>();
       let count = 0;
@@ -395,6 +456,9 @@ integration('MET-161 company and employee account administration', () => {
       expect(marked?.marked).toBe(size);
     }
     expect(counts).toEqual(Array(4).fill(counts[0]));
+    expect(JSON.stringify(sessionPlan)).toContain(
+      'allrice_sessions_user_unrevoked',
+    );
     const plan = await db.unsafe<[{ 'QUERY PLAN': unknown }]>(
       'explain (analyze,buffers,format json) ' + productionQuery.query,
       productionQuery.params,
@@ -407,6 +471,7 @@ integration('MET-161 company and employee account administration', () => {
       counts,
       elapsedMs,
       openWriteRows: 4096,
+      unrevokedSessionRows: 4096,
     });
   });
 
@@ -427,7 +492,7 @@ integration('MET-161 company and employee account administration', () => {
     ) =>
       updateOrganizationFeishuApp(
         admin,
-        a.organizationId,
+        a.organizationId.toUpperCase(),
         {
           action: 'credentials',
           expectedRevision,
@@ -436,7 +501,11 @@ integration('MET-161 company and employee account administration', () => {
         },
         { ...adminOptions, verifyCredentials },
       );
-    const toggle = (expectedRevision: number, enabled: boolean) =>
+    const toggle = (
+      expectedRevision: number,
+      enabled: boolean,
+      key = credentialsKey,
+    ) =>
       updateOrganizationFeishuApp(
         admin,
         a.organizationId,
@@ -445,7 +514,7 @@ integration('MET-161 company and employee account administration', () => {
           expectedRevision,
           enabled,
         },
-        adminOptions,
+        { ...adminOptions, credentialsKey: key },
       );
     const member = (await authenticateSession(
       (await createSession(e.userId)).token,
@@ -518,8 +587,17 @@ integration('MET-161 company and employee account administration', () => {
     void rotation.catch(() => {});
     await validating;
     try {
-      await expect(toggle(2, false)).resolves.toMatchObject({
+      await expect(toggle(2, false, '')).resolves.toMatchObject({
         enabled: false,
+        revision: 2,
+      });
+      await expect(
+        fixture.db.begin(async (tx) =>
+          lockFeishuApp(tx, a.organizationId, binding),
+        ),
+      ).rejects.toMatchObject({ code: 'MCP_PROVIDER_NOT_CONFIGURED' });
+      await expect(toggle(2, true)).resolves.toMatchObject({
+        enabled: true,
         revision: 3,
       });
     } finally {
@@ -528,19 +606,15 @@ integration('MET-161 company and employee account administration', () => {
     await expect(rotation).rejects.toMatchObject({
       code: 'FEISHU_APP_CHANGED',
     });
-    await expect(toggle(3, true)).resolves.toMatchObject({
-      enabled: true,
-      revision: 4,
-    });
     await expect(
       fixture.db.begin(async (tx) =>
         lockFeishuApp(tx, a.organizationId, binding),
       ),
     ).rejects.toMatchObject({ code: 'MCP_PROVIDER_NOT_CONFIGURED' });
-    await expect(save(4, 'fixture-rotated-secret')).resolves.toEqual({
+    await expect(save(3, 'fixture-rotated-secret')).resolves.toEqual({
       appId: 'cli_opscompany',
       enabled: true,
-      revision: 5,
+      revision: 4,
     });
     expect(
       JSON.stringify(

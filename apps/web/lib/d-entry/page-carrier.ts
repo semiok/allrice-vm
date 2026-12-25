@@ -1,5 +1,8 @@
 import { EmployeeEntryError } from './entry-client';
+import { retireAccountDisabledLogin } from './auth-revocation-boundary';
 import {
+  accountDisabledSocketCode,
+  UuidSchema,
   DEntryPageClosedSchema,
   DEntryPageDirectoryChangedSchema,
   dEntryDirectoryProtocol,
@@ -363,6 +366,10 @@ export function openNativePageCarrier(
   socket.addEventListener(
     'close',
     (event) => {
+      if (event.code === accountDisabledSocketCode) {
+        const loginSessionId = UuidSchema.safeParse(event.reason).data;
+        if (loginSessionId) void retireAccountDisabledLogin(loginSessionId);
+      }
       if (!dispatched) {
         fail(failure ?? Error('Native page carrier did not open'));
         joined.resolve();

@@ -8,6 +8,7 @@ import {
   type RunEvent,
 } from '@allrice/contracts';
 import {
+  bindDEntryLoginHttpPublication,
   DataAccessError,
   IdentityError,
   publishCurrentDEntryLogins,
@@ -109,6 +110,7 @@ async function streamEvents(input: {
   workspaceId: string;
   runId: string;
   initialEvents: RunEvent[];
+  publishAtHttpSink: boolean;
   afterSequence: number;
   preferNotify: boolean;
   reauthorize: () => Promise<RequestContext | null>;
@@ -160,20 +162,23 @@ async function streamEvents(input: {
             .map((event) => encodedEvent(event, context, input.workspaceId))
             .join(''),
         );
-        let delivered = false;
-        await publishCurrentDEntryLogins(
-          [login],
-          input.request.signal,
-          (current) => {
-            if (!current.has(loginSessionId)) return;
-            input.controller.enqueue(batch);
-            delivered = true;
-          },
-        );
-        if (!delivered) {
-          if (await readAccountDisabledLogin(login))
-            throw new IdentityError('account_disabled', loginSessionId);
-          break;
+        if (input.publishAtHttpSink) input.controller.enqueue(batch);
+        else {
+          let delivered = false;
+          await publishCurrentDEntryLogins(
+            [login],
+            input.request.signal,
+            (current) => {
+              if (!current.has(loginSessionId)) return;
+              input.controller.enqueue(batch);
+              delivered = true;
+            },
+          );
+          if (!delivered) {
+            if (await readAccountDisabledLogin(login))
+              throw new IdentityError('account_disabled', loginSessionId);
+            break;
+          }
         }
         sequence = pending.at(-1)!.sequence;
         incrementChatFlowMetric('eventsDelivered', pending.length);
@@ -247,6 +252,11 @@ export async function GET(
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
     await getRunForRead(context, workspaceId, id);
+    const login = {
+      loginSessionId: context.sessionId,
+      personId: context.actor.id,
+    };
+    const publishAtHttpSink = bindDEntryLoginHttpPublication(login);
     const lastEventId = request.headers.get('last-event-id');
     let afterSequence = -1;
     if (lastEventId) {
@@ -281,11 +291,26 @@ export async function GET(
       new URL(request.url).searchParams.get('format') === 'json' ||
       request.headers.get('accept')?.includes('application/json')
     ) {
-      return Response.json({
-        events: initialEvents.map((event) =>
-          chatFlowEnvelope({ event, context, workspaceId }),
-        ),
-      });
+      const events = initialEvents.map((event) =>
+        chatFlowEnvelope({ event, context, workspaceId }),
+      );
+      if (!publishAtHttpSink) {
+        let live = false;
+        await publishCurrentDEntryLogins([login], request.signal, (current) => {
+          live = current.has(login.loginSessionId);
+        });
+        if (!live) {
+          if (await readAccountDisabledLogin(login))
+            throw new IdentityError('account_disabled', login.loginSessionId);
+          throw new DataAccessError('authentication_required');
+        }
+      }
+      return Response.json(
+        { events },
+        {
+          headers: { 'cache-control': 'private, no-store, no-transform' },
+        },
+      );
     }
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -296,6 +321,7 @@ export async function GET(
           workspaceId,
           runId: id,
           initialEvents,
+          publishAtHttpSink,
           afterSequence,
           preferNotify,
           async reauthorize() {

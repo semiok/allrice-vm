@@ -1,10 +1,12 @@
-import { DataAccessError } from '@allrice/database';
+import { DataAccessError, IdentityError } from '@allrice/database';
 import {
+  deferMcpServicesHttpReply,
   OrganizationFeishuAdministrationError,
   readOrganizationFeishuApp,
   updateOrganizationFeishuApp,
 } from '@allrice/database/mcp-services';
 import { isRequestValidationError } from '../api-error-response';
+import { extractPgConcurrencyError } from '../execution/responses';
 import { requirePlatformAdminContext } from '../identity/platform-admin';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { readAdminJson } from '../tenant-administration/http';
@@ -72,11 +74,33 @@ export async function organizationFeishuAppHttp(
 ) {
   try {
     const context = await requirePlatformAdminContext(request);
-    if (request.method === 'GET')
+    if (request.method === 'GET') {
+      if (
+        deferMcpServicesHttpReply(async (send) => {
+          try {
+            await readOrganizationFeishuApp(
+              context,
+              organizationId,
+              request.signal,
+              (value) =>
+                send({ status: 200, body: JSON.stringify(value), headers }),
+            );
+          } catch (error) {
+            const denied = feishuAppError(error);
+            send({ status: denied.status, body: await denied.text(), headers });
+          }
+        })
+      )
+        return new Response(null, { headers });
       return Response.json(
-        await readOrganizationFeishuApp(context, organizationId),
+        await readOrganizationFeishuApp(
+          context,
+          organizationId,
+          request.signal,
+        ),
         { headers },
       );
+    }
     if (!sameOriginBrowserWrite(request))
       return Response.json({ code: 'ORIGIN_DENIED' }, { status: 403, headers });
     const input = await readAdminJson(request, 4096);
@@ -90,29 +114,44 @@ export async function organizationFeishuAppHttp(
       { headers },
     );
   } catch (error) {
-    if (error instanceof OrganizationFeishuAdministrationError)
-      return Response.json(
-        { code: error.code },
-        { status: feishuErrorStatus[error.code], headers },
-      );
-    if (error instanceof DataAccessError) {
-      const [status, code] =
-        error.code === 'authentication_required'
-          ? [401, 'AUTHENTICATION_REQUIRED']
-          : error.code === 'not_found'
-            ? [404, 'NOT_FOUND']
-            : [403, 'AUTHORIZATION_DENIED'];
-      return Response.json({ code }, { status, headers });
-    }
-    if (isRequestValidationError(error))
-      return Response.json(
-        { code: 'FEISHU_CREDENTIALS_INVALID' },
-        { status: 400, headers },
-      );
-    // Do not log provider bodies, database error parameters or submitted credentials.
-    return Response.json(
-      { code: 'FEISHU_VALIDATION_UNAVAILABLE' },
-      { status: 503, headers },
-    );
+    return feishuAppError(error);
   }
+}
+
+function feishuAppError(error: unknown) {
+  if (error instanceof OrganizationFeishuAdministrationError)
+    return Response.json(
+      { code: error.code },
+      { status: feishuErrorStatus[error.code], headers },
+    );
+  if (error instanceof DataAccessError) {
+    const [status, code] =
+      error.code === 'authentication_required'
+        ? [401, 'AUTHENTICATION_REQUIRED']
+        : error.code === 'not_found'
+          ? [404, 'NOT_FOUND']
+          : [403, 'AUTHORIZATION_DENIED'];
+    return Response.json({ code }, { status, headers });
+  }
+  if (error instanceof IdentityError)
+    return Response.json(
+      { code: 'AUTHORIZATION_DENIED' },
+      { status: 403, headers },
+    );
+  if (isRequestValidationError(error))
+    return Response.json(
+      { code: 'FEISHU_CREDENTIALS_INVALID' },
+      { status: 400, headers },
+    );
+  const pg = extractPgConcurrencyError(error);
+  if (pg?.code === '23505')
+    return Response.json(
+      { code: 'FEISHU_APP_CHANGED' },
+      { status: 409, headers },
+    );
+  // Do not log provider bodies, database error parameters or submitted credentials.
+  return Response.json(
+    { code: 'ORGANIZATION_UNAVAILABLE' },
+    { status: 503, headers },
+  );
 }

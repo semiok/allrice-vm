@@ -4,6 +4,9 @@ alter table allrice_sessions add column revocation_reason text
     (revocation_reason = 'account_disabled' and revoked_at is not null and revoked_at < expires_at)
   );
 
+create index allrice_sessions_user_unrevoked
+  on allrice_sessions(user_id, id) where revoked_at is null;
+
 -- An account freeze also drains unfinished writes from former memberships.
 create index allrice_d_entry_a2_write_account_open
   on allrice_d_entry_a2_write_operations(person_id, organization_id)

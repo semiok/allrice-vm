@@ -9,6 +9,7 @@ import {
   setInterval,
   setTimeout,
 } from 'node:timers';
+import { setImmediate } from 'node:timers/promises';
 import { URL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
@@ -25,6 +26,7 @@ import {
 import {
   readAuthenticatedStreamSession,
   readAccountDisabledLogin,
+  readAccountDisabledLogins,
   publishCurrentDEntryLogins,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
@@ -76,6 +78,35 @@ function inputAcknowledgment(frame) {
 function createSidebarEgress(work) {
   const signal = new AbortController();
   const staged = new Map();
+  const closingLogins = new Map();
+  let closingScheduled = false;
+
+  function closeLogin(login, close) {
+    const group = closingLogins.get(login.loginSessionId);
+    if (group) group.callbacks.push(close);
+    else closingLogins.set(login.loginSessionId, { login, callbacks: [close] });
+    if (closingScheduled) return;
+    closingScheduled = true;
+    void work.run(async () => {
+      // All callbacks from a publication batch or a commit hint share this
+      // read, including multiple viewers attached to the same login.
+      await setImmediate();
+      const groups = [...closingLogins.values()];
+      closingLogins.clear();
+      closingScheduled = false;
+      const frozen = signal.signal.aborted
+        ? undefined
+        : await readAccountDisabledLogins(
+            groups.map(({ login }) => login),
+          ).catch(() => undefined);
+      for (const { login, callbacks } of groups) {
+        const id = login.loginSessionId;
+        for (const finish of callbacks)
+          finish(frozen?.has(id) ? id : undefined);
+      }
+    });
+  }
+
   let timer, flushing;
   function schedule() {
     if (!timer && !flushing && !signal.signal.aborted && staged.size)
@@ -127,6 +158,7 @@ function createSidebarEgress(work) {
       staged.set(stage, observe);
       schedule();
     },
+    closeLogin,
     remove: (stage) => staged.delete(stage),
     close() {
       signal.abort();
@@ -182,10 +214,7 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
         upstream?.terminate();
         if (replaced) return closeClient(sidebarBrowserViewerReplaced);
         if (checkLogin && loginIdentity && client) {
-          void work.run(async () => {
-            const frozen = await readAccountDisabledLogin(loginIdentity).catch(
-              () => undefined,
-            );
+          egress.closeLogin(loginIdentity, (frozen) => {
             if (frozen) closeClient(accountDisabledSocketCode, frozen);
             else client.terminate();
           });

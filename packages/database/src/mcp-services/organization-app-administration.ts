@@ -7,6 +7,7 @@ import {
 import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data-access-error.ts';
+import { withDEntryAccountReadPublication } from '../d-entry-account-host.ts';
 import { encryptionKey, seal, unseal } from '../mcp-credentials.ts';
 import { requireCurrentPlatformAdmin } from '../platform-authority.ts';
 import {
@@ -44,11 +45,24 @@ async function readApp(
 
 export async function readOrganizationFeishuApp(
   context: RequestContext,
-  organizationId: string,
+  organizationIdInput: string,
+  signal: AbortSignal = AbortSignal.timeout(5_000),
+  send?: (app: OrganizationFeishuApp) => void,
 ) {
   const sql = getDatabase();
-  await requireCurrentPlatformAdmin(context, sql, false);
-  return readApp(sql, UuidSchema.parse(organizationId));
+  const organizationId = UuidSchema.parse(organizationIdInput);
+  return withDEntryAccountReadPublication(
+    sql,
+    signal,
+    async (tx, publication) => {
+      // The admin UI and OAuth resolver use the same organization/app order.
+      await tx`select id from allrice_organizations where id=${organizationId} for share`;
+      await requireCurrentPlatformAdmin(context, tx);
+      const app = await readApp(tx, organizationId);
+      if (send) publication.publish(() => send(app));
+      return app;
+    },
+  );
 }
 
 export async function updateOrganizationFeishuApp(
@@ -64,7 +78,7 @@ export async function updateOrganizationFeishuApp(
     signal: AbortSignal;
   },
 ): Promise<OrganizationFeishuApp> {
-  const organizationId = UuidSchema.parse(organizationIdInput);
+  const organizationId = UuidSchema.parse(organizationIdInput).toLowerCase();
   const value = OrganizationFeishuChangeSchema.parse(input);
   const database = getDatabase();
   const key = () => {
@@ -76,10 +90,14 @@ export async function updateOrganizationFeishuApp(
       );
     }
   };
-  const revision = value.expectedRevision + 1;
+  let revision = value.expectedRevision + 1;
   let prepared: ReturnType<typeof seal> | undefined;
   if (value.action === 'credentials') {
-    const before = await readOrganizationFeishuApp(context, organizationId);
+    const before = await readOrganizationFeishuApp(
+      context,
+      organizationId,
+      options.signal,
+    );
     if (before.revision !== value.expectedRevision)
       throw new OrganizationFeishuAdministrationError('FEISHU_APP_CHANGED');
     const credentialKey = key();
@@ -127,24 +145,35 @@ export async function updateOrganizationFeishuApp(
       enabled = value.enabled;
       if (enabled === previous.enabled)
         return { appId, enabled, revision: previous.revision };
-      const credentialKey = key();
-      try {
-        const secret = unseal(
-          previous.encrypted_app_secret,
-          credentialKey,
-          organizationFeishuSecretAAD(organizationId, appId, previous.revision),
-          true,
-        );
-        encrypted = seal(
-          secret,
-          credentialKey,
-          organizationFeishuSecretAAD(organizationId, appId, revision),
-          true,
-        );
-      } catch {
-        throw new OrganizationFeishuAdministrationError(
-          'FEISHU_CREDENTIALS_UNAVAILABLE',
-        );
+      if (!enabled) {
+        // Disabled rows veto OAuth immediately, even with an unavailable key.
+        // Re-enabling advances the revision before any use can resume.
+        revision = previous.revision;
+        encrypted = previous.encrypted_app_secret;
+      } else {
+        const credentialKey = key();
+        try {
+          const secret = unseal(
+            previous.encrypted_app_secret,
+            credentialKey,
+            organizationFeishuSecretAAD(
+              organizationId,
+              appId,
+              previous.revision,
+            ),
+            true,
+          );
+          encrypted = seal(
+            secret,
+            credentialKey,
+            organizationFeishuSecretAAD(organizationId, appId, revision),
+            true,
+          );
+        } catch {
+          throw new OrganizationFeishuAdministrationError(
+            'FEISHU_CREDENTIALS_UNAVAILABLE',
+          );
+        }
       }
     }
     if (previous) {

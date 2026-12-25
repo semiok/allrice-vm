@@ -22,6 +22,7 @@ import { requirePlatformAdminContext } from '../identity/platform-admin';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { readAdminJson } from '../tenant-administration/http';
 import { isRequestValidationError } from '../api-error-response';
+import { extractPgConcurrencyError } from '../execution/responses';
 
 const headers = {
   'Cache-Control': 'private, no-store',
@@ -145,6 +146,9 @@ export async function organizationAdministrationHttp(
     ) {
       status = 400;
       code = 'INVALID_REQUEST';
+    } else if (extractPgConcurrencyError(error)?.code === '23505') {
+      status = 409;
+      code = 'organization_conflict';
     }
     return Response.json({ code }, { status, headers });
   }

@@ -22,7 +22,7 @@ export function organizationFeishuSecretAAD(
   return Buffer.from(
     JSON.stringify([
       'mcp-services/organization-feishu',
-      organizationId,
+      organizationId.toLowerCase(),
       appId,
       revision,
     ]),

@@ -1,5 +1,8 @@
 /** Real HTTP handlers and isolated PostgreSQL; provider failures are synthetic. */
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { handleDEntryLoginHttp } from '../../server/login-publication.mjs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import type { RequestContext } from '@allrice/contracts';
 import {
@@ -255,6 +258,109 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
       await writer.catch(() => {});
     }
   });
+
+  it.each(['json', 'sse', 'sse already open'])(
+    'suppresses %s events staged behind backpressure when the login is frozen',
+    async (format) => {
+      const f = await seed(null, 'fixture');
+      const login = await createSession(f.user);
+      auth.context = (await authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      }))!;
+      await db.db`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${f.org},${f.workspace},${f.run},100,'run.succeeded',
+          ${json({ text: 'protected-final-sink-marker' })})`;
+      const queued = Promise.withResolvers<void>();
+      const aborted = new AbortController();
+      const server = createServer((incoming, response) => {
+        void handleDEntryLoginHttp(incoming, response, async () => {
+          const reply = await eventsGet(
+            new Request(new URL(incoming.url!, 'http://127.0.0.1'), {
+              headers: { 'last-event-id': `${f.run}:99` },
+              signal: aborted.signal,
+            }),
+            { params: Promise.resolve({ id: f.run }) },
+          );
+          response.writeHead(reply.status, Object.fromEntries(reply.headers));
+          if (format === 'sse already open') {
+            const drain = once(response, 'drain');
+            response.write(': stream opened\n\n');
+            await drain;
+          }
+          let blocked = true;
+          Object.defineProperty(response, 'writableNeedDrain', {
+            configurable: true,
+            get() {
+              if (blocked) queued.resolve();
+              return blocked;
+            },
+          });
+          const reader = reply.body!.getReader();
+          try {
+            const chunk = await reader.read();
+            expect(chunk.done).toBe(false);
+            response.once(
+              'close',
+              () => void reply.body?.cancel().catch(() => {}),
+            );
+            if (format === 'json') response.end(chunk.value);
+            else response.write(chunk.value);
+            void release.promise.then(() => {
+              blocked = false;
+              response.emit('drain');
+            });
+          } finally {
+            reader.releaseLock();
+          }
+        }).catch((error: unknown) => {
+          queued.reject(error);
+          response.destroy();
+        });
+      });
+      const release = Promise.withResolvers<void>();
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('fixture_address');
+      const url = new URL(
+        `http://127.0.0.1:${address.port}/api/v1/runs/${f.run}/events`,
+      );
+      url.searchParams.set('workspaceId', f.workspace);
+      if (format === 'json') url.searchParams.set('format', 'json');
+      const pending = fetch(url, { signal: aborted.signal });
+      void pending.catch(() => {});
+      try {
+        await queued.promise;
+        await db.db.begin(async (tx) => {
+          await tx`update allrice_users set status='disabled' where id=${f.user}`;
+          await tx`update allrice_sessions set revoked_at=clock_timestamp(),
+            revocation_reason='account_disabled' where id=${login.id}`;
+        });
+        release.resolve();
+        const reply = await pending;
+        const body = await reply.text();
+        expect(body).not.toContain('protected-final-sink-marker');
+        expect(body).toContain('ACCOUNT_DISABLED');
+        if (format === 'sse already open') {
+          expect(reply.status).toBe(200);
+          expect(body).toContain(': stream opened');
+          expect(body).toContain('event: account-disabled');
+        } else {
+          expect(reply.status).toBe(403);
+          expect(reply.headers.get('x-allrice-session-revocation-reason')).toBe(
+            'ACCOUNT_DISABLED',
+          );
+        }
+      } finally {
+        release.resolve();
+        aborted.abort();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 
   for (const kind of ['legacy', 'unknown', 'unproven'] as const) {
     const fixture = () => ({ legacy, unknown, unproven })[kind];

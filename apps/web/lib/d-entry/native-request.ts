@@ -8,7 +8,7 @@ import { resolveDEntryIdentity } from './identity';
 export async function authenticateNativeRequest(request: Request) {
   if (!sameOriginBrowserWrite(request))
     throw new DataAccessError('authorization_denied');
-  return requireRequestContext(request);
+  return requireRequestContext(request, true);
 }
 
 export async function currentNativeRequest(

@@ -74,6 +74,7 @@ export {
   type DEntryNativeTurnEnd,
 } from './d-entry-native-execution.ts';
 export * from './d-entry-authority.ts';
+export * from './d-entry-login-publication.ts';
 export { requireEmployeePanelsAccess } from './employee-panels-access.ts';
 export { getPrivateFileStagingReader } from './authorized-file-resource.ts';
 export { requireCurrentPlatformAdmin } from './platform-authority.ts';

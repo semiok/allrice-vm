@@ -9,6 +9,8 @@ import {
 } from '@allrice/contracts';
 import {
   accountPublicationHeader,
+  IdentityError,
+  readAccountDisabledLogin,
   accountPublicationKindHeader,
   type DEntryAccountPublication,
 } from '@allrice/database';
@@ -230,6 +232,15 @@ export function requestAccountWorkbench(
         }),
     }),
   };
+  const onUnauthorized = async () => {
+    const loginSessionId = input.context.sessionId;
+    if (!loginSessionId || input.context.actor.type !== 'user') return;
+    const frozen = await readAccountDisabledLogin({
+      loginSessionId,
+      personId: input.context.actor.id,
+    }).catch(() => undefined);
+    if (frozen) throw new IdentityError('account_disabled', frozen);
+  };
   if (preparation) {
     // Once the Web entry has sent the admitted request, a tab disconnect or a
     // short status deadline (such as SSR primeAccountEntry's 800 ms abort) ends
@@ -242,6 +253,7 @@ export function requestAccountWorkbench(
       AbortSignal.timeout(prewarmHttpTimeoutMs),
       target,
       init,
+      { onUnauthorized },
     );
     const observing = AbortSignal.any([
       input.signal,
@@ -277,6 +289,7 @@ export function requestAccountWorkbench(
     });
   }
   return requestWorker(input.signal, target, init, {
+    onUnauthorized,
     timeoutMs:
       operation === 'bootstrap'
         ? accountBootstrapHttpTimeoutMs
@@ -367,6 +380,7 @@ async function requestWorker(
     allowAccountRenewal?: boolean;
     allowAuthorityRejection?: boolean;
     allowSteerErrors?: boolean;
+    onUnauthorized?: () => Promise<void>;
   } = {},
 ) {
   const timeoutMs =
@@ -382,6 +396,14 @@ async function requestWorker(
     signal.throwIfAborted();
     throw new DEntryWorkerTransportUnavailable(error);
   });
+  if (response.status === 401 && options.onUnauthorized) {
+    try {
+      await options.onUnauthorized();
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined);
+      throw error;
+    }
+  }
   if (
     !response.ok &&
     !(options.allowExpired && response.status === 410) &&

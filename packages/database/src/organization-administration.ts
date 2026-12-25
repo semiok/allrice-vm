@@ -19,7 +19,10 @@ import {
 } from './d-entry-a2-write-revocation.ts';
 import { DataAccessError } from './data.ts';
 import { hashOrganizationInitialPassword, hashPassword } from './identity.ts';
-import { isPlatformAdmin } from './platform-authority.ts';
+import {
+  isPlatformAdmin,
+  requireCurrentPlatformAdmin,
+} from './platform-authority.ts';
 import {
   listAdminTenants,
   requireTenantAdministrationAuthority,
@@ -295,6 +298,7 @@ async function lockPerson(
   organizationId: string,
   userId: string,
   version?: string,
+  pinIssuer = false,
 ) {
   await requireTenantAdministrationAuthority(context, tx);
   await requireTenantAdministrationTarget(tx, organizationId, null);
@@ -305,6 +309,11 @@ async function lockPerson(
     throw new DataAccessError('authorization_denied');
   if (version && row.version !== version)
     throw new OrganizationAdministrationError('account_conflict');
+  if (pinIssuer) {
+    // A platform admin cannot be this operation's target. Pin the issuer
+    // before A2 fences and target sessions, after any wait for the target.
+    await requireCurrentPlatformAdmin(context, tx);
+  }
   return row;
 }
 
@@ -364,13 +373,14 @@ export async function setOrganizationAccountStatus(
   return withDEntryA2RevocationDrain(
     (run) => database.begin(run),
     async (tx) => {
-      if (!value.active) await tx`set local lock_timeout = '500ms'`;
+      await tx`set local lock_timeout = '500ms'`;
       const previous = await lockPerson(
         tx,
         context,
         id,
         userId,
         value.expectedVersion,
+        true,
       );
       const checkRoster =
         value.active && previous.status !== 'active'

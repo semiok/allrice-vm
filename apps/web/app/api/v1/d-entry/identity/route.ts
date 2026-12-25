@@ -1,4 +1,5 @@
 import {
+  accountEntrySessionHeader,
   DEntryIdentityResultSchema,
   DEntrySelectionInputSchema,
 } from '@allrice/contracts';
@@ -13,7 +14,7 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
   try {
-    const context = await requireRequestContext(request);
+    const context = await requireRequestContext(request, true);
     const query = new URL(request.url).searchParams;
     if ([...query.keys()].some((key) => query.getAll(key).length !== 1))
       return apiProblem({
@@ -33,7 +34,12 @@ export async function GET(request: Request) {
         ? await requireDEntryNativeIdentity(context, selection)
         : await resolveDEntryIdentity(context, selection, 'history');
     return Response.json(DEntryIdentityResultSchema.parse({ identity }), {
-      headers: { 'cache-control': 'private, no-store' },
+      headers: {
+        'cache-control': 'private, no-store',
+        ...(context.sessionId && {
+          [accountEntrySessionHeader]: context.sessionId,
+        }),
+      },
     });
   } catch (error) {
     return dEntryErrorResponse(error);

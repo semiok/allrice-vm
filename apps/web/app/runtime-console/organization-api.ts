@@ -3,6 +3,14 @@ const messages: Record<string, string> = {
   AUTHORIZATION_DENIED: '需要平台管理员账号。',
   NOT_FOUND: '公司、员工或部门已不存在，请刷新。',
   INVALID_REQUEST: '请检查名称、英文账号格式和密码长度。',
+  FEISHU_APP_CHANGED: '飞书应用配置已更新，请刷新后重试。',
+  FEISHU_APP_NOT_CONFIGURED: '请先保存飞书应用凭据。',
+  FEISHU_CREDENTIALS_INVALID: '飞书未通过校验，请检查 App ID 和 App Secret。',
+  FEISHU_CREDENTIALS_UNAVAILABLE:
+    '暂时无法读取飞书应用凭据，请联系平台管理员。',
+  FEISHU_VALIDATION_UNAVAILABLE:
+    '暂时无法校验或读取飞书应用，请刷新核对后重试。',
+  employee_access_busy: '员工任务正在退出，请稍后重试停用。',
   account_conflict: '员工信息已被其他操作修改，请刷新后重试。',
   organization_conflict: '公司信息已更新，请刷新后重试。',
   username_taken: '英文账号已被使用，请换一个昵称；现有账号的密码不会被覆盖。',

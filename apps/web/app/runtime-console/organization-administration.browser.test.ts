@@ -37,6 +37,7 @@ import { companyDeliverablesHttp } from '../../lib/organization-administration/d
 import { companyAssetsHttp } from '../../lib/organization-administration/company-assets-http';
 import { tenantValidationHttp } from '../../lib/tenant-administration/validation-http';
 import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
+import { organizationFeishuAppHttp } from '../../lib/organization-administration/feishu-app-http';
 import { organizationAdministrationHttp } from '../../lib/organization-administration/http';
 import { organizationAssignmentsHttp } from '../../lib/organization-administration/assignments-http';
 import { organizationAiDirectoryHttp } from '../../lib/organization-administration/ai-directory-http';
@@ -64,6 +65,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     adminToken: string;
   const failures: string[] = [];
   beforeAll(async () => {
+    vi.stubEnv('ALLRICE_MCP_CREDENTIALS_KEY', 'ab'.repeat(32));
     vi.stubEnv('ALLRICE_NATIVE_RECURRING_ENABLED', '1');
     vi.stubEnv('ALLRICE_NATIVE_CALENDAR_ENABLED', '1');
     fixture = await createRuntimeFixtureDatabase();
@@ -134,6 +136,26 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
                     : parts[6] === 'people' && !parts[7]
                       ? 'people'
                       : undefined;
+          if (parts[6] === 'feishu-app') {
+            const response = await organizationFeishuAppHttp(
+              request,
+              parts[5]!,
+              async (_url, init) => {
+                const { app_secret } = JSON.parse(String(init?.body));
+                return Response.json(
+                  app_secret === 'bad-fixture-secret'
+                    ? { code: 10004 }
+                    : { code: 0, tenant_access_token: 'fixture-tenant-token' },
+                );
+              },
+            );
+            res.writeHead(
+              response.status,
+              Object.fromEntries(response.headers),
+            );
+            res.end(await response.text());
+            return;
+          }
           const response =
             parts[6] === 'ai-directory' || parts[8] === 'ai-instances'
               ? await organizationAiDirectoryHttp(
@@ -245,6 +267,94 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     vi.unstubAllEnvs();
     if (fixture) await fixture.close();
   }, 30000);
+
+  it.each([1440, 390])(
+    'validates, enables, rotates and reloads company Feishu at %i px',
+    async (width) => {
+      const admin = (await authenticateSession(adminToken))!;
+      const company = await createManagedOrganization(admin, {
+        name: `飞书公司 ${width}`,
+      });
+      const another = await createManagedOrganization(admin, {
+        name: `另一公司 ${width}`,
+      });
+      const context = await browser.newContext({
+        viewport: { width, height: 900 },
+      });
+      await context.addCookies([
+        { name: 'fixture_session', value: adminToken, url: origin },
+      ]);
+      const page = await context.newPage();
+      const select = async (id: string) => {
+        await page.getByLabel('管理公司').selectOption(id);
+        await page.getByRole('tab', { name: '应用与电脑' }).click();
+      };
+      const section = page.getByRole('region', { name: '企业飞书应用' });
+      const secret = section.getByLabel('App Secret');
+      const toggle = section.getByRole('switch', { name: '启用企业飞书' });
+      try {
+        await page.goto(origin);
+        await select(company.organizationId);
+        await section.getByText('未配置', { exact: true }).waitFor();
+        await section.getByLabel('App ID').fill('cli_firstfixture');
+        expect(await secret.getAttribute('type')).toBe('password');
+        await secret.fill('bad-fixture-secret');
+        await section.getByRole('button', { name: '校验并保存' }).click();
+        await section
+          .getByRole('alert')
+          .filter({ hasText: /飞书未通过校验/ })
+          .waitFor();
+        await secret.fill('valid-first-fixture-secret');
+        await section.getByRole('button', { name: '校验并保存' }).click();
+        await section.getByText('已停用', { exact: true }).waitFor();
+        expect(await secret.count()).toBe(0);
+        expect(await toggle.getAttribute('aria-checked')).toBe('false');
+        await toggle.click();
+        await section.getByText('已启用', { exact: true }).waitFor();
+        expect(await toggle.getAttribute('aria-checked')).toBe('true');
+
+        await section.getByRole('button', { name: '更换凭据' }).click();
+        expect(await secret.inputValue()).toBe('');
+        await section.getByLabel('App ID').fill('cli_rotatedfixture');
+        await secret.fill('valid-rotated-fixture-secret');
+        await section.getByRole('button', { name: '保存新凭据' }).click();
+        await section
+          .getByText('cli_rotatedfixture', { exact: true })
+          .waitFor();
+        const reply = await context.request.get(
+          origin +
+            '/api/v1/admin/organizations/' +
+            company.organizationId +
+            '/feishu-app',
+        );
+        expect(await reply.json()).toEqual({
+          appId: 'cli_rotatedfixture',
+          enabled: true,
+          revision: 3,
+        });
+        expect(
+          await section.evaluate(
+            (node) => node.scrollWidth <= node.clientWidth,
+          ),
+        ).toBe(true);
+
+        await select(another.organizationId);
+        await section.getByText('未配置', { exact: true }).waitFor();
+        expect(await secret.inputValue()).toBe('');
+        await page.reload();
+        await select(company.organizationId);
+        await section
+          .getByText('cli_rotatedfixture', { exact: true })
+          .waitFor();
+        expect(await toggle.getAttribute('aria-checked')).toBe('true');
+        await toggle.click();
+        await section.getByText('已停用', { exact: true }).waitFor();
+      } finally {
+        await context.close();
+      }
+    },
+    30_000,
+  );
 
   it.each([1440, 390])(
     'shows organization AI instances and exact shared detail/file boundaries (%i)',

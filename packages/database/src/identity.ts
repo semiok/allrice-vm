@@ -181,6 +181,21 @@ export async function readAccountDisabledLogin(
   return disabled?.id;
 }
 
+export async function readAccountDisabledLogins(
+  logins: readonly { loginSessionId: string; personId: string }[],
+) {
+  const sql = getDatabase();
+  const rows = await sql<{ id: string }[]>`
+    select s.id
+    from unnest(
+      ${logins.map(({ loginSessionId }) => loginSessionId)}::uuid[],
+      ${logins.map(({ personId }) => personId)}::uuid[]
+    ) principal(session_id, person_id)
+    join allrice_sessions s on s.id=principal.session_id and s.user_id=principal.person_id
+    where s.revocation_reason='account_disabled' and s.expires_at>clock_timestamp()`;
+  return new Set(rows.map(({ id }) => id));
+}
+
 async function recordAudit(input: {
   organizationId: string;
   workspaceId: string | null;

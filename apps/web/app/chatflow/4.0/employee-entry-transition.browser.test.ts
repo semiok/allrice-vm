@@ -6,7 +6,9 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  accountDisabledCode,
   accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
   loginLandingSessionParam,
 } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
@@ -1295,6 +1297,110 @@ suite('4.1 single-document workbench entry', () => {
       }
     },
     15_000,
+  );
+
+  it.each(['entry', 'prepare', 'first-prepare', 'first-create'] as const)(
+    'hands one frozen login intent through %s to the login document',
+    async (phase) => {
+      const page = await browser.newPage();
+      const origin = 'http://entry.test';
+      const login = coldContext.sessionId;
+      const disabled = {
+        status: 403,
+        headers: {
+          [accountEntrySessionHeader]: login,
+          [sessionRevocationReasonHeader]: accountDisabledCode,
+        },
+        json: { error: { code: accountDisabledCode } },
+      };
+      const navigations: string[] = [];
+      let confirmations = 0;
+      const requests: string[] = [];
+      page.on('framenavigated', (frame) => {
+        if (frame === page.mainFrame())
+          navigations.push(new URL(frame.url()).pathname);
+      });
+      try {
+        await page.route(origin + '/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path === '/entry.js')
+            return route.fulfill({
+              body: entryScript,
+              contentType: 'text/javascript',
+            });
+          if (path.endsWith('/account/entry'))
+            return route.fulfill(
+              phase === 'entry'
+                ? disabled
+                : {
+                    json:
+                      phase === 'prepare'
+                        ? {
+                            kind: 'opening',
+                            ...coldContext,
+                            selection: coldSelection,
+                            href: '/workbench',
+                          }
+                        : {
+                            kind: 'initial-setup',
+                            ...coldContext,
+                            startupAssets: [],
+                          },
+                  },
+            );
+          if (path.endsWith('/account/prepare')) {
+            requests.push('prepare');
+            return route.fulfill(disabled);
+          }
+          if (path.endsWith('/account/first-entry')) {
+            const operation = request.postDataJSON().phase;
+            requests.push(operation);
+            if (operation === 'prepare' && phase === 'first-create')
+              return route.fulfill({
+                json: { state: 'ready', proofId: crypto.randomUUID() },
+              });
+            return route.fulfill(disabled);
+          }
+          if (path === '/api/v1/auth/session') {
+            expect(request.headers()['x-allrice-expected-session-id']).toBe(
+              login,
+            );
+            confirmations++;
+            return route.fulfill(disabled);
+          }
+          if (path === '/api/v1/auth/logout')
+            throw Error('Frozen sessions are already revoked');
+          if (path === '/login')
+            return route.fulfill({
+              body: '<h1>登录</h1>',
+              contentType: 'text/html',
+            });
+          return route.fulfill({
+            body: '<div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
+            contentType: 'text/html',
+          });
+        });
+        await page.goto(origin);
+        await page.waitForURL(origin + '/login');
+        expect(navigations).toEqual(['/', '/login']);
+        expect(confirmations).toBe(1);
+        expect(requests).toEqual(
+          phase === 'entry'
+            ? []
+            : phase === 'first-create'
+              ? ['prepare', 'create']
+              : ['prepare'],
+        );
+        expect(
+          await page.evaluate(() =>
+            sessionStorage.getItem('allrice:account-disabled-login'),
+          ),
+        ).toBe(login);
+      } finally {
+        await page.close();
+      }
+    },
   );
 
   it('consumes the login landing marker and binds denied logout despite a sibling login', async () => {

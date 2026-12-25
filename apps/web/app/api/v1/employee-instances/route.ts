@@ -12,16 +12,23 @@ export const runtime = 'nodejs';
 const headers = { 'cache-control': 'private, no-store' };
 export async function GET(request: Request) {
   try {
-    const context = await getRequestContext(request);
-    if (!context) throw new DataAccessError('authentication_required');
+    const context = await getRequestContext(
+      request,
+      undefined,
+      request.signal,
+      true,
+    );
+    const expectedSession = request.headers.get(
+      'x-allrice-expected-session-id',
+    );
+    if (
+      !context ||
+      (expectedSession !== null && expectedSession !== context.sessionId)
+    )
+      throw new DataAccessError('authentication_required');
     const query = new URL(request.url).searchParams;
     const workspaceId = query.get('workspaceId') ?? undefined;
     if (query.get('view') === 'history') {
-      const expectedSession = request.headers.get(
-        'x-allrice-expected-session-id',
-      );
-      if (expectedSession !== null && expectedSession !== context.sessionId)
-        throw new DataAccessError('authentication_required');
       const expectedViewer = request.headers.get(
         'x-allrice-expected-viewer-id',
       );
@@ -48,7 +55,12 @@ export async function POST(request: Request) {
   try {
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
-    const context = await getRequestContext(request);
+    const context = await getRequestContext(
+      request,
+      undefined,
+      request.signal,
+      true,
+    );
     const expectedSession = request.headers.get(
       'x-allrice-expected-session-id',
     );

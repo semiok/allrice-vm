@@ -1,12 +1,29 @@
 /* global AbortController */
+import { Buffer } from 'node:buffer';
+import { once } from 'node:events';
 import { request } from 'node:http';
-import { pipeline } from 'node:stream/promises';
+import { clearTimeout, setTimeout } from 'node:timers';
+
 import { URL } from 'node:url';
-import { WebSocketServer, createWebSocketStream } from 'ws';
+import { WebSocketServer } from 'ws';
+import {
+  accountDisabledCode,
+  accountDisabledSocketCode,
+  accountEntrySessionHeader,
+  nativeFollowPersonHeader,
+  sessionRevocationReasonHeader,
+  UuidSchema,
+} from '@allrice/contracts';
+import { DataAccessError, IdentityError } from '@allrice/database';
+import { accountDisabledReply } from '../lib/api-problem.ts';
+import { sendCurrentLoginFrame } from './login-socket-publication.mjs';
 import { createPendingWork } from './pending-work.mjs';
 
 /** Transport only: the fixed Web GET and Worker still own every read grant. */
-export function createNativeSubagentFollowGateway({ port }) {
+export function createNativeSubagentFollowGateway({
+  port,
+  sendLoginFrame = sendCurrentLoginFrame,
+}) {
   if (!Number.isInteger(port) || port < 1 || port > 65535)
     throw Error('INVALID_LOOPBACK_PORT');
   const wss = new WebSocketServer({
@@ -28,12 +45,20 @@ export function createNativeSubagentFollowGateway({ port }) {
       const stop = () => abort.abort();
       socket.on('error', stop);
       socket.once('close', stop);
-      const reject = (status) => {
-        if (!socket.destroyed)
-          socket.end(
-            `HTTP/1.1 ${status}\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
-            () => socket.destroy(),
-          );
+      const reject = (status, frozen) => {
+        if (socket.destroyed) return;
+        const problem = frozen && accountDisabledReply(frozen);
+        const body = problem ? JSON.stringify(problem.body) : '';
+        const headers = Object.entries(problem?.headers ?? {})
+          .map(([name, value]) => `${name}: ${value}\r\n`)
+          .join('');
+        socket.end(
+          `HTTP/1.1 ${status}\r\nConnection: close\r\n` +
+            headers +
+            `Content-Length: ${Buffer.byteLength(body)}\r\n\r\n` +
+            body,
+          () => socket.destroy(),
+        );
       };
       if (stopping) {
         reject('503 Service Unavailable');
@@ -114,27 +139,67 @@ export function createNativeSubagentFollowGateway({ port }) {
             response.statusCode !== 200 ||
             !response.headers['content-type']?.startsWith('text/event-stream')
           ) {
+            const frozen =
+              response.statusCode === 403 &&
+              response.headers[sessionRevocationReasonHeader] ===
+                accountDisabledCode
+                ? UuidSchema.safeParse(
+                    response.headers[accountEntrySessionHeader],
+                  ).data
+                : undefined;
             reject(
               [401, 403, 404].includes(response.statusCode)
                 ? `${response.statusCode} Unauthorized`
                 : '503 Service Unavailable',
+              frozen,
             );
             return;
           }
+          const login = {
+            loginSessionId: UuidSchema.parse(
+              response.headers[accountEntrySessionHeader],
+            ),
+            personId: UuidSchema.parse(
+              response.headers[nativeFollowPersonHeader],
+            ),
+          };
           abort.signal.throwIfAborted();
           wss.handleUpgrade(req, socket, head, (peer) => {
             ws = peer;
           });
           if (!ws) throw Error('NATIVE_FOLLOW_UPGRADE');
           ws.on('message', stop);
-          await pipeline(response, createWebSocketStream(ws), {
-            signal: abort.signal,
-            end: false,
-          });
+          for await (const chunk of response) {
+            await sendLoginFrame(
+              login,
+              abort.signal,
+              () =>
+                new Promise((resolve, reject) => {
+                  ws.send(chunk, { binary: true }, (error) => {
+                    if (error) reject(error);
+                    else resolve();
+                  });
+                }),
+            );
+          }
           ws.close(1000);
-        } catch {
-          if (ws) ws.terminate();
-          else reject('503 Service Unavailable');
+        } catch (error) {
+          if (!ws) reject('503 Service Unavailable');
+          else if (
+            error instanceof IdentityError &&
+            error.code === 'account_disabled'
+          ) {
+            const deadline = setTimeout(() => ws.terminate(), 500).unref();
+            const closed = once(ws, 'close').catch(() => undefined);
+            ws.close(accountDisabledSocketCode, error.loginSessionId);
+            await closed;
+            clearTimeout(deadline);
+          } else if (
+            error instanceof DataAccessError &&
+            error.code === 'authentication_required'
+          ) {
+            ws.close(4401);
+          } else ws.terminate();
         } finally {
           response?.destroy();
           upstream?.destroy();
