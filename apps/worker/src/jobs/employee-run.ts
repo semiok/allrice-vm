@@ -48,6 +48,7 @@ import {
   resolveEmployeeExecution,
   mcpExecutionEnabled,
   readAuthorizedMcpToolCatalog,
+  readManagedMcpModelTools,
   prepareEmployeeContentContext,
   readBrandMediaConversationHistory,
   prepareRunMemoryContext,
@@ -666,14 +667,15 @@ export async function executeEmployeeRun({
     employeeVersionId: input.employeeVersionId,
     frozenTools: frozenMcpTools,
   };
-  const readMcpTools =
+  const hasMcpAdapter =
     !changesetRun &&
     !repairTask &&
     !repositoryReviewTask &&
     modelExecutionSnapshot?.capabilitySnapshot.bindings.toolNames.includes(
       'cloud.mcp.call',
-    ) &&
-    frozenMcpTools.length
+    );
+  const readMcpTools =
+    hasMcpAdapter && frozenMcpTools.length
       ? () =>
           mcpExecutionEnabled()
             ? readAuthorizedMcpToolCatalog(mcpCatalogInput)
@@ -1625,6 +1627,17 @@ export async function executeEmployeeRun({
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
         ...(readMcpTools ? { readMcpModelCatalog: readMcpTools } : {}),
+        ...(hasMcpAdapter
+          ? {
+              readManagedMcpModelTools: (connectionIds) =>
+                mcpExecutionEnabled()
+                  ? readManagedMcpModelTools({
+                      ...mcpCatalogInput,
+                      connectionIds,
+                    })
+                  : Promise.resolve([]),
+            }
+          : {}),
         contentGuard:
           hasBrandMediaGrant && contentGuard
             ? {

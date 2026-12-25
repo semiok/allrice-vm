@@ -82,6 +82,7 @@ import { createModels } from '@earendil-works/pi-ai';
 import { openaiCodexProvider } from '@earendil-works/pi-ai/providers/openai-codex';
 
 import { installRunAdmission } from './allrice-run-admission.mjs';
+import { installMcpModelSendFence } from './allrice-mcp-model-send.mjs';
 import { controlNativeSubagent } from './allrice-native-control.mjs';
 import { steerDshAgent } from './allrice-dsh-runtime-compatibility.mjs';
 import {
@@ -2213,6 +2214,7 @@ export async function createAllRiceRuntime(
     process.env.ALLRICE_BRAND_MEDIA_AUTHORITY === '1'
       ? installModelFetchAuthority()
       : undefined;
+  installMcpModelSendFence();
   assertInitializationOpen();
   const ctx = await boot(
     runtimeName,

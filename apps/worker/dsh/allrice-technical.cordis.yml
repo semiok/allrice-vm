@@ -28,6 +28,7 @@
   config:
     providers:
       openai-codex:
+        transport: !!js "process.env.ALLRICE_MCP_MODEL_HTTP === '1' ? 'sse' : undefined"
         reasoning: !!js process.env.DSH_CODEX_REASONING_EFFORT ?? 'high'
         retryPolicy:
           mode: normal

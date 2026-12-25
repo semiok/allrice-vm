@@ -552,14 +552,27 @@ export class DshHarnessAdapter implements HarnessAdapter {
       }
       if (method === 'allrice/mcp-model-catalog') {
         assertCurrentRun();
-        const currentCatalog = runtime.nativeTools.includes('cloud.mcp.call')
-          ? await input.readMcpModelCatalog?.()
+        const connectionIds = UuidSchema.array()
+          .max(128)
+          .parse(params.connectionIds ?? []);
+        const currentCatalog = await input.readMcpModelCatalog?.();
+        const managed = connectionIds.length
+          ? await input.readManagedMcpModelTools?.(connectionIds)
           : undefined;
         assertCurrentRun();
         return {
           catalog: mcpCatalogInstructions(
             currentCatalog,
             runtime.deferredMcpSchemas === true,
+          ),
+          tools: [...(currentCatalog ?? []), ...(managed ?? [])].map(
+            ({ connectionId, name, description, inputSchema, risk }) => ({
+              connectionId,
+              name,
+              description,
+              inputSchema,
+              risk,
+            }),
           ),
         };
       }

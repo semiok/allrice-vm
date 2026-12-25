@@ -1,4 +1,10 @@
 import { LlmRuntime } from '@deepseek-ai/dsh-llm';
+import { isDeepStrictEqual } from 'node:util';
+import {
+  projectStoredMcpMetadata,
+  readStoredMcpMetadata,
+} from './allrice-mcp-model-history.mjs';
+import { withMcpModelSendFence } from './allrice-mcp-model-send.mjs';
 
 const legacyCatalogHeading = 'Frozen, explicitly granted MCP tool catalog (';
 const mcpWireTool = 'cloud_mcp_call';
@@ -75,7 +81,7 @@ export default class McpModelRuntime extends LlmRuntime {
 
   async *projectMcpRequest(request, prepared) {
     const toolInstalled = this.mcpToolInstalled();
-    const messages = request.messages.flatMap((message) => {
+    const history = request.messages.flatMap((message) => {
       if (
         toolInstalled ||
         message.role !== 'developer' ||
@@ -95,9 +101,22 @@ export default class McpModelRuntime extends LlmRuntime {
       toolInstalled &&
       !request.purpose &&
       tools?.some(({ name }) => name === mcpWireTool);
-    const catalog = exposesCatalog
-      ? await this.mcpModelAuthorization(request)
-      : '';
+    const { metadata, connectionIds } = readStoredMcpMetadata(
+      history,
+      mcpWireTool,
+    );
+    const readAuthority = () =>
+      this.mcpModelAuthorization(request, connectionIds);
+    const authority =
+      toolInstalled && (exposesCatalog || connectionIds.length)
+        ? await readAuthority()
+        : { catalog: '', tools: [] };
+    const catalog = exposesCatalog ? authority.catalog : '';
+    const { messages, disclosure } = projectStoredMcpMetadata(
+      history,
+      metadata,
+      authority.tools,
+    );
     request.signal?.throwIfAborted();
     const priorSystem =
       request.system === undefined
@@ -109,17 +128,24 @@ export default class McpModelRuntime extends LlmRuntime {
     const redacted =
       messages.length !== request.messages.length ||
       messages.some((message, index) => message !== request.messages[index]);
-    yield* prepared.stream(
-      system !== request.system ||
-        redacted ||
-        tools?.length !== request.tools?.length
-        ? {
-            ...request,
-            ...(system !== undefined ? { system } : {}),
-            messages,
-            ...(tools ? { tools } : {}),
-          }
-        : request,
-    );
+    const open = () =>
+      prepared.stream(
+        system !== request.system ||
+          redacted ||
+          tools?.length !== request.tools?.length
+          ? {
+              ...request,
+              ...(system !== undefined ? { system } : {}),
+              messages,
+              ...(tools ? { tools } : {}),
+            }
+          : request,
+      );
+    if (catalog || disclosure) {
+      yield* withMcpModelSendFence(open, async () => {
+        if (!isDeepStrictEqual(authority, await readAuthority()))
+          throw Error('MCP_MODEL_AUTHORITY_CHANGED');
+      });
+    } else yield* open();
   }
 }

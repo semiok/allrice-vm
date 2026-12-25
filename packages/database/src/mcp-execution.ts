@@ -18,6 +18,7 @@ import { getDatabase } from './core/client.ts';
 import {
   createMcpStore,
   readAuthorizedMcpToolCatalog,
+  readManagedMcpModelTools,
 } from './mcp-connections.ts';
 import { managedMcpRunContext } from './mcp-managed-connections.ts';
 import {
@@ -148,15 +149,22 @@ export async function readMcpModelConnectionTools(
   database: Database = getDatabase(),
 ) {
   const active = await readMcpRuntimeRun(input.context, database);
+  const connectionId = UuidSchema.parse(input.connectionId);
+  const scope = {
+    scope: active.scope,
+    employeeAssignmentId: active.run.employee_assignment_id,
+    employeeVersionId: active.run.employee_version_id,
+  };
+  const managed = await readManagedMcpModelTools(
+    { ...scope, connectionIds: [connectionId] },
+    database,
+  );
+  if (managed.length) return managed;
   return readAuthorizedMcpToolCatalog(
     {
-      scope: active.scope,
-      employeeAssignmentId: active.run.employee_assignment_id,
-      employeeVersionId: active.run.employee_version_id,
-      frozenTools: await mcpConnectionToolPins(
-        active,
-        UuidSchema.parse(input.connectionId),
-        database,
+      ...scope,
+      frozenTools: active.frozen.mcpTools.filter(
+        (tool) => tool.connectionId === connectionId,
       ),
     },
     database,

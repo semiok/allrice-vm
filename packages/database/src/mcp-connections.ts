@@ -213,12 +213,66 @@ export async function readAuthorizedMcpToolCatalog(
       and assignment.organization_id=a.organization_id and assignment.workspace_id=a.workspace_id
       and assignment.employee_id=a.employee_id and assignment.user_id=${scope.actorId} and assignment.active
     where (c.managed_by is null or c.managed_by=${scope.actorId})
+      and (c.managed_by is null or assignment.employee_version_id=${input.employeeVersionId})
       and m.connected is distinct from false and coalesce(m.revision,0)=p.member_revision
       and ${installedMcpEndpoint(sql, sql`c.endpoint`)}
       and exists(${workspaceMemberQuery(sql, scope, false)})
   `;
   const allowed = new Set(rows.map(({ ordinal }) => ordinal));
   return input.frozenTools.filter((_, ordinal) => allowed.has(ordinal));
+}
+
+/** Managed tools may be discovered during a Run. Project only its requested
+ * connections and keep the lazy employee binding write on the execution path. */
+export async function readManagedMcpModelTools(
+  input: {
+    scope: McpScope;
+    employeeAssignmentId: string;
+    employeeVersionId: string;
+    connectionIds: readonly string[];
+  },
+  sql: Database = getDatabase(),
+) {
+  if (!input.connectionIds.length || !mcpDeploymentConfigured()) return [];
+  const scope = McpScopeSchema.parse(input.scope);
+  const rows = await sql<
+    {
+      connection_id: string;
+      definition: McpDiscoveredTool;
+      risk: FrozenMcpTool['risk'];
+    }[]
+  >`
+    select c.binding_id as connection_id,r.definition,g.risk
+    from allrice_mcp_binding_config c
+    join allrice_connector_bindings b on b.id=c.binding_id
+      and b.organization_id=c.organization_id and b.workspace_id=c.workspace_id
+      and b.enabled and b.identity_mode='service'
+    join allrice_connector_definitions d on d.id=b.connector_id and d.enabled
+    join allrice_mcp_tool_grants g on g.binding_id=c.binding_id and g.available and g.allowed
+    join allrice_mcp_tool_revisions r on r.id=g.revision_id and r.binding_id=c.binding_id
+    join allrice_employee_assignments assignment on assignment.id=${input.employeeAssignmentId}
+      and assignment.organization_id=c.organization_id and assignment.workspace_id=c.workspace_id
+      and assignment.employee_version_id=${input.employeeVersionId}
+      and assignment.active and assignment.user_id=${scope.actorId}
+    join allrice_employees e on e.id=assignment.employee_id and e.status='active'
+    left join allrice_employee_mcp_bindings a on a.connector_binding_id=c.binding_id
+      and a.employee_id=e.id and a.employee_version_id=assignment.employee_version_id
+    where c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId}
+      and c.managed_by=${scope.actorId} and c.binding_id=any(${input.connectionIds}::uuid[])
+      and c.transport='streamable_http' and c.discovery_state='ready'
+      and a.enabled is distinct from false
+      and not exists(select 1 from allrice_mcp_member_connections m
+        where m.binding_id=c.binding_id and m.user_id=${scope.actorId} and not m.connected)
+      and ${installedMcpEndpoint(sql, sql`c.endpoint`)}
+      and exists(${workspaceMemberQuery(sql, scope, false)})
+    order by c.binding_id,g.tool_name limit 2049`;
+  // Managed connections are bounded at 16 per member, with 128 tools each.
+  if (rows.length > 2048) throw new McpError('MCP_LIMIT');
+  return rows.map(({ connection_id: connectionId, definition, risk }) => ({
+    ...definition,
+    connectionId,
+    risk,
+  }));
 }
 
 function aad(scope: McpScope, bindingId: string, revision: number) {

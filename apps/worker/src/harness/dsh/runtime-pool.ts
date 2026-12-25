@@ -1121,6 +1121,9 @@ export class DshRuntimePool {
       ...(input.input.contentGuard?.brandMedia
         ? { ALLRICE_BRAND_MEDIA_AUTHORITY: '1' }
         : {}),
+      ...(nativeTools.includes('cloud.mcp.call')
+        ? { ALLRICE_MCP_MODEL_HTTP: '1' }
+        : {}),
       ...(input.input.progress &&
       input.input.executionEnvironment.ALLRICE_MAINTENANCE_OUTPUT_TOKENS
         ? {

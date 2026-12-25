@@ -65,7 +65,7 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
                 type: 'function',
                 function: {
                   name: 'cloud_mcp_call',
-                  arguments: JSON.stringify({ action: 'list' }),
+                  arguments: JSON.stringify({ action: 'status', connectionId }),
                 },
               },
             ],
@@ -164,16 +164,25 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
       }
       if (method === 'allrice/mcp-model-catalog') {
         modelCatalogReads++;
-        expect(modelAdmissions).toBe(modelCatalogReads);
+        expect(modelAdmissions).toBe(Math.ceil(modelCatalogReads / 2));
         const current =
-          modelCatalogReads === 1
+          modelCatalogReads <= 2
             ? [preserved, revokedBetweenCalls]
             : [preserved];
-        return { catalog: mcpCatalogInstructions(current, false) };
+        return {
+          catalog: mcpCatalogInstructions(current, false),
+          tools: current,
+        };
       }
       if (method === 'allrice/tool-call')
         return {
-          modelContent: 'Preserve paired tool result.',
+          modelContent: JSON.stringify({
+            connection: {
+              id: connectionId,
+              tools: [preserved, revokedBetweenCalls],
+            },
+            instruction: 'Preserve paired tool result.',
+          }),
           summary: 'synthetic only',
         };
       throw Error(`Unexpected test method ${method}`);
@@ -202,7 +211,7 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
 
     expect(failures).toEqual([]);
     expect(requests).toHaveLength(4);
-    expect(modelCatalogReads).toBe(2);
+    expect(modelCatalogReads).toBe(4);
     for (const request of requests.slice(1, 3)) {
       const wire = JSON.stringify(request);
       expect(wire).not.toContain('withdrawn_legacy_tool');
@@ -234,7 +243,12 @@ it('removes a stored MCP catalog on cold resume and rechecks the next provider d
       )
     ).join('\n');
     expect(journal).toContain('withdrawn_legacy_tool');
-    expect(journal).not.toContain('withdrawn_midturn_tool');
+    expect(journal).toContain('withdrawn_midturn_tool');
+    const durableSystem = journal
+      .split('\n')
+      .filter((line) => line.includes('"type":"system/message"'))
+      .join('\n');
+    expect(durableSystem).not.toContain('withdrawn_midturn_tool');
   } finally {
     await Promise.all(clients.map((client) => client.close()));
     server.closeAllConnections();

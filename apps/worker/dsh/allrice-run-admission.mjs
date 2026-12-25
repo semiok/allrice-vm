@@ -69,19 +69,23 @@ export function installRunAdmission(host) {
     typeof ctx.llm.setMcpModelAuthorization === 'function';
   if (mcpModelProjection) {
     ctx.llm.setMcpModelAuthorization(
-      async (options) => {
+      async (options, connectionIds) => {
         const agent = ctx.agents.get(options.sessionId);
         const caller = live(agent);
-        if (!current().hasFrozenMcpCatalog) return '';
+        if (!current().hasFrozenMcpCatalog && !connectionIds.length)
+          return { catalog: '', tools: [] };
         const receipt = await host.transport.request(
           'allrice/mcp-model-catalog',
-          caller,
+          { ...caller, connectionIds },
           options.signal,
         );
         live(agent);
-        if (typeof receipt?.catalog !== 'string')
+        if (
+          typeof receipt?.catalog !== 'string' ||
+          !Array.isArray(receipt.tools)
+        )
           throw Error('MCP_MODEL_CATALOG_UNAVAILABLE');
-        return receipt.catalog;
+        return receipt;
       },
       () => host.nativeTools.has('cloud.mcp.call'),
     );

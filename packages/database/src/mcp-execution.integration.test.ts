@@ -447,6 +447,9 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     expect(managedCatalog.map(({ name }) => name)).toEqual(
       ready.tools.map(({ name }) => name),
     );
+    expect(
+      await db`select id from allrice_employee_mcp_bindings where connector_binding_id=${connection.id}`,
+    ).toEqual([]);
     const tool = ready.tools.find(
       (t) => t.description === 'Append a synthetic record',
     )!;
