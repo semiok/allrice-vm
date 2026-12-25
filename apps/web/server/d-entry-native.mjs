@@ -692,6 +692,7 @@ export function createDEntryNativeGateway({
               personId: identity.personId,
               organizationId: identity.organizationId,
               workspaceId: identity.workspaceId,
+              requireExecution: true,
               sources: [
                 {
                   employeeInstanceId: identity.employeeInstanceId,

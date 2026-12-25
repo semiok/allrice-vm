@@ -93,13 +93,13 @@ export function LoginForm(props: {
     }
     const handoff = fallback.handoff();
     setShowPassword(handoff.showPassword);
-    if (handoff.error === accountDisabledLoginMessage) {
+    if (handoff.error === accountDisabledLoginMessage && !handoff.inline) {
       if (authChanges.current === fallbackAuthVersion.current)
         setDisabledToast(true);
     } else if (handoff.error) setError(handoff.error);
-    if (handoff.inFlight || handoff.completed) setPending(true);
+    if (handoff.submission) setPending(true);
     setReady(true);
-    if (!handoff.inFlight) return;
+    if (handoff.submission !== 1) return;
     return handoff.onSettled((result) => {
       if (!result.ok) {
         if (result.error === accountDisabledLoginMessage) {

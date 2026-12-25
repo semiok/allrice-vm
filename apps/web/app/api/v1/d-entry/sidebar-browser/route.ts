@@ -14,6 +14,7 @@ import {
   readDEntrySidebarBrowserStatus,
   clearSidebarBrowserLogins,
   listSidebarBrowserLogins,
+  lockDEntrySidebarBrowserView,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
@@ -116,8 +117,8 @@ export async function GET(request: Request) {
     if (!readingLogins && !browserControlEnabled())
       throw new DataAccessError('not_found');
     const { context, identity, target } = await selected(request, params);
-    bindDEntryResourceHttpPublication(context, sidebarPublication(identity));
     if (readingLogins) {
+      bindDEntryResourceHttpPublication(context, sidebarPublication(identity));
       return Response.json(
         { logins: await listSidebarBrowserLogins(context) },
         { headers },
@@ -134,6 +135,19 @@ export async function GET(request: Request) {
           { error: 'BROWSER_UNAVAILABLE' },
           { status: 503, headers },
         );
+      bindDEntryResourceHttpPublication(context, {
+        ...sidebarPublication(identity),
+        ...(view && {
+          lockResource: (tx) =>
+            lockDEntrySidebarBrowserView(
+              identity,
+              context.sessionId,
+              view,
+              undefined,
+              tx,
+            ),
+        }),
+      });
       return Response.json({ view }, { headers });
     }
     const observed = await readDEntrySidebarBrowser(
@@ -142,6 +156,17 @@ export async function GET(request: Request) {
       target,
     );
     if (!observed) throw new DataAccessError('not_found');
+    bindDEntryResourceHttpPublication(context, {
+      ...sidebarPublication(identity),
+      lockResource: (tx) =>
+        lockDEntrySidebarBrowserView(
+          identity,
+          context.sessionId,
+          observed.view,
+          target,
+          tx,
+        ),
+    });
     return Response.json({ view: observed.view }, { headers });
   } catch (error) {
     return problem(error);
@@ -153,6 +178,7 @@ function sidebarPublication(
 ) {
   return {
     workspaceId: identity.workspaceId,
+    requireExecution: true as const,
     sources: [
       {
         employeeInstanceId: identity.employeeInstanceId,

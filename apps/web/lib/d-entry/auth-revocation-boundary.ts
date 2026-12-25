@@ -10,6 +10,10 @@ import {
   readAuthEpoch,
   readBrowserLoginReceipt,
 } from './auth-authority-broadcast';
+import {
+  accountIntentStore,
+  openAccountIntentDatabase,
+} from './account-draft-handoff';
 
 const intentKey = 'allrice:account-disabled-login';
 const exits = new Map<string, Promise<boolean>>();
@@ -57,21 +61,46 @@ export async function presentAccountDisabledIntent(
 ) {
   const receipt = readBrowserLoginReceipt();
   if (!(await confirmAccountDisabledLogin(loginSessionId, signal))) return;
-  const claim = () => {
-    if (
-      signal.aborted ||
-      readBrowserLoginReceipt() !== receipt ||
-      readAuthEpoch(loginSessionId)?.toastShown
-    )
+  const claim = async () => {
+    const reveal = () => {
+      if (
+        signal.aborted ||
+        readBrowserLoginReceipt() !== receipt ||
+        readAuthEpoch(loginSessionId)?.toastShown
+      )
+        return false;
+      if (!show()) return false;
+      markAccountDisabledToastShown(loginSessionId);
+      return true;
+    };
+    const db = await openAccountIntentDatabase().catch(() => undefined);
+    if (!db) {
+      reveal();
       return;
-    if (show()) markAccountDisabledToastShown(loginSessionId);
+    }
+    try {
+      await new Promise<void>((resolve, reject) => {
+        const tx = db.transaction(accountIntentStore, 'readwrite');
+        const store = tx.objectStore(accountIntentStore);
+        const key = 'allrice:account-disabled-toast';
+        const previous = store.get(key);
+        previous.onsuccess = () => {
+          if (previous.result !== loginSessionId && reveal())
+            store.put(loginSessionId, key);
+        };
+        tx.oncomplete = () => resolve();
+        tx.onabort = () => reject(tx.error);
+      });
+    } finally {
+      db.close();
+    }
   };
   if (typeof navigator.locks?.request === 'function')
     await navigator.locks.request(
       'allrice:account-disabled-toast:' + loginSessionId,
       claim,
     );
-  else claim();
+  else await claim();
 }
 
 /** The server already revoked the cookie's login. Retire the matching browser

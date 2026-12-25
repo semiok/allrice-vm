@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
+import { DataAccessError } from './data-access-error.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
 import {
   hasVocationalBrowserSkillFromFacts,
@@ -236,6 +237,48 @@ export async function readDEntrySidebarBrowserStatus(
     availability: current?.availability ?? 'denied',
     view: current?.observed?.view ?? null,
   };
+}
+
+/** Same grant-before-workspace order as browser-control revocation. Pin the
+ * existing view's sources and compare the current public projection at send. */
+export async function lockDEntrySidebarBrowserView(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  view: ReturnType<typeof describeSidebarBrowser>['view'],
+  target: Pick<SidebarBrowserBinding, 'id' | 'fence'> | undefined,
+  tx: TransactionSql,
+) {
+  const [grant] = await tx<{ id: string }[]>`
+    select g.id from allrice_browser_control_grants g
+    join allrice_browser_workspaces w on w.grant_id=g.id
+    where w.id=${view.id} and w.session_id=${identity.threadId}
+      and w.owner_id=${identity.personId} and w.organization_id=${identity.organizationId}
+      and w.workspace_id=${identity.workspaceId}
+      and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id and g.owner_id=w.owner_id
+      and g.version=w.grant_version and g.enabled and g.revoked_at is null
+    for share of g nowait`;
+  if (!grant) throw new DataAccessError('not_found');
+  const [current] = await tx`
+    select w.id from allrice_browser_workspaces w
+    join allrice_browser_control_grants g on g.id=w.grant_id
+    join allrice_execution_targets t on t.id=g.target_id
+    join allrice_managed_browser_tasks task on task.id=w.task_id
+    join allrice_runs r on r.id=w.run_id
+    join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid and o.run_id=r.id
+    where w.id=${view.id} and w.control_fence=${view.fence} and g.id=${grant.id}
+      and w.owner_id=${identity.personId} and w.workspace_id=${identity.workspaceId}
+      and w.organization_id=${identity.organizationId} and w.session_id=${identity.threadId}
+      and t.state<>'revoked'
+    for share of w, t, task, r, o nowait`;
+  if (!current) throw new DataAccessError('not_found');
+  const latest = await readCurrentSidebarBrowser(
+    identity,
+    loginSessionId,
+    target,
+    tx,
+  );
+  if (JSON.stringify(latest?.observed?.view) !== JSON.stringify(view))
+    throw new DataAccessError('not_found');
 }
 
 function describeSidebarBrowser(row: Row) {

@@ -17,6 +17,7 @@ import { AdminButton, AdminStatus } from '../../components/admin/admin-ui';
 import {
   authEpochRetiresDocument,
   createAuthAuthoritySourceId,
+  readBrowserLoginReceipt,
   subscribeAuthEpoch,
 } from '../../lib/d-entry/auth-authority-broadcast';
 import {
@@ -67,6 +68,20 @@ export function OrganizationFeishuAppSettings({
   useEffect(() => {
     const owner = new AbortController();
     lifetime.current = owner;
+    const receipt = readBrowserLoginReceipt();
+    const checkReceipt = () => {
+      if (readBrowserLoginReceipt() !== receipt)
+        retire('管理员登录已变更，请刷新页面。');
+    };
+    const cookieStore = (window as Window & { cookieStore?: EventTarget })
+      .cookieStore;
+    cookieStore?.addEventListener('change', checkReceipt, {
+      signal: owner.signal,
+    });
+    window.addEventListener('focus', checkReceipt, { signal: owner.signal });
+    document.addEventListener('visibilitychange', checkReceipt, {
+      signal: owner.signal,
+    });
     subscribeAuthEpoch({
       sourceId: createAuthAuthoritySourceId(),
       signal: owner.signal,
@@ -82,6 +97,7 @@ export function OrganizationFeishuAppSettings({
       },
     })
       .then((value) => {
+        checkReceipt();
         if (!owner.signal.aborted)
           setApp(OrganizationFeishuAppSchema.parse(value));
       })

@@ -18,7 +18,10 @@ vi.mock('@allrice/database', async (original) => ({
   readDEntrySidebarBrowser: vi.fn(async () => null),
 }));
 vi.mock('../../../../../lib/identity/session', () => ({
-  bindRequestContext: () => async () => ({ sessionId: 'login' }),
+  bindRequestContext: () => async () => ({
+    sessionId: 'login',
+    actor: { type: 'user', id: 'person' },
+  }),
 }));
 
 const url = new URL('https://workbench.test/api/v1/d-entry/sidebar-browser');
@@ -95,7 +98,7 @@ it('accepts a bounded login deletion stream even after browser access ends', asy
   });
   expect((await posted(['{"origin":', 'null}'])).status).toBe(200);
   expect(clearSidebarBrowserLogins).toHaveBeenCalledWith(
-    { sessionId: 'login' },
+    { sessionId: 'login', actor: { type: 'user', id: 'person' } },
     null,
   );
 });

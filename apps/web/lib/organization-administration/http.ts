@@ -1,3 +1,4 @@
+import { accountEntrySessionHeader } from '@allrice/contracts';
 import {
   bindDEntryAdminHttpPublication,
   DataAccessError,
@@ -37,6 +38,13 @@ export async function organizationAdministrationHttp(
 ) {
   try {
     const context = await requirePlatformAdminContext(request);
+    if (
+      action === 'status' &&
+      (!context.sessionId ||
+        request.headers.get('x-allrice-expected-session-id') !==
+          context.sessionId)
+    )
+      throw new DataAccessError('authentication_required');
     const url = new URL(request.url);
     if (request.method === 'GET') {
       const after = url.searchParams.get('after') ?? undefined;
@@ -51,7 +59,15 @@ export async function organizationAdministrationHttp(
                   search: url.searchParams.get('search') ?? undefined,
                 })
               : await listManagedOrganizations(context, after),
-        { headers },
+        {
+          headers: {
+            ...headers,
+            ...(action === 'people' &&
+              context.sessionId && {
+                [accountEntrySessionHeader]: context.sessionId,
+              }),
+          },
+        },
       );
     }
     if (!sameOriginBrowserWrite(request))
@@ -98,7 +114,13 @@ export async function organizationAdministrationHttp(
                   );
     if (action === 'status') bindDEntryAdminHttpPublication(context);
     return Response.json(result, {
-      headers,
+      headers: {
+        ...headers,
+        ...(action === 'status' &&
+          context.sessionId && {
+            [accountEntrySessionHeader]: context.sessionId,
+          }),
+      },
       status:
         !organizationId ||
         action === 'people' ||

@@ -21,6 +21,7 @@ import {
 } from '@allrice/contracts';
 import {
   organizationApi,
+  OrganizationApiError,
   organizationErrorMessage as errorMessage,
 } from './organization-api';
 export { organizationApi } from './organization-api';
@@ -472,6 +473,7 @@ export function OrganizationPeople({
   } | null>(null);
   const editing = !!editor || !!aiTarget || managingDepartments;
   const controller = useRef<AbortController | null>(null);
+  const adminLogin = useRef<string | undefined>(undefined);
   const base = `/api/v1/admin/organizations/${organization.id}/people`;
   const load = useCallback(
     async (after?: string) => {
@@ -487,7 +489,12 @@ export function OrganizationPeople({
           organizationApi<{
             people: OrganizationPerson[];
             nextCursor: string | null;
-          }>(`${base}?${params}`, 'GET', undefined, request.signal),
+          }>(`${base}?${params}`, 'GET', undefined, request.signal, {
+            ...(adminLogin.current && { expected: adminLogin.current }),
+            received: (id) => {
+              if (!request.signal.aborted) adminLogin.current = id;
+            },
+          }),
           loadOrganizationDepartmentOptions(organization.id, request.signal),
         ]);
         if (request.signal.aborted) return;
@@ -520,17 +527,37 @@ export function OrganizationPeople({
     method: string,
     input: unknown,
     message: string,
+    requireBoundLogin = false,
   ) {
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      await organizationApi(url, method, input);
+      const expected = adminLogin.current;
+      if (requireBoundLogin && !expected)
+        throw new OrganizationApiError(401, 'AUTHENTICATION_REQUIRED');
+      await organizationApi(
+        url,
+        method,
+        input,
+        undefined,
+        requireBoundLogin && expected
+          ? { expected, received: () => {} }
+          : undefined,
+      );
       setEditor(null);
       setNotice(message);
       await load();
       onChanged();
     } catch (e) {
+      if (
+        requireBoundLogin &&
+        e instanceof OrganizationApiError &&
+        e.status === 401
+      ) {
+        setPeople([]);
+        setEditor(null);
+      }
       setError(errorMessage(e));
     } finally {
       setBusy(false);
@@ -1122,6 +1149,7 @@ export function OrganizationPeople({
                           person.status === 'disabled'
                             ? '账号已启用。'
                             : '账号已停用，历史工作和文件已保留。',
+                          true,
                         )
                       }
                     >

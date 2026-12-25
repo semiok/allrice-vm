@@ -23,8 +23,9 @@ export interface LoginFallbackSettledResult {
 
 export interface LoginFallbackHandoffState {
   showPassword: boolean;
-  inFlight: boolean;
-  completed: boolean;
+  /** Pending request (1) or navigation already initiated (2). */
+  submission?: 0 | 1 | 2;
+  inline: boolean;
   error: string;
   onSettled: (
     listener: (result: LoginFallbackSettledResult) => void,
@@ -56,34 +57,34 @@ interface SerializedFallbackConfig {
 // The shared copy table includes the frozen-account failure for hydration handoff.
 const FALLBACK_RUNTIME_SOURCE = [
   '(c=>{',
-  'let d=document,w=window,l=location,U=URL,f=d.querySelector("form[data-allrice-login-form]");',
+  'let d=document,w=window,l=location,U=URL,f=d.querySelector("[data-allrice-login-form]");',
   'if(!f||f.__allriceLoginFallback)return;',
   'let Q=s=>f.querySelector(s),sb=Q(\'button[type="submit"]\');',
   'if(!sb)return;',
   'let A=(e,k,v)=>e&&(v==null?e.removeAttribute(k):e.setAttribute(k,v)),',
-  'X=new AbortController(),L=(e,t,fn,capture=false)=>e?.addEventListener(t,fn,{capture,signal:X.signal}),',
+  'X=new AbortController(),L=(e,t,fn,capture)=>e?.addEventListener(t,fn,{capture,signal:X.signal}),',
   'H=(e,h)=>A(e,"display",h?"none":null),',
-  'B="data-allrice-login-fallback",N="/_next/static/",K="ChunkLoadError",',
+  'B="data-allrice-login-fallback",N="/_next/static/",K="ChunkLoadError",G="degraded",',
   'lb=Q("[data-lf=label]"),ar=Q("[data-lf=arrow]"),pi=Q(\'input[name="password"]\'),',
   'pt=Q(".auth-password-toggle"),ps=Q("[data-lf=slash]"),er=Q("[data-lf=err]"),',
   'st=Q("[data-lf=status]"),ms=Q("[data-lf=msg]"),rb=Q("[data-lf=reload]"),',
-  'hy,md,pn,sp,et="",ep,ls=new Set,tm,R=new Set,D=k=>JSON.parse(f.getAttribute("data-lf-"+k)),C=D("copy"),',
+  'hy,md,pn,sp,et="",ep,settled,tm,R=new Set,D=k=>JSON.parse(f.getAttribute("data-lf-"+k)),C=D("copy"),',
   'Y=D("storage"),id=new RegExp(Y[6],"i"),',
   '[pr,sr,xr]=D("nav").map((s,i)=>new RegExp(s,i===2?"i":"")),',
   'ip=p=>p==="/"||pr.test(p)||sr.test(p),',
   'sq=u=>{let p=u.searchParams;for(let k of[...p.keys()])if(xr.test(k))p.delete(k);let n=p.get("next");if(n){p.delete("next");try{let t=new U(n,u.origin);if(t.origin===u.origin&&ip(t.pathname)){t.searchParams.delete("next");p.set("next",t.pathname+sq(t))}}catch{}}return p.size?"?"+p:""},',
   'go=(n,fb,e)=>{if(n)try{let t=new U(n,l.origin),p=t.pathname;if(t.origin===l.origin&&ip(p)&&(e?!/^\\/runtime-console(\\/|$)/.test(p):p!=="/"))return p+sq(t)}catch{}return fb},',
-  'sy=()=>{let b=!!pn;sb.disabled=b;if(lb)lb.textContent=C[b?4:5];H(ar,b)},',
+  'sy=()=>{sb.disabled=!!pn;if(lb)lb.textContent=C[pn?4:5];H(ar,pn)},',
   'se=t=>{if(er){er.textContent=t||" ";er.hidden=!t}},',
-  'ff=t=>{pn=0;et=t===C[11]&&ep!==E()?"":t;if(hy)ls.forEach(fn=>fn({ok:false,error:et}));else{se(et===C[11]?"":et);sy()}},',
-  'op=()=>{if(!pi)return;sp=!sp;pi.type=sp?"text":"password";A(pt,"aria-label",C[sp?6:7]);A(pt,"aria-pressed",sp?"true":"false");H(ps,!sp)},',
+  'F=t=>t===C[11],V=t=>F(t)&&ep!==E()?"":t,ff=t=>{pn=0;et=V(t);if(hy)settled?.({ok:false,error:et});else{se(F(et)&&md!==G?"":et);sy()}},',
+  'op=()=>{if(!pi)return;sp=!sp;pi.type=sp?"text":"password";A(pt,"aria-label",C[sp?6:7]);A(pt,"aria-pressed",String(sp));H(ps,!sp)},',
   // Remove only the revoked login's session data and committed attachments.
   'J=(s,k)=>{try{return JSON.parse(s.getItem(k))}catch{}},cl=async r=>{let [k,v,c,g,b,a]=Y,p=k+":"+r+":",old,own=x=>x?.loginSessionId?.toLowerCase()===r;',
   'let s;try{s=w.sessionStorage}catch{}let x=J(s,v);if(own(x)&&id.test(x.id))old=v+":"+x.id;',
   'if(w.indexedDB)await new Promise((ok,no)=>{let q=w.indexedDB.open(b,1);q.onupgradeneeded=()=>q.result.createObjectStore(a);q.onerror=q.onblocked=no;q.onsuccess=()=>{let d=q.result;try{let t=d.transaction(a,"readwrite"),s=t.objectStore(a);t.oncomplete=ok;t.onabort=no;s.delete(w.IDBKeyRange.bound(p,p+"\\uffff"));if(old)s.delete(old)}catch{no()}finally{d.close()}}});',
   'if(!s)return;g+=r+"/";',
   'for(let n of Object.keys(s))if(n.startsWith(g))s.removeItem(n);',
-  'for(let n of[k,v,c]){let x=J(s,n);if(Array.isArray(x)&&n===k){let keep=x.filter(y=>!own(y));if(keep.length)s.setItem(n,JSON.stringify(keep));else s.removeItem(n)}else if(own(x))s.removeItem(n)}},',
+  'for(let n of[k,v,c]){let x=J(s,n);if(Array.isArray(x)&&n===k){let keep=x.filter(y=>!own(y));keep.length?s.setItem(n,JSON.stringify(keep)):s.removeItem(n)}else if(own(x))s.removeItem(n)}},',
   'authKey=Y[7]+":",ek=authKey+"epoch",E=()=>(" "+d.cookie).split(" "+Y[12]+"=")[1]?.split(";")[0],stores=fn=>{for(let name of Y[10])try{fn(w[name])}catch{}},',
   'recover=()=>stores(s=>{for(let k of Object.keys(s))if(k.startsWith(authKey)){let r=k.slice(authKey.length),m=J(s,k);if(id.test(r)&&m?.revoked===r&&!(Date.now()-m.at>=Y[11]))R.add(r)}}),',
   'os=async ev=>{ev.preventDefault();if(pn)return;ep=E();pn=1;sy();se(et="");try{let fd=new FormData(f),ac=(fd.get("username")||"").trim();',
@@ -92,17 +93,17 @@ const FALLBACK_RUNTIME_SOURCE = [
   'let j=await r.json(),h=j?.homePath,e=c.e||h==="/";let dst=go(new U(l.href).searchParams.get("next"),go(h,c.h,e),e),revoked=id.test(j?.revoked)?j.revoked.toLowerCase():void 0;',
   'if(revoked)R.add(revoked);try{let m=JSON.stringify({epoch:Math.random()+"",kind:"login",sourceId:"fb",at:Date.now(),revoked});stores(s=>{s.setItem(ek,m);if(revoked)s.setItem(authKey+revoked,m)});let b=new w.BroadcastChannel(Y[7]);b.postMessage(m);b.close()}catch{}',
   'recover();for(let login of R){await cl(login);R.delete(login)}',
-  'if(!id.test(j?.sessionId))return ff(C[0]);dst=new U(dst,l.origin);dst.searchParams.set(Y[9],j.sessionId);pn=2;l.assign(dst.href);ls.forEach(fn=>fn({ok:true}))}catch{ff(C[0])}},',
+  'if(!id.test(j?.sessionId))return ff(C[0]);dst=new U(dst,l.origin);dst.searchParams.set(Y[9],j.sessionId);pn=2;l.assign(dst.href);settled?.({ok:true})}catch{ff(C[0])}},',
   'hn=()=>d.querySelector(\'script[src*="/_next/static/"],link[href*="/_next/static/"]\'),',
-  'ic=r=>{if(!r)return 0;try{let u=new U(r,l.href);return u.origin===l.origin&&(u.pathname.startsWith(N)||(!hn()&&u.pathname!==l.pathname))}catch{return 0}},',
-  'ac=m=>{if(hy||md==="degraded"||md===m)return;let first=!md;md=m;clearTimeout(tm);A(f,B,m);if(first){sy();L(f,"submit",os);L(pt,"click",op);L(rb,"click",()=>l.reload())}if(st&&ms){A(st,"data-state",m);ms.textContent=C[m==="degraded"?8:9];st.hidden=false}},',
-  'de=()=>ac("degraded"),oe=ev=>{let t=ev?.target,u=t?.tagName==="SCRIPT"?t.src:t?.tagName==="LINK"&&t.as==="script"?t.href:ev?.filename;if(ic(u)||ev?.error?.name===K)de()},',
-  'oj=ev=>{if(ev?.reason?.name===K)de()},',
-  'sub=fn=>{ls.add(fn);return()=>ls.delete(fn)},',
-  'ho=()=>{if(!hy){hy=1;clearTimeout(tm);X.abort();A(f,B,null);if(st){st.hidden=true;A(st,"data-state",null)}if(ms)ms.textContent=" "}return{showPassword:!!sp,inFlight:pn===1,completed:pn===2,error:et===C[11]&&ep!==E()?"":et,onSettled:sub}};',
+  'ic=r=>{if(!r)return;try{let u=new U(r,l.href);return u.origin===l.origin&&(u.pathname.startsWith(N)||(!hn()&&u.pathname!==l.pathname))}catch{}},',
+  'ac=m=>{if(hy||md===G)return;let first=!md;md=m;clearTimeout(tm);A(f,B,m);if(first){sy();L(f,"submit",os);L(pt,"click",op);L(rb,"click",()=>l.reload())}if(st&&ms){A(st,"data-state",m);ms.textContent=C[9-(m===G)];st.hidden=false}se(V(et))},',
+  'de=()=>ac(G),oe=ev=>{let t=ev.target,u=t?.tagName==="SCRIPT"?t.src:t?.tagName==="LINK"&&t.as==="script"?t.href:ev.filename;if(ic(u)||ev.error?.name===K)de()},',
+  'oj=ev=>{if(ev.reason?.name===K)de()},',
+  'sub=fn=>{settled=fn;return()=>{settled=null}},',
+  'ho=()=>{if(!hy){hy=1;if(et!==V(et))se(et="");clearTimeout(tm);X.abort();A(f,B,null);if(st){st.hidden=true;A(st,"data-state",null)}if(ms)ms.textContent=" "}return{showPassword:!!sp,submission:pn,inline:md===G,error:et,onSettled:sub}};',
   'f.__allriceLoginFallback={handoff:ho,pendingRevokedLogins:R};',
   'L(w,"error",oe,true);L(w,"unhandledrejection",oj);',
-  'for(let x of globalThis.performance?.getEntriesByType?.("resource")||[])if((x.initiatorType==="script"||(x.initiatorType==="link"&&/\\.m?js(?:\\?|$)/.test(x.name)))&&x.responseStatus>=400&&ic(x.name)){de();break}',
+  'for(let x of globalThis.performance?.getEntriesByType?.("resource")||[])if(x.responseStatus>=400&&(x.initiatorType==="script"||x.initiatorType==="link"&&/\\.m?js(?:\\?|$)/.test(x.name))&&ic(x.name)){de();break}',
   'if(!md)tm=w.setTimeout(()=>ac("slow"),c.t);',
   '})',
 ].join('');

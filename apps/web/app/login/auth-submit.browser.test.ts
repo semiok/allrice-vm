@@ -436,6 +436,73 @@ suite('auth submission before and after hydration', () => {
     }
   });
 
+  it('keeps one frozen hint available when the login bundle cannot load', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.route('**/app.js', (route) => route.fulfill({ status: 500 }));
+    try {
+      await page.goto(origin + '/login');
+      const form = page.locator('form');
+      await expect
+        .poll(() => form.getAttribute('data-allrice-login-fallback'))
+        .toBe('degraded');
+      await form.locator('[name=username]').fill('disabled-fixture');
+      await form.locator('[name=password]').fill(password);
+      await form.getByRole('button', { name: /^登录/ }).click();
+      await form.getByRole('alert').filter({ hasText: frozenCopy }).waitFor();
+      expect(
+        await page.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+      ).toBe(1);
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('uses the browser intent store to deduplicate a frozen login when localStorage is unavailable', async () => {
+    const context = await browser.newContext();
+    await context.addInitScript(() => {
+      Object.defineProperty(window, 'localStorage', {
+        get() {
+          throw new DOMException('Storage blocked', 'SecurityError');
+        },
+      });
+    });
+    try {
+      await context.addCookies([
+        { name: 'fixture_login', value: 'frozen', url: origin },
+      ]);
+      const tabs = [await context.newPage(), await context.newPage()];
+      await Promise.all(
+        tabs.map((page) => page.goto(origin + '/freeze-workbench')),
+      );
+      await Promise.all(
+        tabs.map((page) =>
+          page.evaluate((id) => {
+            void (
+              window as typeof window & {
+                retireAccountDisabledLogin(id: string): Promise<boolean>;
+              }
+            ).retireAccountDisabledLogin(id);
+          }, fixtureSession),
+        ),
+      );
+      await Promise.all(tabs.map((page) => page.waitForURL(origin + '/login')));
+      await expect
+        .poll(async () =>
+          (
+            await Promise.all(
+              tabs.map((page) =>
+                page.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+              ),
+            )
+          ).reduce((a, b) => a + b, 0),
+        )
+        .toBe(1);
+    } finally {
+      await context.close();
+    }
+  });
+
   it('shows the frozen toast in a surviving tab if the first login document closes before hydration', async () => {
     const context = await browser.newContext();
     const first = await context.newPage();

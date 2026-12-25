@@ -10,6 +10,7 @@ import {
   accountEntrySessionHeader,
   sessionRevocationReasonHeader,
   loginLandingSessionParam,
+  withheldWriteReceiptHeader,
 } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import type {
@@ -1539,16 +1540,14 @@ suite('4.1 single-document workbench entry', () => {
       });
       await page.goto(origin);
       const replacement = crypto.randomUUID();
-      await page
-        .context()
-        .addCookies([
-          {
-            name: 'allrice_session',
-            value: replacement,
-            url: origin,
-            httpOnly: true,
-          },
-        ]);
+      await page.context().addCookies([
+        {
+          name: 'allrice_session',
+          value: replacement,
+          url: origin,
+          httpOnly: true,
+        },
+      ]);
       await page.getByRole('button', { name: '退出登录' }).click();
       await expect.poll(() => visited).toBe(2);
       expect(logoutCalls).toEqual([]);
@@ -1558,6 +1557,51 @@ suite('4.1 single-document workbench entry', () => {
           value: replacement,
         }),
       );
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('rediscovers the employee after an authoritative withheld create reply', async () => {
+    const page = await browser.newPage();
+    const origin = 'http://entry.test';
+    const posted: string[] = [];
+    try {
+      await page.route(origin + '/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (path === '/api/v1/employee-instances') {
+          posted.push(route.request().postDataJSON().requestId);
+          return route.fulfill({
+            status: 503,
+            headers: { [withheldWriteReceiptHeader]: '1' },
+            json: { error: { code: 'DEPENDENCY_UNAVAILABLE' } },
+          });
+        }
+        return route.fulfill({
+          contentType: 'text/html',
+          body: posted.length
+            ? '<h1>已创建员工</h1>'
+            : '<div id="root"></div><script type="module" src="/entry.js"></script>',
+        });
+      });
+      await page.goto(origin + '/empty');
+      await page
+        .getByRole('button', { name: '创建 AI 员工', exact: true })
+        .click();
+      const dialog = page.getByRole('dialog');
+      await dialog
+        .getByPlaceholder('例如：文案专家、财务专员')
+        .fill('验收员工');
+      await dialog.getByLabel('使命').fill('核对提交回执');
+      await dialog.getByRole('button', { name: '确认创建' }).click();
+      await page.getByRole('heading', { name: '已创建员工' }).waitFor();
+      expect(posted).toHaveLength(1);
+      expect(await dialog.count()).toBe(0);
     } finally {
       await page.close();
     }

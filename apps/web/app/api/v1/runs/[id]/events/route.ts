@@ -260,6 +260,7 @@ export async function GET(
       workspaceId,
       runId: id,
       ...('generation' in run && {
+        requireExecution: true as const,
         sources: [
           {
             employeeInstanceId: run.employeeInstanceId,

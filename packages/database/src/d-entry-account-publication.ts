@@ -472,7 +472,7 @@ export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   }
 }
 
-async function lockBrowserRelease(
+export async function lockDEntryAccountBrowserRelease(
   tx: TransactionSql,
   scope: Pick<
     DEntryAccountPublication,
@@ -525,7 +525,7 @@ export async function explainDEntryAccountBrowserDenial(
       const login = await lockBrowser(tx, identity, token);
       if (performance.now() >= login.confirmedExpiredAt || portalExpired())
         throw new DataAccessError('authentication_required');
-      await lockBrowserRelease(tx, identity, publication.signal);
+      await lockDEntryAccountBrowserRelease(tx, identity, publication.signal);
       return login;
     },
   ).catch((error: unknown) => {
@@ -1495,7 +1495,7 @@ export async function publishDEntryAccountOutput(
           throw new DEntryAccountPublicationSourceDenied();
         }
       }
-      await lockBrowserRelease(tx, scope, active);
+      await lockDEntryAccountBrowserRelease(tx, scope, active);
       if (
         portalExpired() ||
         performance.now() >=

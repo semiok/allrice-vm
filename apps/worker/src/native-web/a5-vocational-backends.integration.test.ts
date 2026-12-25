@@ -79,6 +79,7 @@ import {
   requireEmployeePanelsAccess,
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
+  lockDEntrySidebarBrowserView,
   readDEntrySidebarBrowserStatus,
   readDEntrySidebarBrowser,
   recordManagedCloudEnvironment,
@@ -3283,15 +3284,41 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               ),
             ).resolves.toEqual([noWorkspace]);
             const pausedTarget = { id: paused.id, fence: paused.control_fence };
+            const staged = await readDEntrySidebarBrowser(
+              pausedIdentity,
+              f.context.sessionId!,
+              pausedTarget,
+              db,
+            );
+            expect(staged?.view.mode).toBe('login');
             await expect(
-              readDEntrySidebarBrowser(
-                pausedIdentity,
-                f.context.sessionId!,
-                pausedTarget,
-                db,
+              db.begin((tx) =>
+                lockDEntrySidebarBrowserView(
+                  pausedIdentity,
+                  f.context.sessionId!,
+                  staged!.view,
+                  pausedTarget,
+                  tx,
+                ),
               ),
-            ).resolves.toMatchObject({ view: { mode: 'login' } });
+            ).resolves.toBeUndefined();
             const rollback = Error('read-only authority fixture rollback');
+            await expect(
+              db.begin(async (tx) => {
+                await tx`update allrice_browser_control_grants
+                set enabled=false,revoked_at=clock_timestamp() where id=${paused.grant_id}`;
+                await expect(
+                  lockDEntrySidebarBrowserView(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    staged!.view,
+                    pausedTarget,
+                    tx,
+                  ),
+                ).rejects.toMatchObject({ code: 'not_found' });
+                throw rollback;
+              }),
+            ).rejects.toBe(rollback);
             await expect(
               db.begin(async (tx) => {
                 // The caller already resolved its identity before the login changed.

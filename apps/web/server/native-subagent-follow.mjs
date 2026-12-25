@@ -16,6 +16,7 @@ import {
 } from '@allrice/contracts';
 import { DataAccessError, IdentityError } from '@allrice/database';
 import { accountDisabledReply } from '../lib/api-problem.ts';
+import { createSseFrameConsumer } from '../app/chatflow/sse-data-consumer.ts';
 import { sendCurrentLoginFrame } from './login-socket-publication.mjs';
 import { createPendingWork } from './pending-work.mjs';
 
@@ -172,13 +173,17 @@ export function createNativeSubagentFollowGateway({
           });
           if (!ws) throw Error('NATIVE_FOLLOW_UPGRADE');
           ws.on('message', stop);
+          const consume = createSseFrameConsumer();
           for await (const chunk of response) {
+            const frames = consume(chunk);
+            if (!frames.length) continue;
+            const bytes = Buffer.from(frames.join('\n\n') + '\n\n');
             await sendLoginFrame(
               login,
               abort.signal,
               () =>
                 new Promise((resolve, reject) => {
-                  ws.send(chunk, { binary: true }, (error) => {
+                  ws.send(bytes, { binary: true }, (error) => {
                     if (error) reject(error);
                     else resolve();
                   });

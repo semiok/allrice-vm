@@ -1,10 +1,12 @@
 import { AsyncLocalStorage } from 'node:async_hooks';
+import type { TransactionSql } from 'postgres';
 import type { RequestContext } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
 import { withDEntryAccountReadPublication } from './d-entry-account-host.ts';
 import {
   lockDEntryAccountBrowser,
+  lockDEntryAccountBrowserRelease,
   lockDEntryAccountPublicationSources,
   type DEntryAccountPublicationSource,
 } from './d-entry-account-publication.ts';
@@ -23,6 +25,8 @@ type ResourceScope = {
   sources?: readonly DEntryAccountPublicationSource[];
   sessionId?: string;
   runId?: string;
+  requireExecution?: true;
+  lockResource?: (tx: TransactionSql) => Promise<void>;
 };
 const key = Symbol.for('allrice.d-entry.login-http-publication');
 const host = globalThis as typeof globalThis & {
@@ -62,10 +66,12 @@ export async function publishDEntryScopedLoginOutput(
         scope,
         undefined,
         [workspaceId],
-        false,
+        scope.requireExecution === true,
       );
       if (performance.now() >= login.confirmedExpiredAt)
         throw new DataAccessError('authentication_required');
+      if (scope.requireExecution)
+        await lockDEntryAccountBrowserRelease(tx, scope, publication.signal);
       if (sources?.length)
         await lockDEntryAccountPublicationSources(tx, {
           organizationId,
@@ -85,6 +91,7 @@ export async function publishDEntryScopedLoginOutput(
             and (owner_id=${personId} or visibility in ('workspace', 'organization')) for share`;
         if (!run) throw new DataAccessError('not_found');
       }
+      await scope.lockResource?.(tx);
       publication.publish(() => {
         if (performance.now() >= login.publishBefore)
           throw new DataAccessError('authentication_required');
@@ -98,7 +105,12 @@ export function bindDEntryResourceHttpPublication(
   context: RequestContext,
   resource: Pick<
     ResourceScope,
-    'workspaceId' | 'sources' | 'sessionId' | 'runId'
+    | 'workspaceId'
+    | 'sources'
+    | 'sessionId'
+    | 'runId'
+    | 'requireExecution'
+    | 'lockResource'
   >,
   committedWrite?: true,
 ) {

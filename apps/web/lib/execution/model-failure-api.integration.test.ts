@@ -4,7 +4,14 @@ import { once } from 'node:events';
 import { createServer } from 'node:http';
 import { handleDEntryLoginHttp } from '../../server/login-publication.mjs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { RequestContext } from '@allrice/contracts';
+import {
+  withheldWriteReceiptHeader,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  bindDEntryLoginHttpPublication,
+  DataAccessError,
+} from '@allrice/database';
 import {
   createSession,
   authenticateSession,
@@ -385,6 +392,42 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
       }
     },
   );
+
+  it('withholds a whole committed JSON receipt and reports that its mutation was committed', async () => {
+    const server = createServer((incoming, response) => {
+      void handleDEntryLoginHttp(incoming, response, async () => {
+        bindDEntryLoginHttpPublication({
+          personId: randomUUID(),
+          loginSessionId: randomUUID(),
+          committedWrite: true,
+          async publish() {
+            throw new DataAccessError('authentication_required');
+          },
+        });
+        response.writeHead(201, { 'content-type': 'application/json' });
+        response.write('{"instance":');
+        response.end('"protected-receipt"}');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw Error('fixture_address');
+    try {
+      const reply = await fetch(
+        `http://127.0.0.1:${address.port}/api/v1/employee-instances`,
+        { method: 'POST' },
+      );
+      expect(reply.status).toBe(401);
+      expect(reply.headers.get(withheldWriteReceiptHeader)).toBe('1');
+      const body = await reply.text();
+      expect(body).toContain('AUTHENTICATION_REQUIRED');
+      expect(body).not.toContain('protected-receipt');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
 
   for (const kind of ['legacy', 'unknown', 'unproven'] as const) {
     const fixture = () => ({ legacy, unknown, unproven })[kind];

@@ -16,6 +16,7 @@ import {
 } from '@allrice/database';
 import { accountDisabledReply } from '../lib/api-problem.ts';
 
+const maximumReceiptBytes = 1024 * 1024;
 const protectedPath =
   /^\/api\/v1\/(?:runs\/[^/]+\/events|sessions\/[^/]+\/subagents|d-entry\/sidebar-browser|employee-instances|admin\/organizations\/[^/]+\/people\/[^/]+\/status)\/?$/u;
 
@@ -47,6 +48,8 @@ export function handleDEntryLoginHttp(
     let ending = false;
     let stopped = false;
     let pending = Promise.resolve();
+    const receipt = [];
+    let receiptBytes = 0;
 
     const protectedReply = () =>
       !writing &&
@@ -176,16 +179,59 @@ export function handleDEntryLoginHttp(
     response.flushHeaders = () => {
       if (!protectedReply()) flush();
     };
+    function collectReceipt(chunk, encoding) {
+      if (chunk == null || typeof chunk === 'function') return;
+      const bytes =
+        typeof chunk === 'string'
+          ? Buffer.from(
+              chunk,
+              typeof encoding === 'string' ? encoding : undefined,
+            )
+          : Buffer.from(chunk);
+      receiptBytes += bytes.length;
+      if (receiptBytes > maximumReceiptBytes)
+        throw Error('Write receipt too large');
+      receipt.push(bytes);
+    }
+
     response.write = (chunk, ...args) => {
       if (!protectedReply()) return write(chunk, ...args);
+      const login = current();
+      if (login.committedWrite) {
+        try {
+          // A committed mutation delivers its whole JSON receipt at one grant.
+          // A later refusal can then report the commit without partial data.
+          collectReceipt(chunk, args[0]);
+          const callback = args.find((arg) => typeof arg === 'function');
+          if (callback) globalThis.queueMicrotask(callback);
+          return true;
+        } catch (error) {
+          void deny(login, error);
+          return false;
+        }
+      }
       const bytes = typeof chunk === 'string' ? chunk : Buffer.from(chunk);
       if (!ending) queue(() => write(bytes, ...args), true);
       return false;
     };
     response.end = (chunk, ...args) => {
       if (!protectedReply()) return end(chunk, ...args);
-      if (!ending) {
-        ending = true;
+      if (ending || stopped) return response;
+      ending = true;
+      const login = current();
+      if (login.committedWrite) {
+        try {
+          collectReceipt(chunk, args[0]);
+          const body = Buffer.concat(receipt, receiptBytes);
+          receipt.length = 0;
+          const callback = [chunk, ...args].find(
+            (arg) => typeof arg === 'function',
+          );
+          queue(() => end(body, callback), false);
+        } catch (error) {
+          void deny(login, error);
+        }
+      } else {
         const bytes = ArrayBuffer.isView(chunk) ? Buffer.from(chunk) : chunk;
         queue(() => end(bytes, ...args), false);
       }
