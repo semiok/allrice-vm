@@ -362,6 +362,7 @@ export function createAccountBlankIntents(
         legacyId?: string;
         legacyPublished?: boolean;
         onPublished?: (id: string, restoringOwnedDraft?: boolean) => void;
+        onCreated?: (id: string) => void;
         onUnavailablePrompt?: (
           intent: BlankIntent & { requestId: string },
         ) => void;
@@ -396,6 +397,7 @@ export function createAccountBlankIntents(
           );
         }
         const retired = new Set(reserved.keys());
+        let created: string | undefined;
         return await access(key, signal, (entries, replace) => {
           if (draft) {
             if (draft.onUnavailablePrompt) {
@@ -536,6 +538,7 @@ export function createAccountBlankIntents(
             }
           }
           const id = crypto.randomUUID();
+          created = id;
           replace([
             {
               id,
@@ -549,6 +552,7 @@ export function createAccountBlankIntents(
           return id;
         }).then((intent) => {
           if (lease && intent && intent !== 'checking') viewLeases.add(lease);
+          if (created) draft?.onCreated?.(created);
           return intent;
         });
       } finally {
@@ -595,7 +599,14 @@ export function createAccountBlankIntents(
               : intent,
           ),
         );
-      }).catch(() => {});
+        return (
+          viewing &&
+          current.phase === 'empty' &&
+          !current.requestId &&
+          owners.length === 1 &&
+          owners[0]?.lease === lease
+        );
+      }).catch(() => false);
     },
     readIntent(
       scope: string,
@@ -1578,6 +1589,10 @@ export function createAccountWorkbenchBrowser(
   let directoryRevision = bootstrap.directory.revision;
   let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
+  const freshDraftPrompts = new WeakMap<
+    AccountWorkbenchRoot,
+    { view: AbortSignal; ready(): boolean }
+  >();
   let catalogSelection = accountStartupTarget(bootstrap.initial);
   let pendingAddress:
     | {
@@ -2203,6 +2218,8 @@ export function createAccountWorkbenchBrowser(
   function markSessionOpened(root: AccountWorkbenchRoot) {
     if (signal.aborted || knownRoot(root.target) !== root) return;
     openedRoots.add(root);
+    if (freshDraftPrompts.get(root)?.view.aborted)
+      freshDraftPrompts.delete(root);
     publishOpenedThread(root);
   }
 
@@ -3479,6 +3496,7 @@ export function createAccountWorkbenchBrowser(
     const lease = scope && crypto.randomUUID();
     let reusedRoot: AccountWorkbenchRoot | undefined;
     let publishedDraftId: string | undefined;
+    let newDraftId: string | undefined;
     let restoringOwnedDraft = false;
     const claim = async () => {
       if (!scope) return;
@@ -3543,6 +3561,15 @@ export function createAccountWorkbenchBrowser(
                 preferred,
                 employeeVersionId,
                 legacyId: legacy?.operationId,
+                ...(!preferred &&
+                  !historyHandoff &&
+                  !renewedDraft &&
+                  !legacy &&
+                  options.onFreshNativeDraft && {
+                    onCreated(id) {
+                      newDraftId = id;
+                    },
+                  }),
                 legacyPublished: Boolean(
                   legacy?.receivedCreation ||
                   legacy?.requestId ||
@@ -3566,6 +3593,7 @@ export function createAccountWorkbenchBrowser(
         await resolvePreviousPrompt(scope, blocked.prompt);
       }
     };
+    if (scope) selectTiming.mark('intentClaimStart');
     let intent = scope ? await claim() : undefined;
     if (intent === 'checking') {
       await options.waitForBlankReuse?.(active);
@@ -3576,6 +3604,7 @@ export function createAccountWorkbenchBrowser(
           'InvalidStateError',
         );
     }
+    if (scope) selectTiming.mark('intentClaimEnd');
     const operationId = intent;
     const reusedDraft = !!operationId && publishedDraftId === operationId;
     if (options.create && !operationId)
@@ -3584,9 +3613,19 @@ export function createAccountWorkbenchBrowser(
         'InvalidStateError',
       );
     selectTiming.mark('intent');
+    let transferBlankLease:
+      | ((
+          root: AccountWorkbenchRoot,
+          view: AbortSignal,
+          ready: () => boolean,
+        ) => boolean)
+      | undefined;
     if (scope && operationId && lease) {
+      let lifetime = active;
+      let released = false;
       const release = () => {
-        active.removeEventListener('abort', release);
+        released = true;
+        lifetime.removeEventListener('abort', release);
         if (typeof window !== 'undefined')
           window.removeEventListener('pagehide', release);
         void blankIntents.occupy(
@@ -3602,6 +3641,29 @@ export function createAccountWorkbenchBrowser(
         active.addEventListener('abort', release, { once: true });
         if (typeof window !== 'undefined')
           window.addEventListener('pagehide', release, { once: true });
+      }
+      if (newDraftId === operationId) {
+        transferBlankLease = (root, view, ready) => {
+          if (
+            released ||
+            lifetime !== active ||
+            active.aborted ||
+            view.aborted ||
+            root !== hostRoot ||
+            knownRoot(root.target) !== root ||
+            blankScope(root.target) !== scope ||
+            root.target.threadId !== operationId ||
+            !awaitingFirstPrompt(operationId)
+          )
+            return false;
+          // Keep the same persisted owner while changing which lifetime
+          // releases it. Ending the create must not relinquish this view.
+          lifetime.removeEventListener('abort', release);
+          lifetime = view;
+          lifetime.addEventListener('abort', release, { once: true });
+          freshDraftPrompts.set(root, { view, ready });
+          return true;
+        };
       }
     }
     if (operationId) {
@@ -3803,8 +3865,18 @@ export function createAccountWorkbenchBrowser(
       if (receipt.directory.revision < directoryRevision)
         await confirmCurrentReceipt();
       // The claim already holds a lease for a previously published draft.
+      let emptyLease = false;
       if (scope && operationId && lease && !reusedDraft) {
-        await blankIntents.occupy(scope, operationId, lease, true, active);
+        selectTiming.mark('blankLeaseStart');
+        emptyLease =
+          (await blankIntents.occupy(
+            scope,
+            operationId,
+            lease,
+            true,
+            active,
+          )) === true;
+        selectTiming.mark('blankLeaseEnd');
         active.throwIfAborted();
         // A projection can arrive while IndexedDB records the new lease.
         if (receipt.directory.revision < directoryRevision)
@@ -3849,8 +3921,15 @@ export function createAccountWorkbenchBrowser(
         awaitingFirstPrompt(current.target.threadId)
       ) {
         const liveCatalog = options.readNativeDraftCatalog?.(nativeDraft);
-        if (liveCatalog)
-          publishNativeDraft?.(current, nativeDraft, liveCatalog);
+        if (liveCatalog && publishNativeDraft) {
+          publishNativeDraft(current, nativeDraft, liveCatalog);
+          if (emptyLease && transferBlankLease) {
+            const transfer = transferBlankLease;
+            options.onFreshNativeDraft?.(current, (view, ready) =>
+              transfer(current, view, ready),
+            );
+          }
+        }
       }
       if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
@@ -5007,6 +5086,11 @@ export function createAccountWorkbenchBrowser(
   const sidebarListeners = new Set<() => void>();
   const workbench: EmployeeAccountWorkbenchPort = {
     ...directory,
+    selectionDiagnostics: () => ({
+      directoryRevision,
+      navigationSequence: navigationPeer.sequence,
+      hostThreadId: hostRoot?.target.threadId,
+    }),
     subscribeDirectory(listener) {
       const stop = directory.subscribeDirectory(listener);
       sidebarListeners.add(listener);
@@ -6207,6 +6291,16 @@ export function createAccountWorkbenchBrowser(
                 )
                   return rejected();
               }
+              const freshDraft = freshDraftPrompts.get(root);
+              const navigation = currentNavigation.signal;
+              const freshReady = () =>
+                !freshDraft ||
+                (!navigation.aborted &&
+                  navigation === currentNavigation.signal &&
+                  root === hostRoot &&
+                  root === knownRoot(catalogSelection) &&
+                  (firstPrompt.wasAccepted(root) || freshDraft.ready()));
+              if (!freshReady()) return rejected();
               const tracked = firstPrompt.read(root);
               const { requestId } = prompt;
               const selection = draftSelections.get(root.signal);
@@ -6261,7 +6355,9 @@ export function createAccountWorkbenchBrowser(
               async function requestPromptReceipt() {
                 if (!prompt.requestId)
                   return runMutatingWrite(() =>
-                    requestRpc(submittedEnvelope, active),
+                    freshReady()
+                      ? requestRpc(submittedEnvelope, active)
+                      : Promise.resolve(rejected()),
                   );
                 const originalRequestId = prompt.requestId;
                 const mountedPromptRoot =
@@ -6376,6 +6472,23 @@ export function createAccountWorkbenchBrowser(
                   [502, 503, 504, 524].includes(reply.status);
                 try {
                   const reply = await runMutatingWrite(() => {
+                    if (!freshReady()) {
+                      finishRpcTiming('local-error');
+                      return Promise.resolve(
+                        Response.json({
+                          type: 'server-response',
+                          rpcId: envelope.rpcId,
+                          result: {
+                            ok: false,
+                            error: {
+                              code: 'gateway/unavailable',
+                              message: 'ENTRY_PROMPT_NOT_ACCEPTED',
+                              details: {},
+                            },
+                          },
+                        }),
+                      );
+                    }
                     promptTiming?.mark('submit');
                     return requestRpc(submittedEnvelope, active);
                   });
@@ -6465,6 +6578,17 @@ export function createAccountWorkbenchBrowser(
               return Promise.resolve(new Response(null, { status: 403 }));
             }
           })();
+        }
+        if (endpoint.data === 'commands/execute' && hostRoot) {
+          const freshDraft = freshDraftPrompts.get(hostRoot);
+          if (
+            freshDraft &&
+            !firstPrompt.wasAccepted(hostRoot) &&
+            !freshDraft.ready()
+          ) {
+            finishRpcTiming('local-error');
+            return Promise.resolve(new Response(null, { status: 409 }));
+          }
         }
         let envelope = init.body;
         if (nativePage) {

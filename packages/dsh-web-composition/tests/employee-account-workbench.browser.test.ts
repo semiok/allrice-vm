@@ -340,6 +340,7 @@ declare global {
         nativeId: string,
       ): {
         openState?: string;
+        draft?: { phase: string; draftLength: number };
         schedule?: { status: string; settled: boolean };
         authorizedCatalog: boolean;
       };
@@ -2713,6 +2714,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'legacy-draft-handoff'
           | 'old-version-withdrawal'
           | 'early-native-send'
+          | 'early-native-history'
           | 'employee'
           | 'login',
       ) =>
@@ -4090,6 +4092,13 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 staleWorkspace?: ReturnType<typeof projectAccountCatalog>;
               }
             | undefined;
+          let heldDraftHistory:
+            | {
+                sessionId?: string;
+                arrived: PromiseWithResolvers<void>;
+                resume: PromiseWithResolvers<void>;
+              }
+            | undefined;
           async function addFixtureRoot(
             target: (typeof directory.roots)[number],
             prepareThread: () => Promise<string>,
@@ -4144,6 +4153,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
             if (draft && warmDraftCatalog)
               warmDraftCatalog.sessionId = sessionId;
+            if (draft && heldDraftHistory)
+              heldDraftHistory.sessionId = sessionId;
             measure('native-created');
             const [threadId] = await Promise.all([
               prepareThread(),
@@ -4669,6 +4680,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const accessStreams = new Set<string>();
               const directoryWatchStreams = new Set<string>();
               const accessFollows = new Set<string>();
+              let heldHistoryStream: string | undefined;
               let workspaceFollow: string | undefined;
               function holdDraftAccess(frame: {
                 streamId: string;
@@ -4771,6 +4783,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       if (frame.endpoint === 'workspace/follow')
                         workspaceFollow = frame.streamId;
                       if (
+                        heldDraftHistory?.sessionId &&
+                        frame.endpoint === 'session/follow' &&
+                        JSON.stringify(frame.payload).includes(
+                          heldDraftHistory.sessionId,
+                        )
+                      ) {
+                        heldHistoryStream = frame.streamId;
+                      }
+                      if (
                         held?.sessionId &&
                         held.staleWorkspace &&
                         workspaceFollow &&
@@ -4822,6 +4843,19 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     if (binary || !Buffer.isBuffer(bytes))
                       throw Error('Unexpected native frame');
                     const text = bytes.toString('utf8');
+                    if (heldDraftHistory && heldHistoryStream) {
+                      const frame = JSON.parse(text);
+                      if (
+                        frame.streamId === heldHistoryStream &&
+                        frame.type === 'item'
+                      ) {
+                        heldDraftHistory.arrived.resolve();
+                        void whileFixtureOpen(heldDraftHistory.resume.promise)
+                          .then(() => send(text))
+                          .catch(() => {});
+                        continue;
+                      }
+                    }
                     if (warmDraftCatalog?.sessionId) {
                       const grant = holdDraftAccess(JSON.parse(text));
                       if (grant) {
@@ -5645,28 +5679,84 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           ) {
             // A remounted editor can be visible before the Host acknowledges
             // the selection. Check both sides before acting on that root.
-            await tab.waitForFunction(
-              ({ threadId, nativeSessionId }) => {
-                const selected = window.__a6Observed?.inspect() as
-                  { active?: string; account?: string } | undefined;
-                const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
-                const bound = port
-                  ?.getDirectory()
-                  ?.roots.find((root) => root.target.threadId === threadId);
-                return (
-                  selected?.active === nativeSessionId &&
-                  selected.account === threadId &&
-                  bound?.target.nativeSessionId === nativeSessionId &&
-                  !bound.signal.aborted &&
-                  port?.isHostSelectionCurrent?.(bound.target) === true
-                );
-              },
-              {
-                threadId: root.threadId,
-                nativeSessionId: root.nativeSessionId,
-              },
-              { timeout: 7_000 },
-            );
+            const expected = {
+              threadId: root.threadId,
+              nativeSessionId: root.nativeSessionId,
+            };
+            try {
+              await tab.waitForFunction(
+                ({ threadId, nativeSessionId }) => {
+                  const selected = window.__a6Observed?.inspect() as
+                    { active?: string; account?: string } | undefined;
+                  const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                  const bound = port
+                    ?.getDirectory()
+                    ?.roots.find((root) => root.target.threadId === threadId);
+                  return (
+                    selected?.active === nativeSessionId &&
+                    selected.account === threadId &&
+                    bound?.target.nativeSessionId === nativeSessionId &&
+                    !bound.signal.aborted &&
+                    port?.isHostSelectionCurrent?.(bound.target) === true
+                  );
+                },
+                expected,
+                { timeout: 7_000 },
+              );
+            } catch (cause) {
+              const observed = await tab
+                .evaluate(({ threadId, nativeSessionId }) => {
+                  const view = window.__a6Observed;
+                  const port = window.__ALLRICE_ACCOUNT_WORKBENCH__;
+                  const bound = port
+                    ?.getDirectory()
+                    ?.roots.find(({ target }) => target.threadId === threadId);
+                  const snapshot = view?.inspect() as
+                    | {
+                        active?: string;
+                        account?: string;
+                        workspaces?: {
+                          workspaceId: string;
+                          sessionIds: string[];
+                        }[];
+                      }
+                    | undefined;
+                  const sidebar = view?.inspectSidebar(
+                    threadId,
+                    nativeSessionId,
+                  );
+                  return {
+                    active: snapshot?.active,
+                    account: snapshot?.account,
+                    bound: bound?.target.nativeSessionId,
+                    aborted: bound?.signal.aborted,
+                    hostCurrent:
+                      !!bound &&
+                      port?.isHostSelectionCurrent?.(bound.target) === true,
+                    member: snapshot?.workspaces?.some(
+                      (workspace) =>
+                        workspace.workspaceId ===
+                          bound?.target.nativeWorkspaceId &&
+                        workspace.sessionIds.includes(nativeSessionId),
+                    ),
+                    catalog: sidebar?.authorizedCatalog,
+                    openState: sidebar?.openState,
+                    selection: port?.selectionDiagnostics?.(),
+                  };
+                }, expected)
+                .catch(String);
+              throw Error(
+                'Workbench did not finish selecting the authorized session ' +
+                  JSON.stringify({
+                    expected,
+                    observed,
+                    failures: failedResponses.slice(-5),
+                    timing: warmBrowserTiming.slice(-12),
+                    errors: errors.slice(-3),
+                  }),
+                { cause },
+              );
+            }
           }
           const employeeHeader = (name: RegExp) =>
             page.getByRole('treeitem', { name });
@@ -5732,6 +5822,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             );
           if (selectedScenario === 'market-native-session') {
             phase = selectedScenario;
+            const saved = directory.roots[0]!;
+            await writeFile(join(host.root, 'fixture-plugin', 'release-a'), '');
+            await expect(
+              guestRpc('session/prompt', {
+                request: {
+                  sessionId: saved.nativeSessionId,
+                  requestId: randomUUID(),
+                  mode: 'queue',
+                  content: [{ type: 'text', text: '员工市场历史会话验收' }],
+                },
+              }),
+            ).resolves.toEqual({ accepted: true });
+            await expect
+              .poll(
+                async () =>
+                  (await guestRpc('session/list', { _request: {} })).items.find(
+                    ({ sessionId }: { sessionId: string }) =>
+                      sessionId === saved.nativeSessionId,
+                  )?.blank,
+              )
+              .toBe(false);
             await page.addInitScript(() => {
               const nativeSessionStorage = window.sessionStorage;
               const setItem = Storage.prototype.setItem;
@@ -5909,6 +6020,34 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   input.evaluate((node) => node === document.activeElement),
                 )
                 .toBe(true);
+              const snapshot = browserDirectory(root.threadId);
+              const draft = snapshot.workspace.sessions.find(
+                ({ id }) => id === root.threadId,
+              )!;
+              expect(draft.awaitingFirstPrompt).toBe(true);
+              const updatedAt = new Date(
+                Date.parse(draft.updatedAt) + 1,
+              ).toISOString();
+              await publishFixtureDirectory!({
+                ...snapshot,
+                revision: ++directory.revision,
+                workspace: {
+                  ...snapshot.workspace,
+                  sessions: snapshot.workspace.sessions.map((row) =>
+                    row.id === draft.id ? { ...row, updatedAt } : row,
+                  ),
+                },
+              });
+              await page.waitForFunction(
+                ({ threadId, updatedAt }) =>
+                  window.__ALLRICE_ACCOUNT_WORKBENCH__
+                    ?.getDirectory()
+                    ?.workspace.sessions.some(
+                      (row) =>
+                        row.id === threadId && row.updatedAt === updatedAt,
+                    ),
+                { threadId: root.threadId, updatedAt },
+              );
               warmDraftCatalog = undefined;
               resumeCatalog.resolve();
               await input.press('@');
@@ -5925,6 +6064,9 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
               ).toEqual([]);
+              await input.press('Escape');
+              await clickSidebarSession(/^产品策划$/, saved.threadId);
+              await waitForFocusedRoot(saved);
             } finally {
               release.resolve();
               warmDraftCatalog = undefined;
@@ -8273,7 +8415,18 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               await waitForFocusedRoot(root);
               await editor(root).waitFor();
             };
-            if (scenario === 'early-native-send') {
+            if (
+              scenario === 'early-native-send' ||
+              scenario === 'early-native-history'
+            ) {
+              const history =
+                scenario === 'early-native-history'
+                  ? {
+                      arrived: Promise.withResolvers<void>(),
+                      resume: Promise.withResolvers<void>(),
+                    }
+                  : undefined;
+              heldDraftHistory = history;
               const reading = Promise.withResolvers<void>();
               const ready = Promise.withResolvers<void>();
               const accepted =
@@ -8288,23 +8441,107 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   !params.has('requestId')
                 ) {
                   reading.resolve();
-                  await ready.promise;
+                  if (!history) await ready.promise;
                 }
                 await route.fallback();
               };
               await page.route(queueUrl, hold);
-              const worker = startDraftPromptRuntime(async (task) =>
-                accepted.resolve(task),
-              );
+              let executions = 0;
+              const worker = startDraftPromptRuntime(async (task) => {
+                executions++;
+                accepted.resolve(task);
+              });
               try {
-                const root = await newVisible('产品策划');
+                let root: typeof initial;
+                if (history) {
+                  await page.waitForFunction(() =>
+                    window.__a6Observed?.catalogsReady(),
+                  );
+                  await openSidebar();
+                  const elapsed = await timeIdleNewSessionClick(
+                    page,
+                    plus('产品策划'),
+                    {
+                      differentFrom: initial.nativeSessionId,
+                    },
+                  );
+                  console.info(
+                    'Native draft focused while history was held (ms)',
+                    Math.round(elapsed),
+                  );
+                  expect(explicitCreates).toHaveLength(1);
+                  root = explicitCreates[0]!;
+                  await waitForFocusedRoot(root);
+                  await waitForAccountFixture(
+                    'first native history frame',
+                    history.arrived.promise,
+                    7_000,
+                  );
+                  expect(
+                    await page.evaluate(
+                      ({ threadId, nativeSessionId }) =>
+                        window.__a6Observed?.inspectSidebar(
+                          threadId,
+                          nativeSessionId,
+                        ).openState,
+                      root,
+                    ),
+                  ).toBe('loading');
+                  expect(
+                    await page.evaluate(async (root) => {
+                      const key =
+                        'allrice:account-new:' +
+                        JSON.stringify([
+                          window.__ALLRICE_ACCOUNT_WORKBENCH__!.loginSessionId,
+                          root.personId,
+                          root.organizationId,
+                          root.workspaceId,
+                          root.employeeInstanceId,
+                          'draft-first-prompt',
+                        ]);
+                      const open = indexedDB.open('allrice-account-new', 1);
+                      const database = await new Promise<IDBDatabase>(
+                        (resolve, reject) => {
+                          open.onsuccess = () => resolve(open.result);
+                          open.onerror = () => reject(open.error);
+                        },
+                      );
+                      try {
+                        const read = database
+                          .transaction('intents')
+                          .objectStore('intents')
+                          .get(key);
+                        return await new Promise<number | undefined>(
+                          (resolve, reject) => {
+                            read.onsuccess = () => {
+                              const entries = read.result as
+                                | { id: string; viewOwners?: unknown[] }[]
+                                | undefined;
+                              resolve(
+                                entries?.find(({ id }) => id === root.threadId)
+                                  ?.viewOwners?.length,
+                              );
+                            };
+                            read.onerror = () => reject(read.error);
+                          },
+                        );
+                      } finally {
+                        database.close();
+                      }
+                    }, root),
+                  ).toBe(1);
+                } else root = await newVisible('产品策划');
                 await waitForAccountFixture(
                   'initial task queue read',
                   reading.promise,
                   7_000,
                 );
-                const message = '队列首次读取期间的原生首发';
-                await editor(root).fill(message);
+                const message = history
+                  ? '历史首帧尚未到达时输入的原始首发'
+                  : '队列首次读取期间的原生首发';
+                const input = editor(root);
+                await input.fill(message);
+                let dispatched = false;
                 const prompt = page.waitForRequest(
                   (request) =>
                     new URL(request.url()).pathname ===
@@ -8312,14 +8549,77 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     request.method() === 'POST' &&
                     request.postDataJSON()?.endpoint === 'session/prompt',
                 );
-                void prompt.catch(() => {});
-                await nativeConversation(page)
-                  .getByRole('button', { name: '发送消息', exact: true })
-                  .click();
+                void prompt.then(
+                  () => {
+                    dispatched = true;
+                  },
+                  () => {},
+                );
+                if (history) {
+                  await input.press('Enter');
+                  await page.waitForFunction(
+                    ({ threadId, nativeSessionId }) =>
+                      window.__a6Observed?.inspectSidebar(
+                        threadId,
+                        nativeSessionId,
+                      ).draft?.phase === 'sending',
+                    root,
+                  );
+                  expect(await input.textContent()).toContain(message);
+                  const rawSend = await page.evaluate(async (sessionId) => {
+                    const transport = (
+                      window as Window & {
+                        __DSH_TRANSPORT__?: {
+                          fetch(
+                            input: string,
+                            options: RequestInit,
+                          ): Promise<Response>;
+                        };
+                      }
+                    ).__DSH_TRANSPORT__;
+                    if (!transport) throw Error('Missing account transport');
+                    const response = await transport.fetch(
+                      'api/session/prompt',
+                      {
+                        method: 'POST',
+                        body: JSON.stringify({
+                          type: 'client-request',
+                          method: 'session/prompt',
+                          rpcId: crypto.randomUUID(),
+                          payload: {
+                            args: {
+                              request: {
+                                sessionId,
+                                requestId: crypto.randomUUID(),
+                                mode: 'queue',
+                                content: [
+                                  {
+                                    type: 'text',
+                                    text: '历史加载期间的直接调用',
+                                  },
+                                ],
+                              },
+                            },
+                          },
+                        }),
+                      },
+                    );
+                    return response.status;
+                  }, root.nativeSessionId);
+                  expect(rawSend).toBe(409);
+                } else {
+                  await nativeConversation(page)
+                    .getByRole('button', { name: '发送消息', exact: true })
+                    .click();
+                }
                 expect(
                   await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
                 ).toEqual([]);
                 expect(await sessionRow(root.threadId).count()).toBe(0);
+                expect(executions).toBe(0);
+                expect(dispatched).toBe(false);
+                heldDraftHistory = undefined;
+                history?.resume.resolve();
                 ready.resolve();
                 const [sent, task] = await Promise.all([
                   prompt,
@@ -8337,7 +8637,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
                 expect(task.threadId).toBe(root.threadId);
                 expect(task.requestId).toBe(request.requestId);
+                expect(executions).toBe(1);
               } finally {
+                heldDraftHistory = undefined;
+                history?.resume.resolve();
                 ready.resolve();
                 await page.unroute(queueUrl, hold);
                 await worker.close();
@@ -18327,6 +18630,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'early-native-send',
         'sends the original native draft after the initial task queue read finishes',
+      ],
+      [
+        'early-native-history',
+        'focuses a new native draft while history is held and gates its first prompt',
       ],
     ] as const) {
       it(name, { timeout: 120_000 }, runAccountFixture(scenario));

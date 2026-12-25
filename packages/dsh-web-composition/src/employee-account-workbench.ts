@@ -22,7 +22,10 @@ import type {
   DraftSnapshot,
 } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import type { ModelSelection } from '@deepseek-ai/dsh-api-remotes/client';
-import type { SessionReference } from '@deepseek-ai/dsh-api-session-controller/client';
+import type {
+  SessionBinding,
+  SessionReference,
+} from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
   EmployeeDraftHandoff,
   EmployeeDraftHandoffScope,
@@ -144,6 +147,12 @@ export interface EmployeeAccountActiveRoot {
   readonly root: AccountWorkbenchRoot;
   /** The focused view lifetime. Retiring it never cancels the native Run. */
   readonly signal: AbortSignal;
+  captureFreshDraftHistory?():
+    | {
+        readonly binding: SessionBinding;
+        current(): boolean;
+      }
+    | undefined;
 }
 
 export interface EmployeeAccountSelection {
@@ -191,6 +200,8 @@ export type AccountNativeDraftView = {
   };
   readonly hasSession: boolean;
 };
+
+type AdoptFreshDraft = (view: AbortSignal, canSend: () => boolean) => boolean;
 
 export interface EmployeeAccountWorkbenchPort {
   readonly principal: AccountWorkbenchPrincipal;
@@ -281,6 +292,11 @@ export interface EmployeeAccountWorkbenchPort {
     'createEmployee' | 'management' | 'openArchive' | 'openEmployeeSettings'
   >;
   getDirectory(): AccountWorkbenchDirectory | null;
+  selectionDiagnostics?(): {
+    directoryRevision: number;
+    navigationSequence: number;
+    hostThreadId?: string;
+  };
   subscribeDirectory(listener: () => void): () => void;
   /** Resolve via the account Host owner. Publish the authoritative directory
    * and root before returning. A cancelled client wait is not a create ACK. */
@@ -299,6 +315,10 @@ export interface EmployeeAccountWorkbenchPort {
       readonly readNativeDraftCatalog?: (
         draft: AccountNativeDraftCatalog,
       ) => AccountNativeDraftView | undefined;
+      readonly onFreshNativeDraft?: (
+        root: AccountWorkbenchRoot,
+        adopt: AdoptFreshDraft,
+      ) => void;
       readonly onBlankReuseClaimed?: (
         threadId: string,
         restoringOwnedDraft?: boolean,
@@ -406,7 +426,7 @@ export function bindEmployeeAccountWorkbench(
       if (active.aborted) return;
       const listeners = new Set<() => void>();
       let sidebarSnapshot: EmployeeSidebarSnapshot | null = null;
-      let warmComposerReveal: { order: number } | undefined;
+      let deferredSidebarHighlight: { order: number } | undefined;
       let selected: EmployeeAccountActiveRoot | null = null;
       const reauthorize = new Set<string>();
       const revokedBindings = new WeakSet<
@@ -687,7 +707,7 @@ export function bindEmployeeAccountWorkbench(
         // Defer the warm selection highlight. Directory and authority changes
         // still publish any new sidebar data before the next paint.
         const deferHighlight =
-          warmComposerReveal?.order === selectionOrder &&
+          deferredSidebarHighlight?.order === selectionOrder &&
           current &&
           native.layout.panelInfo.getSnapshot().activePanelId === null;
         if (
@@ -2190,6 +2210,7 @@ export function bindEmployeeAccountWorkbench(
         root: AccountWorkbenchRoot,
         signal: AbortSignal,
         preparedRestore: boolean,
+        freshDraft = false,
       ) {
         const id = root.target.nativeSessionId as Parameters<
           typeof native.sessions.binding
@@ -2197,19 +2218,22 @@ export function bindEmployeeAccountWorkbench(
         const measure = request?.measure;
         const binding = native.sessions.binding(id);
         if (!binding) return;
-        const scope = draftScope(root);
-        const currentInput = native.conversation.input
-          .for(binding.ctx)
-          .state.getSnapshot();
-        if (scope.unpublished && !occupiedInput(currentInput)) {
-          const restored = readDraftCheckpoint(port.loginSessionId, {
-            ...root.target,
-            ...scope,
-          });
-          if (restored) restoreAttachments(root, binding, undefined, restored);
+        if (!freshDraft) {
+          const scope = draftScope(root);
+          const currentInput = native.conversation.input
+            .for(binding.ctx)
+            .state.getSnapshot();
+          if (scope.unpublished && !occupiedInput(currentInput)) {
+            const restored = readDraftCheckpoint(port.loginSessionId, {
+              ...root.target,
+              ...scope,
+            });
+            if (restored)
+              restoreAttachments(root, binding, undefined, restored);
+          }
+          void port.blankCreationIntent?.(root);
         }
         watchNativeAuthority(root, id);
-        void port.blankCreationIntent?.(root);
         sidebarStatus.observeOutcome(root, binding, signal, publish);
         watchBlankDraft(root, binding, signal);
         let retried = false;
@@ -2230,7 +2254,7 @@ export function bindEmployeeAccountWorkbench(
           if (current.openState === 'open' && !ready) {
             keepalive.authorize(root);
             ready = true;
-            if (current.blank)
+            if (current.blank && !freshDraft)
               port.retainBlankView?.(root, signal, () => reusableBlank(root));
             measure?.('native-open');
             markAccountRootTiming(root.signal, 'historyOpen');
@@ -2240,7 +2264,7 @@ export function bindEmployeeAccountWorkbench(
           if (current.openState !== 'error' || retried) return;
           // The bounded pre-mount read already owns cold restore retries.
           if (!ready && preparedRestore) return;
-          if (!ready) port.retireBlankCreation?.(root);
+          if (!ready && !freshDraft) port.retireBlankCreation?.(root);
           retried = true;
           timer = setTimeout(() => {
             if (
@@ -2309,6 +2333,7 @@ export function bindEmployeeAccountWorkbench(
         settleStagedDraft?: (claimed: boolean) => void,
         restoredModel = false,
         persisted?: DraftInput,
+        adoptFreshDraft?: AdoptFreshDraft,
       ) {
         if (
           (source === 'plugin' || source === 'restore') &&
@@ -2410,8 +2435,48 @@ export function bindEmployeeAccountWorkbench(
           signal.removeEventListener('abort', cleared);
           controller.abort();
         };
+        let freshBinding: SessionBinding | undefined;
+        const view: EmployeeAccountActiveRoot = {
+          root,
+          signal,
+          ...(adoptFreshDraft && {
+            captureFreshDraftHistory() {
+              const binding = freshBinding;
+              if (!binding) return;
+              const order = selectionOrder;
+              return {
+                binding,
+                current: () =>
+                  order === selectionOrder &&
+                  request?.signal.aborted !== false &&
+                  !signal.aborted &&
+                  getSelected() === view &&
+                  activeRoot() === root &&
+                  native.sessions.binding(id) === binding &&
+                  native.layout.panelInfo.getSnapshot().activePanelId ===
+                    null &&
+                  port.isHostSelectionCurrent?.(root.target) === true &&
+                  port.firstPrompt?.readAuthority(root).aborted === false,
+              };
+            },
+          }),
+        };
+        if (
+          adoptFreshDraft &&
+          !adoptFreshDraft(signal, () => {
+            const history = view.captureFreshDraftHistory?.();
+            return (
+              !!history?.current() &&
+              history.binding.session.getSnapshot().openState === 'open' &&
+              taskQueue?.isReady(view) === true
+            );
+          })
+        ) {
+          clearNext();
+          return 'unavailable';
+        }
         clearSelected = clearNext;
-        selected = { root, signal };
+        selected = view;
         withdrawn = false;
         // Native retain and mount can notify synchronously inside openSession.
         // Publish only after browser navigation knows the same root.
@@ -2435,7 +2500,13 @@ export function bindEmployeeAccountWorkbench(
                 continuation?.navigation.throwIfAborted();
                 if (!current() || activeRoot() !== root)
                   throw new DOMException('Session unavailable', 'AbortError');
+                if (adoptFreshDraft)
+                  markAccountRootTiming(root.signal, 'nativeOpenStart');
                 native.uiWorkspace.openSession(id);
+                if (adoptFreshDraft) {
+                  freshBinding = native.sessions.binding(id);
+                  markAccountRootTiming(root.signal, 'nativeOpenEnd');
+                }
               });
             }
           } catch (reason) {
@@ -2456,8 +2527,12 @@ export function bindEmployeeAccountWorkbench(
           committingSelection = false;
         }
         const binding = native.sessions.binding(id);
-        const view = getSelected();
-        if (binding && current() && view?.root === root) {
+        if (
+          !adoptFreshDraft &&
+          binding &&
+          current() &&
+          getSelected() === view
+        ) {
           const handoff = port.hasDraftHandoff?.(draftScope(root))
             ? port.consumeDraftHandoff?.(
                 draftScope(root),
@@ -2523,7 +2598,7 @@ export function bindEmployeeAccountWorkbench(
           restoreAttachments(root, binding, undefined, persisted);
         }
         publish();
-        observeNativeOpen(root, signal, preparedRestore);
+        observeNativeOpen(root, signal, preparedRestore, !!adoptFreshDraft);
         return 'committed';
       }
 
@@ -2766,6 +2841,8 @@ export function bindEmployeeAccountWorkbench(
         let restoringOwnedDraft = false;
         let confirmingSchedule = false;
         let confirmedWarmDraft = false;
+        let freshDraft:
+          { root: AccountWorkbenchRoot; adopt: AdoptFreshDraft } | undefined;
         const canReuseBlank = (root: AccountWorkbenchRoot) =>
           reusableBlank(root, selection.threadId === root.target.threadId);
 
@@ -3041,7 +3118,53 @@ export function bindEmployeeAccountWorkbench(
           markAccountRootTiming(root.signal, 'nativeSessionSeen');
           const binding = native.sessions.binding(id);
           if (binding && revokedBindings.has(binding)) return 'pending';
+          const fresh =
+            freshDraft?.root === root && confirmedWarmDraft && !preparation
+              ? freshDraft
+              : undefined;
+          if (fresh && !member) return 'pending';
+          const state = fresh && binding?.session.getSnapshot();
+          const scope = fresh && draftScope(root);
+          // A freshly allocated UUID with its empty intent durably owned
+          // can use the DSH blank Composer before its first history frame.
+          const adoptFreshDraft =
+            fresh &&
+            scope?.unpublished &&
+            draftScopeCurrent(scope) &&
+            eligibleBlank(root) &&
+            port.isHostSelectionCurrent?.(root.target) === true &&
+            port.firstPrompt?.readAuthority(root).aborted === false &&
+            !port.firstPrompt.read(root) &&
+            (!state ||
+              (state.blank &&
+                !state.removed &&
+                !state.running &&
+                !state.promptAttempted &&
+                state.openState !== 'error')) &&
+            (!binding ||
+              !occupiedInput(
+                native.conversation.input.for(binding.ctx).state.getSnapshot(),
+              )) &&
+            !port.hasDraftHandoff?.(scope) &&
+            !parkedAttachments.has(parkedDraftKey(scope)) &&
+            !legacySelections.has(root.signal) &&
+            !readScopedNativeDraft(id) &&
+            !readDraftCheckpoint(port.loginSessionId, {
+              ...root.target,
+              ...scope,
+            }) &&
+            !readDraftMigration(port.loginSessionId, {
+              ...root.target,
+              ...scope,
+            }) &&
+            !accountDraftSubmission(port.loginSessionId, {
+              ...root.target,
+              ...scope,
+            }).read()
+              ? fresh.adopt
+              : undefined;
           const prepareNow =
+            !adoptFreshDraft &&
             (preparingNew ||
               root === startupRoot ||
               port.hasDraftHandoff?.(draftScope(root))) &&
@@ -3071,33 +3194,42 @@ export function bindEmployeeAccountWorkbench(
           }
           committing = true;
           const composerReveal = confirmedWarmDraft ? { order } : undefined;
-          if (composerReveal) warmComposerReveal = composerReveal;
+          if (composerReveal) deferredSidebarHighlight = composerReveal;
           try {
             const draft: { ready?: Promise<void> } = {};
-            const outcome = commit(
-              root,
-              id,
-              source,
-              currentIntent,
-              deferNavigation,
-              root === startupRoot,
-              authorized,
-              restoreAddress,
-              navigation && featureOpening
-                ? { navigation, accept: featureOpening.continueWith }
-                : undefined,
-              options.keepMobileSidebarOpen,
-              (ready) => {
-                draft.ready = ready;
-              },
-              (claimed) => {
-                if (!preparation) return;
-                if (!claimed) preparation.rollbackDraft?.();
-                preparation.rollbackDraft = undefined;
-              },
-              preparation?.restoredModel,
-              preparation?.persistedDraft,
-            );
+            const openNative = () =>
+              commit(
+                root,
+                id,
+                source,
+                currentIntent,
+                deferNavigation,
+                root === startupRoot,
+                authorized,
+                restoreAddress,
+                navigation && featureOpening
+                  ? { navigation, accept: featureOpening.continueWith }
+                  : undefined,
+                options.keepMobileSidebarOpen,
+                (ready) => {
+                  draft.ready = ready;
+                },
+                (claimed) => {
+                  if (!preparation) return;
+                  if (!claimed) preparation.rollbackDraft?.();
+                  preparation.rollbackDraft = undefined;
+                },
+                preparation?.restoredModel,
+                preparation?.persistedDraft,
+                adoptFreshDraft,
+              );
+            const outcome = adoptFreshDraft
+              ? flushSync(() => {
+                  markAccountRootTiming(root.signal, 'flushStart');
+                  return openNative();
+                })
+              : openNative();
+            if (adoptFreshDraft) markAccountRootTiming(root.signal, 'flushEnd');
             // Consume the grant even if the native catalog went back to pending.
             refreshed = false;
             if (outcome === 'recheck' && admission && !rechecking) {
@@ -3184,6 +3316,10 @@ export function bindEmployeeAccountWorkbench(
               };
               if (draft.ready) void draft.ready.then(finishOpening);
               else finishOpening();
+              if (adoptFreshDraft) {
+                focusWarmComposer?.();
+                focusWarmComposer = undefined;
+              }
             }
             return outcome;
           } finally {
@@ -3192,8 +3328,8 @@ export function bindEmployeeAccountWorkbench(
             if (composerReveal)
               queueMicrotask(() => {
                 requestAnimationFrame(() => {
-                  if (warmComposerReveal !== composerReveal) return;
-                  warmComposerReveal = undefined;
+                  if (deferredSidebarHighlight !== composerReveal) return;
+                  deferredSidebarHighlight = undefined;
                   if (!active.aborted) publish();
                 });
               });
@@ -3634,6 +3770,13 @@ export function bindEmployeeAccountWorkbench(
                   },
                   blankReuseReady: () => scheduleReady,
                   waitForBlankReuse,
+                  ...(source === 'user' &&
+                    !options.restoreOnly &&
+                    !admission && {
+                      onFreshNativeDraft(root, adopt) {
+                        freshDraft = { root, adopt };
+                      },
+                    }),
                   readNativeDraftCatalog(draft) {
                     const { sessionId } = draft.session;
                     const workspaces = native.workspaces.list.getSnapshot();
@@ -3859,8 +4002,8 @@ export function bindEmployeeAccountWorkbench(
       });
       const offPanel = native.layout.panelInfo.subscribe(() => {
         const panelId = native.layout.panelInfo.getSnapshot().activePanelId;
-        if (warmComposerReveal && panelId !== null) {
-          warmComposerReveal = undefined;
+        if (deferredSidebarHighlight && panelId !== null) {
+          deferredSidebarHighlight = undefined;
           publish();
         }
         if (
@@ -3983,8 +4126,6 @@ export function bindEmployeeAccountWorkbench(
               employeeName,
               {
                 loginSessionId,
-                isRevealingWarmComposer: () =>
-                  warmComposerReveal?.order === selectionOrder,
                 catalogScope({ workspaceId, employeeInstanceId }, signal) {
                   const { organizationId, personId } = port.principal;
                   const workspace = port.getDirectory()?.workspace;
