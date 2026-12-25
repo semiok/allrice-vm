@@ -2019,8 +2019,8 @@ export function createDEntryNativeGateway({
                   proof.owner &&
                   singleFrame
                 ) {
-                  const opening = item ?? JSON.parse(singleFrame);
-                  const snapshot = opening.type === 'item' && opening.value;
+                  const opening = item ?? streamFrames?.[0];
+                  const snapshot = opening?.type === 'item' && opening.value;
                   const source =
                     snapshot?.type === 'snapshot' &&
                     proof.sources.find(

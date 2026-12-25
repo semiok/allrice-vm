@@ -99,7 +99,7 @@ export async function GET(
       }
     });
     if (deferred) return new Response(null, { headers: administrationHeaders });
-    let response: Response | undefined;
+    let publishedResponse: Response | undefined;
     await publishThreadTrajectory(
       context,
       id,
@@ -107,7 +107,7 @@ export async function GET(
       portalExpiry,
       signal,
       () => {
-        response = new Response(body, {
+      publishedResponse = new Response(body, {
           headers: {
             ...administrationHeaders,
             'Content-Type': 'application/json; charset=utf-8',
@@ -115,8 +115,8 @@ export async function GET(
         });
       },
     );
-    if (!response) throw Error('Diagnostic publication declined');
-    return response;
+    if (!publishedResponse) throw Error('Diagnostic publication declined');
+    return publishedResponse;
   } catch (error) {
     return administrationError(error);
   }

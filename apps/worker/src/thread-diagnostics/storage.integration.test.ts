@@ -27,8 +27,14 @@ suite('stopped journal physical lease', () => {
       nativeSessionId: 'session-' + randomUUID(),
       cwd: '/work/employees/' + randomUUID(),
     };
-    const released = Promise.withResolvers<void>();
-    const entered = Promise.withResolvers<void>();
+    let release!: () => void;
+    let enter!: () => void;
+    const released = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const entered = new Promise<void>((resolve) => {
+      enter = resolve;
+    });
     let leasePid: number | undefined;
     let read:
       | ReturnType<ReturnType<typeof createStoppedThreadJournalReader>>
@@ -42,14 +48,16 @@ suite('stopped journal physical lease', () => {
         {
           async inspectWorkDiskObject(_disk, { assertStopped }) {
             await assertStopped();
-            entered.resolve();
-            await released.promise;
+            enter();
+            await released;
             await assertStopped();
             return Buffer.from('native fixture bytes');
           },
         },
         async (_id, tx, owner) => {
-          const [row] = await tx!<
+          if (!tx || !owner)
+            throw Error('Expected the existing physical lease transaction');
+          const [row] = await tx<
             { pid: number }[]
           >`select pg_backend_pid() as pid
             from person_virtual_machines
@@ -65,11 +73,13 @@ suite('stopped journal physical lease', () => {
         AbortSignal.timeout(8_000),
       );
       await Promise.race([
-        entered.promise,
+        entered,
         read.then(() => {
           throw Error('Read ended before mount');
         }),
       ]);
+      if (leasePid === undefined)
+        throw Error('Missing physical lease connection');
       const [activity] =
         await fixture.db`select state, xact_start from pg_stat_activity where pid=${leasePid}`;
       expect(activity).toMatchObject({ state: 'idle', xact_start: null });
@@ -79,7 +89,7 @@ suite('stopped journal physical lease', () => {
         store.withLease(pin.personId, options, startup),
       ).rejects.toMatchObject({ code: 'LEASE_CONFLICT' });
       expect(startup).not.toHaveBeenCalled();
-      released.resolve();
+      release();
       expect(await read).toMatchObject({ compressed: true });
       const [after] =
         await fixture.db`select phase, lease_owner from person_virtual_machines where vm_id=${pin.vmId}`;
@@ -87,7 +97,7 @@ suite('stopped journal physical lease', () => {
       await store.withLease(pin.personId, options, startup);
       expect(startup).toHaveBeenCalledOnce();
     } finally {
-      released.resolve();
+      release();
       await Promise.allSettled([read]);
       await fixture.close();
     }
