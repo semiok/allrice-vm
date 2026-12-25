@@ -438,7 +438,7 @@ export async function publishCurrentDEntryLogins<T = undefined>(
   signal: AbortSignal,
   enqueue: (current: ReadonlySet<string>, check: () => void, proof?: T) => void,
   pin?: (
-    tx: import('postgres').TransactionSql,
+    tx: TransactionSql,
     current: ReadonlySet<string>,
   ) => Promise<T>,
 ) {
@@ -476,7 +476,7 @@ export function publishDEntrySidebarFrames(
     check: () => void,
   ) => void,
 ) {
-  return publishCurrentDEntryLogins(
+  return publishCurrentDEntryLogins<ReadonlySet<number>>(
     frames,
     signal,
     (current, check, allowed) => {
