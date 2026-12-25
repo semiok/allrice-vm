@@ -181,6 +181,7 @@ type DEntryHttpProblem = {
   status: number;
   code:
     | 'AUTHENTICATION_REQUIRED'
+    | 'AUTHORIZATION_DENIED'
     | typeof accountDisabledCode
     | 'RESOURCE_NOT_FOUND'
     | typeof dEntrySavedThreadUnavailable

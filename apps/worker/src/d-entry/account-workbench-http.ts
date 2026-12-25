@@ -2941,9 +2941,10 @@ export function createDEntryAccountWorkbenchHandlers(
             // native connection to its existing owner.
             if (status === 401 || status === 403 || status === 404) {
               const failure =
-                status === 404 &&
-                !(error instanceof DEntryAccountBrowserRevoked) &&
-                !(error instanceof DEntryAccountDirectoryDenied)
+                status === 401 ||
+                (status === 404 &&
+                  !(error instanceof DEntryAccountBrowserRevoked) &&
+                  !(error instanceof DEntryAccountDirectoryDenied))
                   ? await admission!
                       .explainAuthorityDenial(checking, { portalExpiresAt })
                       .catch((cause: unknown) => cause)

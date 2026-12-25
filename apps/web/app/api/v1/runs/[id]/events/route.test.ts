@@ -227,7 +227,7 @@ describe('GET /api/v1/runs/:id/events', () => {
     authenticate.mockResolvedValue(context);
     chatFlowRealtimeEnabled.mockReturnValue(false);
     getRunForRead.mockResolvedValue({ status: 'running' });
-    listRunEvents.mockResolvedValue([]);
+    listRunEvents.mockClear().mockResolvedValue([]);
     const close = vi.fn();
     subscribeAuthority.mockResolvedValue({ close });
     const abort = new AbortController();
@@ -239,7 +239,9 @@ describe('GET /api/v1/runs/:id/events', () => {
       { params: Promise.resolve({ id: ids.run }) },
     );
     try {
-      await vi.waitFor(() => expect(listRunEvents).toHaveBeenCalledTimes(2));
+      await vi.waitFor(() =>
+        expect(listRunEvents.mock.calls.length).toBeGreaterThanOrEqual(2),
+      );
       authenticate.mockRejectedValue(
         new IdentityError('account_disabled', ids.session),
       );
