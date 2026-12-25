@@ -1,8 +1,8 @@
 const hidden = '[已脱敏]';
 const secretField =
-  /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|systemprompt|systeminstruction|instructions|headers|env)/i;
+  /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|databaseurl|connectionstring|dsn|systemprompt|systeminstruction|instructions|headers|env)/i;
 const labels =
-  'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:x[-_ ]?)?api[-_ ]?key|(?:access|refresh|oauth|id|session)[-_ ]?token|token|client[-_ ]?secret|password|passphrase|private[-_ ]?key|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
+  'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:[a-z0-9]+[-_ ])?api[-_ ]?key|(?:access|refresh|oauth|id|session|bearer)[-_ ]?token|token|(?:[a-z0-9]+[-_ ])?secret(?:[-_ ]?key)?|database[-_ ]?url|connection[-_ ]?string|dsn|password|passphrase|private[-_ ]?key|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
 const labeledValue = new RegExp(
   `["']?(?:${labels})["']?[ \\t]*[:=][ \\t]*(?:"(?:[^"\\\\]|\\\\.)*"|'(?:[^'\\\\]|\\\\.)*'|[^\\r\\n,}]+)`,
   'giu',
@@ -28,12 +28,12 @@ export function redactTrajectoryText(
     )
     .replace(labeledValue, hidden)
     .replace(/\b(?:Bearer|Basic)\s+[^\s,;"'<>]+/gi, hidden)
-    .replace(/https?:\/\/[^\s<>"']+/gi, (value) => {
+    .replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s<>"']+/gi, (value) => {
       try {
         const url = new URL(value);
         if (!(url.username || url.password || url.search || url.hash))
           return value;
-        return url.origin + '/' + hidden;
+        return url.origin === 'null' ? hidden : url.origin + '/' + hidden;
       } catch {
         return hidden;
       }

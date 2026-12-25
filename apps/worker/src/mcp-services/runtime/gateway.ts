@@ -300,6 +300,7 @@ export function createAccountMcpGateway(options: {
     const admission = createMcpRuntimeAdmission(db(), config);
     let registration: { id: string; scope: McpServiceAppScope } | undefined;
     let mayHaveDispatched = false;
+    let writeOutcome: 'succeeded' | 'rejected' | 'unknown' | undefined;
     let diagnosticKey: string | undefined;
     const diagnose = (code: string, unknown = false) => {
       const origin = request.origin?.binding;
@@ -604,8 +605,10 @@ export function createAccountMcpGateway(options: {
       );
       if (dispatch?.claimed === false) {
         const { receipt } = dispatch;
-        if (receipt.outcome === 'unknown')
+        if (receipt.outcome === 'unknown') {
+          diagnose('TOOL_OUTCOME_UNKNOWN', true);
           return await publish(pendingReceipt(receipt.id, appKey));
+        }
         if (receipt.outcome === 'dispatching')
           return await publish(
             textResult(
@@ -683,18 +686,16 @@ export function createAccountMcpGateway(options: {
             'succeeded',
             reference,
           );
+          writeOutcome = 'succeeded';
         }
       } catch (error) {
         const refused =
           !mayHaveDispatched || error instanceof McpProviderNotAccepted;
-        if (writing)
-          await settleMcpRuntimeOperation(
-            db(),
-            ledger,
-            id,
-            refused ? 'rejected' : 'unknown',
-            null,
-          );
+        if (writing) {
+          const outcome = refused ? 'rejected' : 'unknown';
+          await settleMcpRuntimeOperation(db(), ledger, id, outcome, null);
+          writeOutcome = outcome;
+        }
         diagnose(
           writing && !refused
             ? 'TOOL_OUTCOME_UNKNOWN'
@@ -756,18 +757,25 @@ export function createAccountMcpGateway(options: {
           'rejected',
           null,
         ).catch(() => {});
-      if (signal.aborted || response.headersSent || response.destroyed)
+      const unknown =
+        writeOutcome === 'unknown' ||
+        Boolean(
+          registration && mayHaveDispatched && writeOutcome === undefined,
+        );
+      if (signal.aborted || response.headersSent || response.destroyed) {
+        if (unknown) diagnose('TOOL_OUTCOME_UNKNOWN', true);
         throw error;
+      }
       const { code, status } = mcpServiceProblem(error);
       diagnose(
-        registration && mayHaveDispatched
+        unknown
           ? 'TOOL_OUTCOME_UNKNOWN'
           : error instanceof EgressError || status === 401 || status === 403
             ? 'MCP_GRANT_REQUIRED'
             : code === 'MCP_PROVIDER_UNAVAILABLE'
               ? 'MCP_PROVIDER_REJECTED'
               : 'MCP_CALL_FAILED',
-        Boolean(registration && mayHaveDispatched),
+        unknown,
       );
       // Do not reflect RPC input, provider responses, token or PG diagnostics.
       if (status >= 500 && code !== 'MCP_PROVIDER_UNAVAILABLE')

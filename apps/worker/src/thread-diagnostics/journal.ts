@@ -99,7 +99,15 @@ export function projectThreadJournal(
   const withhold = promptBytes > 512_000 || prompts.size > 128;
   const privateText = withhold
     ? []
-    : [...prompts].sort((a, b) => b.length - a.length);
+    : [
+        ...new Set(
+          [...prompts].flatMap((text) => [
+            text,
+            JSON.stringify(text).slice(1, -1),
+            text.replace(/\s+/g, ' ').trim(),
+          ]),
+        ),
+      ].sort((a, b) => b.length - a.length);
   const redact = (text: string) =>
     withhold ? '[已脱敏]' : redactTrajectoryText(text, privateText);
   const summary = (data: unknown) =>
@@ -114,6 +122,7 @@ export function projectThreadJournal(
   const result: Event[] = [];
   const toolCalls = new Map<string, number>();
   let turnStart: number | undefined;
+  let requestedAt: number | undefined;
   for (const event of events.slice(start, end)) {
     const data = fields(event.data);
     const at = timestamp(event.time);
@@ -134,6 +143,7 @@ export function projectThreadJournal(
     switch (event.type) {
       case 'turn/start':
         turnStart = event.time;
+        requestedAt = undefined;
         push('model', 'turn/start');
         break;
       case 'turn/end':
@@ -161,6 +171,10 @@ export function projectThreadJournal(
           const text = textBlocks(event.data).join('\n');
           if (text) push('input', 'user/message', { text: redact(text) });
         }
+        break;
+      case 'request/header':
+        requestedAt = event.time;
+        push('model', 'request/header');
         break;
       case 'assistant/message':
       case 'assistant/attempt': {
@@ -197,12 +211,12 @@ export function projectThreadJournal(
         if (firstText !== undefined)
           push('model', 'assistant/first-text', {
             at: timestamp(firstText),
-            durationMs: milliseconds(began, firstText),
+            durationMs: milliseconds(requestedAt ?? began, firstText),
           });
         const text = textBlocks(data.message).join('\n');
         push('model', event.type, {
           text: text ? redact(text) : failure,
-          durationMs: milliseconds(began, finish ?? event.time),
+          durationMs: milliseconds(requestedAt ?? began, finish ?? event.time),
           code,
         });
         break;

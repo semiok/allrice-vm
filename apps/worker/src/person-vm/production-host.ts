@@ -1,8 +1,8 @@
 import {
   createThreadTrajectorySource,
   type ThreadTrajectoryDiskReader,
-  type ThreadTrajectorySourcePort,
 } from '../thread-diagnostics/source.js';
+import type { ThreadTrajectorySourcePort } from '../thread-diagnostics/http.js';
 import {
   recordThreadDiagnostic,
   threadDiagnosticScope,
@@ -2239,18 +2239,14 @@ export function createProductionPersonVmHost(input: {
           assertNoCommittedWake,
         });
       }
-      const diagnosticDisk = providers.disk as typeof providers.disk &
-        Partial<ThreadTrajectoryDiskReader>;
+      const diagnosticStorage = providers as typeof providers & {
+        storage?: { maintenance: ThreadTrajectoryDiskReader };
+      };
       return Object.freeze({
         ...(accountControl && {
           threadTrajectory: createThreadTrajectorySource(
             accountControl.readThreadTrajectory,
-            typeof diagnosticDisk.inspectWorkDiskObject === 'function'
-              ? {
-                  inspectWorkDiskObject:
-                    diagnosticDisk.inspectWorkDiskObject.bind(diagnosticDisk),
-                }
-              : undefined,
+            diagnosticStorage.storage?.maintenance,
           ),
         }),
         ...(accountWorkbench && {

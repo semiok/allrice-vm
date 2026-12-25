@@ -15,6 +15,7 @@ const events: Record<string, string> = {
   'user/message': '用户提问',
   'turn/start': '模型回合开始',
   'turn/end': '模型回合结束',
+  'request/header': '模型请求',
   'assistant/first-text': '首字',
   'assistant/message': '助手回复',
   'assistant/attempt': '模型尝试',

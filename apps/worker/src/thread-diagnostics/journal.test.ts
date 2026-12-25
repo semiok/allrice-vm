@@ -127,6 +127,9 @@ it('redacts credentials and system text across user, assistant and tool content'
     ),
   ).not.toContain(secret);
   expect(
+    redactTrajectoryText('postgresql://reader:' + secret + '@db/allrice', []),
+  ).not.toContain(secret);
+  expect(
     redactTrajectoryText('https://example.test/?client%5Fsecret=' + secret, []),
   ).not.toContain(secret);
   expect(

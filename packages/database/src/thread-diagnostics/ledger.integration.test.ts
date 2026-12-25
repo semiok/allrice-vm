@@ -20,6 +20,7 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
   let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
   let admin: NonNullable<Awaited<ReturnType<typeof authenticateSession>>>;
   let member: typeof admin;
+  let workspaceId: string;
   const sample: Row = {
     id: 'a'.repeat(64),
     organization_id: null,
@@ -51,6 +52,7 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
         displayName: name,
         role: 'member',
       });
+      if (name === 'admin') workspaceId = result.workspaceId;
       return (await authenticateSession(
         (await createSession(result.user.id)).token,
       ))!;
@@ -128,7 +130,7 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
     const inScope = {
       ...sample,
       organization_id: admin.organizationId,
-      workspace_id: admin.workspaceId,
+      workspace_id: workspaceId,
       person_id: admin.actor.id,
       thread_id: thread,
       code: 'PROVIDER_FAILED',

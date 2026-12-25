@@ -10,9 +10,20 @@ import {
   DataAccessError,
   requireCurrentPlatformAdmin,
 } from '@allrice/database';
-import { readThreadDiagnosticTarget } from '@allrice/database/thread-diagnostics';
-import { dEntryBearer } from '../d-entry/http.js';
-import type { ThreadTrajectorySourcePort } from './source.js';
+import {
+  readThreadDiagnosticTarget,
+  type ThreadDiagnosticTarget,
+} from '@allrice/database/thread-diagnostics';
+
+export interface ThreadTrajectorySourcePort {
+  read(
+    target: ThreadDiagnosticTarget,
+    signal: AbortSignal,
+  ): Promise<{
+    events: ThreadTrajectory['events'];
+    journal: 'available' | 'partial';
+  } | null>;
+}
 
 export function createThreadTrajectoryHttp(
   source: () => Promise<ThreadTrajectorySourcePort | undefined>,
@@ -54,7 +65,10 @@ export function createThreadTrajectoryHttp(
       const id = ThreadDiagnosticId.parse(
         req.headers['x-allrice-thread-diagnostic'],
       );
-      const token = dEntryBearer(req);
+      const bearer = req.headers.authorization;
+      if (!bearer || !/^Bearer [A-Za-z0-9_-]{16,4096}$/.test(bearer))
+        throw new DataAccessError('authentication_required');
+      const token = bearer.slice(7);
       const login =
         (await authenticatePlatformSession(token, signal)) ??
         (await authenticateSession(token));

@@ -6,6 +6,7 @@ import {
   authenticateSession,
   createSession,
   ensureBootstrapPortalPrincipal,
+  revokeSession,
 } from '@allrice/database';
 import { GET as statistics } from '../api/v1/admin/thread-diagnostics/route';
 import { GET as trajectory } from '../api/v1/admin/thread-diagnostics/[id]/route';
@@ -38,9 +39,36 @@ suite(
       });
       vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
       const service = new AbortController();
-      const serveTrajectory = createThreadTrajectoryHttp(async () => {
-        throw Error('A pre-session issue cannot open a journal');
-      }, service.signal);
+      let entered!: () => void;
+      let release!: () => void;
+      const reading = new Promise<void>((resolve) => {
+        entered = resolve;
+      });
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const serveTrajectory = createThreadTrajectoryHttp(
+        async () => ({
+          async read() {
+            entered();
+            await gate;
+            return {
+              journal: 'available',
+              events: [
+                {
+                  lane: 'input',
+                  kind: 'user/message',
+                  at: null,
+                  durationMs: null,
+                  code: null,
+                  text: 'retained diagnostic user input',
+                },
+              ],
+            };
+          },
+        }),
+        service.signal,
+      );
       const worker = createServer(async (req, res) => {
         if (!(await serveTrajectory(req, res, false))) res.writeHead(404).end();
       });
@@ -205,7 +233,40 @@ suite(
           expect(await denied.text()).not.toContain('SESSION_PROOF_EXPIRED');
           await page.close();
         }
+        const bound = 'c'.repeat(64);
+        await fixture.db`
+          insert into allrice_thread_diagnostics(
+            id, organization_id, workspace_id, person_id, thread_id,
+            source, occurred_at, category, status, code
+          ) values (
+            ${bound}, ${org.id}, ${admin.workspaceId}, ${admin.user.id}, gen_random_uuid(),
+            'model','2026-12-25T01:00:00Z','external','failed','PROVIDER_FAILED'
+          )`;
+        store.token = login.token;
+        const response = fetch(
+          origin + '/api/v1/admin/thread-diagnostics/' + bound,
+          {
+            headers: { cookie: 'fixture_session=' + login.token },
+          },
+        );
+        await Promise.race([
+          reading,
+          new Promise((_, reject) =>
+            setTimeout(
+              () => reject(Error('Worker read did not start')),
+              8_000,
+            ).unref(),
+          ),
+        ]);
+        await revokeSession(login.token);
+        release();
+        const revoked = await response;
+        expect(revoked.status).toBe(403);
+        expect(await revoked.text()).not.toContain(
+          'retained diagnostic user input',
+        );
       } finally {
+        release();
         service.abort();
         await browser?.close();
         for (const listener of [server, worker])

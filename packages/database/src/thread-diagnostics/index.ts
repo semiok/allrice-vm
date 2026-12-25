@@ -63,12 +63,12 @@ export async function listThreadDiagnostics(
       where ${period}
         ${input.organizationId ? db`and d.organization_id = ${input.organizationId}` : db``}
         ${input.category ? db`and d.category = ${input.category}` : db``}
-        ${input.status ? db`and d.status = ${input.status}` : db``}
       order by d.organization_id, d.workspace_id, d.person_id,
         d.thread_id, case when d.thread_id is null then d.id end,
         d.occurred_at desc, d.id desc
     ), counted as (
       select *, count(*) over ()::int as count from latest
+      ${input.status ? db`where status = ${input.status}` : db``}
     )
     select d.id, d.occurred_at as at, d.organization_id as "organizationId",
       o.name as "organizationName", d.thread_id as "threadId",

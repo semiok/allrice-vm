@@ -9,7 +9,6 @@ import {
 import type { PersonDisk } from '@allrice/person-vm';
 import {
   readThreadJournalPin,
-  type ThreadDiagnosticTarget,
   type ThreadJournalPin,
 } from '@allrice/database/thread-diagnostics';
 import { currentDshNativeLaunch } from '../harness/dsh-native-artifact.js';
@@ -31,12 +30,7 @@ export interface ThreadTrajectoryDiskReader {
   ): Promise<Buffer>;
 }
 
-export interface ThreadTrajectorySourcePort {
-  read(
-    target: ThreadDiagnosticTarget,
-    signal: AbortSignal,
-  ): Promise<ThreadJournalProjection | null>;
-}
+import type { ThreadTrajectorySourcePort } from './http.js';
 
 type ReadHot = (
   pin: ThreadJournalPin,
