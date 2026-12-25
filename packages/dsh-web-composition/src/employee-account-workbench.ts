@@ -94,10 +94,7 @@ import {
   type EmployeeSessionMuxBudget,
 } from './employee-session-keepalive';
 import { bindEmployeeSessionDisplay } from './employee-session-display';
-import {
-  sessionHistoryDenied,
-  waitForSidebarRead,
-} from './employee-sidebar-history';
+import { sessionHistoryDenied } from './employee-sidebar-history';
 import {
   beginAccountViewTiming,
   markAccountRootTiming,
@@ -409,15 +406,25 @@ declare module '@deepseek-ai/cordis' {
   }
 }
 
-async function waitForStartupHistory(
+export async function waitForStartupHistory(
+  sessions: Pick<Context['sessions'], 'binding' | 'retainInfo'>,
+  id: SessionReference['sessionId'],
   binding: SessionBinding,
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  let off: (() => void) | undefined;
+  const retained = sessions.retainInfo(id);
+  const cleanup: (() => void)[] = [];
   try {
-    const ready = new Promise<SessionBinding>((resolve) => {
+    return await new Promise<SessionBinding | undefined>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
       const update = () => {
+        if (signal.aborted) return abort();
+        if (
+          sessions.binding(id) !== binding ||
+          !retained.getSnapshot().retainedBy.mainView
+        )
+          return resolve(undefined);
         const state = binding.session.getSnapshot();
         if (
           state.removed ||
@@ -426,12 +433,14 @@ async function waitForStartupHistory(
         )
           resolve(binding);
       };
-      off = binding.session.subscribe(update);
+      cleanup.push(binding.session.subscribe(update));
+      cleanup.push(retained.subscribe(update));
+      signal.addEventListener('abort', abort, { once: true });
+      cleanup.push(() => signal.removeEventListener('abort', abort));
       update();
     });
-    return await waitForSidebarRead(ready, signal);
   } finally {
-    off?.();
+    for (const off of cleanup) off();
   }
 }
 
@@ -3019,23 +3028,35 @@ export function bindEmployeeAccountWorkbench(
                 attempt === 0 && currentStartup(root)
                   ? native.sessions.binding(id)
                   : undefined;
-              const startupState = startupBinding?.session.getSnapshot();
+              const startupRetention = startupBinding
+                ? native.sessions.retainInfo(id).getSnapshot()
+                : undefined;
+              const startupState = startupRetention?.connectionCount
+                ? startupBinding?.session.getSnapshot()
+                : undefined;
               if (startupState?.openState === 'error' && startupState.openError)
                 throw startupState.openError;
               markAccountRootTiming(root.signal, 'retainStart');
-              let binding: SessionBinding;
-              if (
-                startupBinding &&
-                (native.sessions.retainInfo(id).getSnapshot().retainedBy
-                  .mainView ?? 0) > 0
-              ) {
+              let binding: SessionBinding | undefined;
+              if (startupBinding && startupRetention?.retainedBy.mainView) {
                 // Stock retain publishes the catalog before calling open.
                 // Let that reference own the first read and share its result.
                 binding = await waitForStartupHistory(
+                  native.sessions,
+                  id,
                   startupBinding,
                   preparing,
                 );
-              } else {
+              }
+              preparing.throwIfAborted();
+              if (!binding && stopped) throw expired;
+              const waitedState = binding?.session.getSnapshot();
+              if (
+                !binding ||
+                native.sessions.binding(id) !== binding ||
+                (!waitedState?.removed && waitedState?.openState !== 'error')
+              ) {
+                // Keep the history connected until the workbench commits it.
                 reference = native.sessions.retain(id, {
                   source: 'allriceAccountOpening',
                   signal: preparing,
