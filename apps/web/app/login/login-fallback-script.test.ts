@@ -180,7 +180,7 @@ async function runFallbackSubmit(params: {
     document: {
       scripts: [],
       querySelector(sel: string) {
-        if (sel === 'form[data-allrice-login-form]') return form;
+        if (sel === '[data-allrice-login-form]') return form;
         return null;
       },
     },

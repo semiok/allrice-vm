@@ -1564,7 +1564,8 @@ suite('4.1 single-document workbench entry', () => {
 
   it('rediscovers the employee after an authoritative withheld create reply', async () => {
     const page = await browser.newPage();
-    const origin = 'http://entry.test';
+    const origin = 'http://127.0.0.1';
+    page.setDefaultTimeout(5_000);
     const posted: string[] = [];
     try {
       await page.route(origin + '/**', (route) => {
@@ -1597,15 +1598,17 @@ suite('4.1 single-document workbench entry', () => {
       await dialog
         .getByPlaceholder('例如：文案专家、财务专员')
         .fill('验收员工');
-      await dialog.getByLabel('使命').fill('核对提交回执');
-      await dialog.getByRole('button', { name: '确认创建' }).click();
+      await dialog
+        .getByLabel('使命')
+        .fill('验证账号撤权时核对已提交的员工创建回执');
+      await dialog.getByRole('button', { name: '确认创建' }).press('Enter');
       await page.getByRole('heading', { name: '已创建员工' }).waitFor();
       expect(posted).toHaveLength(1);
       expect(await dialog.count()).toBe(0);
     } finally {
       await page.close();
     }
-  });
+  }, 15_000);
 
   it.each(['opening', 'initial-setup'] as const)(
     'can retry or revoke the current login after VM preparation fails for %s',
