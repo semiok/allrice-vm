@@ -743,6 +743,16 @@
 }
 
 @media (max-width: 600px) {
+  .tabs.tabs {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+  }
+
+  .tabs.tabs > :global([data-slot='workbench-tabs-trigger']) {
+    flex: none;
+    padding-inline: var(--ar-space-1);
+  }
+
   .back {
     padding-inline: var(--ar-space-4);
   }

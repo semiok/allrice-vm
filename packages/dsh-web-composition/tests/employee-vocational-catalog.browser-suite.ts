@@ -30,6 +30,10 @@ import {
 import { createBrowserArtifacts } from './browser-artifacts';
 import { startInstalledProfile } from './installed-profile';
 import { routeManagedAccountEntry } from './managed-account-boot.fixture';
+import {
+  exerciseVocationalMcp,
+  installVocationalMcpFixture,
+} from './fixtures/vocational-mcp-browser';
 
 const uuid = (sequence: number) =>
   'd3020000-0000-4000-8000-' + String(sequence).padStart(12, '0');
@@ -555,12 +559,75 @@ export function registerVocationalCatalogTests() {
                   },
                 ],
               };
-              const directory = {
+              let directory = {
                 workspace,
                 roots: [{ target, signal: lifetime.signal }],
               } as NonNullable<
                 ReturnType<Window['__a6Admission']['getDirectory']>
               >;
+              window.addEventListener(
+                'fixture-vocational-directory-update',
+                (event) => {
+                  const change = (
+                    event as CustomEvent<{
+                      writable?: boolean;
+                      extraThread?: boolean;
+                      hired?: {
+                        employeeInstanceId: string;
+                        displayName: string;
+                      };
+                      removedEmployeeId?: string;
+                    }>
+                  ).detail;
+                  const workspace = directory.workspace!;
+                  const extraId = 'd3020000-0000-4000-8000-000000000010';
+                  const sessions =
+                    change.extraThread === true
+                      ? [
+                          ...workspace.sessions,
+                          {
+                            ...workspace.sessions[0]!,
+                            id: extraId,
+                            title: '留档会话',
+                          },
+                        ]
+                      : change.extraThread === false
+                        ? workspace.sessions.filter(({ id }) => id !== extraId)
+                        : workspace.sessions;
+                  const employees = change.removedEmployeeId
+                    ? workspace.employees.filter(
+                        ({ instanceId }) =>
+                          instanceId !== change.removedEmployeeId,
+                      )
+                    : [...workspace.employees];
+                  if (change.hired) {
+                    const { employeeInstanceId: id, displayName: name } =
+                      change.hired;
+                    const template = employees[0]!;
+                    employees.push({
+                      ...template,
+                      id,
+                      instanceId: id,
+                      employeeId: id,
+                      isDefault: false,
+                      currentVersion: {
+                        ...template.currentVersion,
+                        id,
+                        manifest: { ...template.currentVersion.manifest, name },
+                      },
+                    });
+                  }
+                  directory = {
+                    ...directory,
+                    workspace: {
+                      ...workspace,
+                      employees,
+                      sessions,
+                      writable: change.writable ?? workspace.writable,
+                    },
+                  };
+                },
+              );
               window.__a6Admission = {
                 principal: {
                   organizationId: target.organizationId,
@@ -578,11 +645,20 @@ export function registerVocationalCatalogTests() {
                     'fixture-renew-vocational-authority',
                     listener,
                   );
-                  return () =>
+                  window.addEventListener(
+                    'fixture-vocational-directory-update',
+                    listener,
+                  );
+                  return () => {
                     window.removeEventListener(
                       'fixture-renew-vocational-authority',
                       listener,
                     );
+                    window.removeEventListener(
+                      'fixture-vocational-directory-update',
+                      listener,
+                    );
+                  };
                 },
                 queryReadAuthority: () => readAuthority.signal,
                 brandMediaReadAuthority: () => readAuthority.signal,
@@ -781,9 +857,12 @@ export function registerVocationalCatalogTests() {
                 brandShelfReads++;
                 expect(new Set(ids)).toEqual(
                   new Set(
-                    denyPeerModule && !ids.includes(peer)
-                      ? [target.employeeInstanceId]
-                      : [target.employeeInstanceId, peer],
+                    mcpFixture
+                      .workspaceEmployeeIds()
+                      .filter(
+                        (id) =>
+                          id !== peer || !denyPeerModule || ids.includes(peer),
+                      ),
                   ),
                 );
                 await heldPluginStatus;
@@ -1085,6 +1164,17 @@ export function registerVocationalCatalogTests() {
             }
           });
           await routeManagedAccountEntry(page, host.origin);
+          const mcpFixture = await installVocationalMcpFixture(
+            page,
+            { ...target, origin: host.origin, loginSessionId: uuid(8) },
+            [
+              {
+                employeeInstanceId: target.employeeInstanceId,
+                displayName: '小 A',
+              },
+              { employeeInstanceId: peer, displayName: '产品策划' },
+            ],
+          );
           const dockKey = `dsh.sidebar-right.v1.${target.nativeSessionId}`;
           const storedDockKey =
             'allrice:d-entry:conversation:v1:' +
@@ -2079,6 +2169,7 @@ export function registerVocationalCatalogTests() {
           });
           failPeerModules = true;
           await brandDirectoryChanged();
+          expect(mcpFixture.directoryReads()).toBe(0);
           await select(/^员工启停 /);
           await brandStatus
             .getByRole('button', { name: '重新读取启用状态' })
@@ -3038,6 +3129,11 @@ export function registerVocationalCatalogTests() {
             withdrawnIndustry.resolve();
           }
 
+          await page.setViewportSize({ width: 1440, height: 900 });
+          await exerciseVocationalMcp(page, shelf, mcpFixture, peer, {
+            directory: join(out, 'mcp-services-1440.png'),
+            employee: join(out, 'mcp-employee-bindings-1440.png'),
+          });
           await select(/^通用技能 /);
           await page.setViewportSize({ width: 390, height: 844 });
           await add.click();

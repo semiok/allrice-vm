@@ -9,6 +9,7 @@ export function EmployeeVocationalCatalogCard({
   meta,
   icon,
   state,
+  actionLabel,
   busy,
   disabled,
   onManage,
@@ -19,6 +20,7 @@ export function EmployeeVocationalCatalogCard({
   meta?: ReactNode;
   icon: ReactNode;
   state?: VocationalCardState;
+  actionLabel?: string;
   busy?: boolean;
   disabled?: boolean;
   onManage?(launcher: HTMLElement): void;
@@ -32,6 +34,7 @@ export function EmployeeVocationalCatalogCard({
       meta={meta}
       media={icon}
       status={state}
+      actionLabel={actionLabel}
       busy={busy}
       disabled={disabled}
       onManage={onManage && ((event) => onManage(event.currentTarget))}

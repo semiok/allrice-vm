@@ -41,6 +41,442 @@ const scope = {
 };
 const signal = new AbortController().signal;
 
+it('shares MCP receipts across chats and excludes older and later reads while writing', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion-1';
+  const before = { enabled: true };
+  const draft = { enabled: false };
+  const receipt = { enabled: true };
+  const otherChat = {
+    ...scope,
+    employeeInstanceId: 'other-employee',
+    threadId: 'other-thread',
+  };
+  await cache.load(scope, resource, signal, async () => before, { variant });
+  const started = Promise.withResolvers<void>();
+  const stale = Promise.withResolvers<typeof before>();
+  const reading = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return stale.promise;
+    },
+    { variant, revalidate: true },
+  );
+  const discarded = expect(reading).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await started.promise;
+
+  const settle = cache.beginUpdate(scope, resource, before, draft, variant);
+  expect(settle).toBeDefined();
+  expect(cache.get(otherChat, resource, variant)).toBe(draft);
+  const laterRead = vi.fn(async () => before);
+  await expect(
+    cache.load(otherChat, resource, signal, laterRead, {
+      variant,
+      revalidate: true,
+    }),
+  ).resolves.toBe(draft);
+  expect(laterRead).not.toHaveBeenCalled();
+  expect(
+    cache.beginUpdate(otherChat, resource, draft, before, variant),
+  ).toBeUndefined();
+  expect(settle!(receipt)).toBe(true);
+  stale.resolve(before);
+  await discarded;
+  expect(cache.get(scope, resource, variant)).toBe(receipt);
+  expect(cache.get(otherChat, resource, variant)).toBe(receipt);
+  for (const key of [
+    'organizationId',
+    'personId',
+    'loginSessionId',
+    'workspaceId',
+  ] as const)
+    expect(
+      cache.get({ ...scope, [key]: 'different' }, resource, variant),
+    ).toBeUndefined();
+
+  cache.evict(scope, resource, variant);
+  expect(cache.replace(scope, resource, receipt, before, variant)).toBe(false);
+  expect(cache.get(scope, resource, variant)).toBeUndefined();
+});
+
+it('revalidates aged MCP entries across chats and publishes only to the document cache', async () => {
+  vi.useFakeTimers({ toFake: ['Date'] });
+  const { hub, controller } = createTestQueryHub(scope);
+  const openEmployeeScope = vi.spyOn(hub, 'openEmployeeScope');
+  const peekEmployeeScope = vi.spyOn(hub, 'peekEmployeeScope');
+  const cache = new VocationalPanelCache({ queryHub: hub });
+  const otherChat = {
+    ...scope,
+    employeeInstanceId: 'other-employee',
+    threadId: 'other-thread',
+  };
+  const changed = vi.fn(cache.workspaceRevision);
+  const unsubscribe = cache.subscribe(changed);
+  const resource = 'mcp-services';
+  try {
+    const result = await cache.load(
+      scope,
+      resource,
+      signal,
+      async () => 'initial',
+    );
+    expect(cache.get(otherChat, resource)).toBe(result);
+    expect(cache.hasReads(otherChat)).toBe(true);
+    expect(cache.hasFresh(otherChat, resource)).toBe(true);
+    vi.setSystemTime(Date.now() + cache.freshMs + 1);
+    expect(cache.hasFresh(otherChat, resource)).toBe(false);
+    const receipt = Promise.withResolvers<string>();
+    const consumed = cache.load(
+      otherChat,
+      resource,
+      signal,
+      () => receipt.promise,
+    );
+    expect(cache.get(otherChat, resource)).toBe(result);
+    receipt.resolve('confirmed');
+    await consumed;
+    expect(cache.get(scope, resource)).toBe('confirmed');
+    cache.evict(scope, resource);
+    expect(cache.get(otherChat, resource)).toBeUndefined();
+    expect(changed.mock.results.map(({ value }) => value)).toEqual([1, 2, 3]);
+    expect(openEmployeeScope).not.toHaveBeenCalled();
+    expect(peekEmployeeScope).not.toHaveBeenCalled();
+  } finally {
+    unsubscribe();
+    controller.abort();
+  }
+});
+
+it.each([401, 403])(
+  'purges MCP cache and suppresses late receipts after HTTP %i',
+  async (status) => {
+    const cache = new VocationalPanelCache();
+    const resource = 'mcp-employees';
+    const variant = 'notion';
+    const before = { enabled: true };
+    const otherChat = {
+      ...scope,
+      employeeInstanceId: 'other',
+      threadId: 'different',
+    };
+    await cache.load(scope, 'mcp-services', signal, async () => 'connected');
+    await cache.load(scope, resource, signal, async () => before, { variant });
+    const settle = cache.beginUpdate(
+      scope,
+      resource,
+      before,
+      { enabled: false },
+      variant,
+    );
+    expect(settle).toBeDefined();
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<string>();
+    const reading = cache.load(
+      otherChat,
+      'mcp-services',
+      signal,
+      () => {
+        started.resolve();
+        return late.promise;
+      },
+      { revalidate: true },
+    );
+    const discarded = expect(reading).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await started.promise;
+    cache.readFailed(
+      scope,
+      'mcp-services',
+      new VocationalSkillRequestError(status),
+    );
+    late.resolve('old login');
+    await discarded;
+    expect(settle!({ enabled: false })).toBe(false);
+    expect(cache.get(otherChat, 'mcp-services')).toBeUndefined();
+    expect(cache.get(otherChat, resource, variant)).toBeUndefined();
+    expect(
+      cache.get(
+        { ...otherChat, loginSessionId: 'new-login' },
+        resource,
+        variant,
+      ),
+    ).toBeUndefined();
+  },
+);
+
+it('retires a reduced MCP roster while keeping a sibling write fenced', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion';
+  const before = ['employee', 'peer'];
+  await cache.load(scope, resource, signal, async () => before, {
+    variant,
+    roster: before,
+  });
+  const settle = cache.beginUpdate(
+    scope,
+    resource,
+    before,
+    [...before],
+    variant,
+  );
+  expect(settle).toBeDefined();
+  const reduced = ['employee'];
+  await cache.load(scope, resource, signal, async () => reduced, {
+    variant: 'feishu',
+    project: (value) => ({ value, roster: value }),
+  });
+  expect(cache.get(scope, resource, variant)).toBeUndefined();
+  expect(cache.get(scope, resource, 'feishu')).toBe(reduced);
+  const revalidate = vi.fn(async () => reduced);
+  await expect(
+    cache.load(scope, resource, signal, revalidate, { variant }),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(revalidate).not.toHaveBeenCalled();
+  expect(settle!(before, before)).toBe(false);
+  await expect(
+    cache.load(scope, resource, signal, revalidate, { variant }),
+  ).resolves.toBe(reduced);
+  expect(revalidate).toHaveBeenCalledOnce();
+});
+
+it('publishes roster invalidation and prevents a pending MCP read from restoring the old roster', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion';
+  const started = Promise.withResolvers<void>();
+  const oldRoster = Promise.withResolvers<readonly string[]>();
+  const oldRead = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return oldRoster.promise;
+    },
+    { variant },
+  );
+  const retired = expect(oldRead).rejects.toMatchObject({ name: 'AbortError' });
+  await started.promise;
+
+  const revision = cache.workspaceRevision();
+  cache.invalidate('skills', 'industry-packs', resource);
+  expect(cache.workspaceRevision()).toBeGreaterThan(revision);
+  const current = ['employee', 'new-employee'];
+  await cache.load(scope, resource, signal, async () => current, { variant });
+  oldRoster.resolve(['employee']);
+  await retired;
+  expect(cache.get(scope, resource, variant)).toBe(current);
+});
+
+it('fences a PUT across a same-workspace directory reset until its outcome can be read', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion';
+  const previous = { enabled: true };
+  const confirmed = { enabled: false };
+  await cache.load(scope, resource, signal, async () => previous, { variant });
+  const settle = cache.beginUpdate(
+    scope,
+    resource,
+    previous,
+    confirmed,
+    variant,
+  );
+  expect(settle).toBeDefined();
+  cache.reset();
+
+  const sibling = { ...scope, threadId: 'another-thread' };
+  const read = vi.fn(async () => confirmed);
+  expect(cache.get(sibling, resource, variant)).toBeUndefined();
+  await expect(
+    cache.load(sibling, resource, signal, read, { variant }),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(read).not.toHaveBeenCalled();
+  await cache.load(sibling, resource, signal, async () => ['owner', 'peer'], {
+    variant: 'feishu',
+    project: (roster) => ({ value: roster, roster }),
+  });
+  expect(settle!(confirmed, ['owner'])).toBe(false);
+  expect(cache.get(sibling, resource, 'feishu')).toBeUndefined();
+  await expect(
+    cache.load(sibling, resource, signal, read, { variant }),
+  ).resolves.toBe(confirmed);
+  expect(cache.get(scope, resource, variant)).toBe(confirmed);
+});
+
+it.each([false, true])(
+  'revalidates a conflicting concurrent MCP roster when cache was present (%s)',
+  async (warm) => {
+    const cache = new VocationalPanelCache();
+    const project = (roster: string[]) => ({ value: roster, roster });
+    const snapshot = ['owner', 'peer'];
+    const started = Promise.withResolvers<void>();
+    const late = Promise.withResolvers<string[]>();
+    const resource = 'mcp-employees';
+    if (warm)
+      await cache.load(scope, resource, signal, async () => ['owner'], {
+        variant: 'notion',
+        project,
+      });
+    const earlier = cache.load(
+      scope,
+      resource,
+      signal,
+      () => {
+        started.resolve();
+        return late.promise;
+      },
+      { variant: 'notion', project, revalidate: true },
+    );
+    const retired = expect(earlier).rejects.toMatchObject({
+      name: 'AbortError',
+    });
+    await started.promise;
+    const reduced = await cache.load(
+      scope,
+      resource,
+      signal,
+      async () => ['owner'],
+      { variant: 'feishu', project },
+    );
+    late.resolve(snapshot);
+    await retired;
+    expect(cache.get(scope, resource, 'notion')).toBeUndefined();
+    expect(cache.hasFresh(scope, resource, 'notion')).toBe(false);
+    expect(cache.get(scope, resource, 'feishu')).toBe(reduced);
+    // A new read can confirm a legitimate regrant.
+    await expect(
+      cache.load(scope, resource, signal, async () => snapshot, {
+        variant: 'notion',
+        project,
+      }),
+    ).resolves.toBe(snapshot);
+  },
+);
+
+it.each(['mcp-services', 'mcp-employees'] as const)(
+  'revalidates retained %s after a transient check fails in another chat',
+  async (resource) => {
+    const cache = new VocationalPanelCache();
+    const scopeAfterReopen = { ...scope, threadId: 'other-thread' };
+    const previous = await cache.load(
+      scope,
+      resource,
+      signal,
+      async () => 'confirmed before error',
+    );
+    await expect(
+      cache.load(
+        scope,
+        resource,
+        signal,
+        async () => {
+          throw new VocationalSkillRequestError(503);
+        },
+        { revalidate: true },
+      ),
+    ).rejects.toMatchObject({ status: 503 });
+    expect(cache.get(scopeAfterReopen, resource)).toBe(previous);
+    expect(cache.hasFresh(scopeAfterReopen, resource)).toBe(false);
+    expect(cache.needsMcpRefresh(scopeAfterReopen, resource)).toBe(true);
+    const revalidate = vi.fn(async () => 'checked again');
+    await expect(
+      cache.load(scopeAfterReopen, resource, signal, revalidate),
+    ).resolves.toBe('checked again');
+    expect(revalidate).toHaveBeenCalledOnce();
+    expect(cache.needsMcpRefresh(scope, resource)).toBe(false);
+  },
+);
+
+it('does not evict an unresolved MCP update when the document cache reaches capacity', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const variant = 'notion';
+  const before = { enabled: true };
+  const draft = { enabled: false };
+  await cache.load(scope, resource, signal, async () => before, { variant });
+  const settle = cache.beginUpdate(scope, resource, before, draft, variant);
+  for (let index = 0; index < 50; index++)
+    await cache.load(scope, 'skills', signal, async () => index, {
+      variant: String(index),
+    });
+  expect(cache.get(scope, resource, variant)).toBe(draft);
+  expect(settle!(before)).toBe(true);
+  expect(cache.get(scope, resource, variant)).toBe(before);
+});
+
+it('retires every MCP employee matrix and pending read for the affected workspace only', async () => {
+  const cache = new VocationalPanelCache();
+  const resource = 'mcp-employees';
+  const otherWorkspace = { ...scope, workspaceId: 'other-workspace' };
+  const started = Promise.withResolvers<void>();
+  const slow = Promise.withResolvers<string>();
+  await cache.load(scope, resource, signal, async () => 'notion', {
+    variant: 'notion',
+  });
+  await cache.load(scope, resource, signal, async () => 'feishu', {
+    variant: 'feishu',
+  });
+  await cache.load(otherWorkspace, resource, signal, async () => 'other', {
+    variant: 'feishu',
+  });
+  await cache.load(scope, 'mcp-services', signal, async () => 'directory');
+  const reading = cache.load(
+    scope,
+    resource,
+    signal,
+    () => {
+      started.resolve();
+      return slow.promise;
+    },
+    { variant: 'github' },
+  );
+  const discarded = expect(reading).rejects.toMatchObject({
+    name: 'AbortError',
+  });
+  await started.promise;
+  cache.evictWorkspaceResource(scope, resource);
+  slow.resolve('stale');
+  await discarded;
+  for (const variant of ['notion', 'feishu', 'github'])
+    expect(cache.get(scope, resource, variant)).toBeUndefined();
+  expect(cache.get(otherWorkspace, resource, 'feishu')).toBe('other');
+  expect(cache.get(scope, 'mcp-services')).toBe('directory');
+});
+
+it('keeps a confirmed workspace projection when a chat cancels its revalidation', async () => {
+  const cache = new VocationalPanelCache();
+  const before = { enabled: true };
+  const options = { variant: 'notion', revalidate: true as const };
+  await cache.load(scope, 'mcp-employees', signal, async () => before, options);
+  await expect(
+    cache.load(
+      scope,
+      'mcp-employees',
+      signal,
+      async () => {
+        throw new DOMException('Chat closed', 'AbortError');
+      },
+      options,
+    ),
+  ).rejects.toMatchObject({ name: 'AbortError' });
+  expect(
+    cache.get(
+      { ...scope, threadId: 'other-thread' },
+      'mcp-employees',
+      options.variant,
+    ),
+  ).toBe(before);
+});
+
 const openingScope = {
   ...scope,
   employeeInstanceId: '00000000-0000-4000-8000-000000000100',
