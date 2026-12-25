@@ -98,6 +98,13 @@ export function isAccountThreadDataUnavailable(
   );
 }
 
+export function isAccountDraftRestoreUnavailable(error: unknown): boolean {
+  return (
+    isAccountThreadDataUnavailable(error) ||
+    (error instanceof DOMException && error.name === 'InvalidStateError')
+  );
+}
+
 export class AccountPreviousDraftPending extends Error {
   readonly code = 'account/previous-draft-pending';
 

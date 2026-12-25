@@ -41,6 +41,7 @@ import {
 } from '@allrice/contracts';
 import type {
   AccountNativeDraftView,
+  AdoptDraftView,
   EmployeeAccountWorkbenchPort,
 } from '../../../../packages/dsh-web-composition/src/employee-account-workbench';
 import {
@@ -361,8 +362,10 @@ export function createAccountBlankIntents(
         employeeVersionId: string;
         legacyId?: string;
         legacyPublished?: boolean;
+        retainedViewLease?: string;
         onPublished?: (id: string, restoringOwnedDraft?: boolean) => void;
-        onUnpublishedRestore?: () => void;
+        onRestoreBlank?: (published: boolean) => void;
+        onRestoreBusy?: () => void;
         onCreated?: (id: string) => void;
         onUnavailablePrompt?: (
           intent: BlankIntent & { requestId: string },
@@ -433,7 +436,15 @@ export function createAccountBlankIntents(
                 !!intent.viewOwners &&
                 !intent.requestId &&
                 (intent.phase === 'empty' || intent.phase === 'draft');
-              return (
+              const retained = draft.retainedViewLease;
+              const ownsRetainedView =
+                !retained ||
+                (viewLeases.has(retained) &&
+                  intent.viewOwners?.some(
+                    (view) =>
+                      view.writer === viewWriter && view.lease === retained,
+                  ));
+              const recoverable =
                 (!draft.preferred || preferred) &&
                 !intent.unavailable &&
                 (!draft.restoreOnly || intent.published || exactUnpublished) &&
@@ -444,11 +455,15 @@ export function createAccountBlankIntents(
                 (intent.phase !== 'accepted' ||
                   (draft.restoreOnly && preferred)) &&
                 (intent.phase !== 'retired' || !!intent.requestId) &&
-                (intent.phase === 'accepted' ||
-                  (draftOwners(intent).every((owner) => owner === writer) &&
-                    !ownsOtherView(intent, retired))) &&
-                usableDraft(intent) !== false
-              );
+                usableDraft(intent) !== false;
+              if (!recoverable) return false;
+              if (intent.phase === 'accepted') return true;
+              if (draftOwners(intent).some((owner) => owner !== writer))
+                return false;
+              if (ownsRetainedView && !ownsOtherView(intent, retired))
+                return true;
+              if (draft.restoreOnly && preferred) draft.onRestoreBusy?.();
+              return false;
             };
             const found =
               (draft.preferred
@@ -477,7 +492,12 @@ export function createAccountBlankIntents(
                 ]);
               if (found.published)
                 draft.onPublished?.(found.id, restoresOwnDraft(found));
-              else if (draft.restoreOnly) draft.onUnpublishedRestore?.();
+              if (
+                (draft.restoreOnly || found.published) &&
+                !found.requestId &&
+                (found.phase === 'empty' || found.phase === 'draft')
+              )
+                draft.onRestoreBlank?.(found.published === true);
               return found.id;
             }
             if (
@@ -1620,9 +1640,16 @@ export function createAccountWorkbenchBrowser(
   let directoryRevision = bootstrap.directory.revision;
   let accountDirectoryFloor = directoryRevision;
   let hostRoot = knownRoot(bootstrap.initial);
-  const freshDraftPrompts = new WeakMap<
+  const draftViews = new WeakMap<
     AccountWorkbenchRoot,
-    { view: AbortSignal; ready(): boolean }
+    {
+      scope: string;
+      lease: string;
+      view: AbortSignal;
+      ready(): boolean;
+      confirmPublication(): Promise<boolean>;
+      adopt: AdoptDraftView;
+    }
   >();
   let catalogSelection = accountStartupTarget(bootstrap.initial);
   let pendingAddress:
@@ -2249,8 +2276,7 @@ export function createAccountWorkbenchBrowser(
   function markSessionOpened(root: AccountWorkbenchRoot) {
     if (signal.aborted || knownRoot(root.target) !== root) return;
     openedRoots.add(root);
-    if (freshDraftPrompts.get(root)?.view.aborted)
-      freshDraftPrompts.delete(root);
+    if (draftViews.get(root)?.view.aborted) draftViews.delete(root);
     publishOpenedThread(root);
   }
 
@@ -3526,12 +3552,24 @@ export function createAccountWorkbenchBrowser(
       legacy?.operationId;
     if (options.restoreOnly && preferred)
       options.onCreationClaimed?.(preferred);
-    const lease = scope && crypto.randomUUID();
+    const retainedRoot =
+      options.restoreOnly && preferred && awaitingFirstPrompt(preferred)
+        ? knownRoot({ ...selection, threadId: preferred })
+        : undefined;
+    const currentView = retainedRoot && draftViews.get(retainedRoot);
+    // Back and Forward can return to a Composer before the intervening
+    // navigation releases it. Keep its existing durable owner in that case.
+    const retainedView =
+      currentView && !currentView.view.aborted && currentView.scope === scope
+        ? currentView
+        : undefined;
+    const lease = scope && !retainedView ? crypto.randomUUID() : undefined;
     let reusedRoot: AccountWorkbenchRoot | undefined;
     let publishedDraftId: string | undefined;
     let newDraftId: string | undefined;
     let restoringOwnedDraft = false;
-    let restoringUnpublishedDraft = false;
+    let restoredBlank: 'published' | 'unpublished' | undefined;
+    let restoreBusy = false;
     const claim = async () => {
       if (!scope) return;
       for (;;) {
@@ -3594,6 +3632,7 @@ export function createAccountWorkbenchBrowser(
                 restoreOnly: options.restoreOnly,
                 preferred,
                 employeeVersionId,
+                retainedViewLease: retainedView?.lease,
                 legacyId: legacy?.operationId,
                 ...(!preferred &&
                   !historyHandoff &&
@@ -3613,8 +3652,13 @@ export function createAccountWorkbenchBrowser(
                   publishedDraftId = id;
                   restoringOwnedDraft = ownDraft;
                 },
-                onUnpublishedRestore() {
-                  restoringUnpublishedDraft = true;
+                ...(options.onDraftViewLease && {
+                  onRestoreBlank(published) {
+                    restoredBlank = published ? 'published' : 'unpublished';
+                  },
+                }),
+                onRestoreBusy() {
+                  restoreBusy = true;
                 },
                 ...(!options.restoreOnly && {
                   onUnavailablePrompt: (
@@ -3638,7 +3682,7 @@ export function createAccountWorkbenchBrowser(
             options.restoreOnly &&
             preferred &&
             error instanceof DOMException &&
-            error.name === 'AbortError'
+            (error.name === 'AbortError' || error.name === 'InvalidStateError')
           )
             throw new TemporarySelectionFailure('Draft recovery unavailable');
           throw error;
@@ -3656,25 +3700,27 @@ export function createAccountWorkbenchBrowser(
     if (scope) selectTiming.mark('intentClaimEnd');
     const operationId = intent;
     const reusedDraft = !!operationId && publishedDraftId === operationId;
-    if (options.create && !operationId)
+    if (options.create && !operationId) {
+      if (restoreBusy)
+        throw new TemporarySelectionFailure('Draft view is busy');
       throw new DOMException(
         'No saved empty conversation',
         'InvalidStateError',
       );
+    }
     selectTiming.mark('intent');
+    let leaseReleased = false;
     let transferBlankLease:
       | ((
           root: AccountWorkbenchRoot,
-          view: AbortSignal,
-          ready: () => boolean,
+          published: () => boolean,
           confirmPublication: () => Promise<boolean>,
-        ) => (() => Promise<boolean>) | undefined)
+        ) => AdoptDraftView)
       | undefined;
     if (scope && operationId && lease) {
       let lifetime = active;
-      let released = false;
       const release = () => {
-        released = true;
+        leaseReleased = true;
         lifetime.removeEventListener('abort', release);
         if (typeof window !== 'undefined')
           window.removeEventListener('pagehide', release);
@@ -3692,29 +3738,45 @@ export function createAccountWorkbenchBrowser(
         if (typeof window !== 'undefined')
           window.addEventListener('pagehide', release, { once: true });
       }
-      if (newDraftId === operationId || restoringUnpublishedDraft) {
-        transferBlankLease = (root, view, ready, confirmPublication) => {
-          if (
-            released ||
-            lifetime !== active ||
-            active.aborted ||
-            view.aborted ||
-            root !== hostRoot ||
-            knownRoot(root.target) !== root ||
-            blankScope(root.target) !== scope ||
-            root.target.threadId !== operationId ||
-            !awaitingFirstPrompt(operationId)
-          )
-            return;
-          // Keep the same persisted owner while changing which lifetime
-          // releases it. Ending the create must not relinquish this view.
-          lifetime.removeEventListener('abort', release);
-          lifetime = view;
-          lifetime.addEventListener('abort', release, { once: true });
-          freshDraftPrompts.set(root, { view, ready });
-          return () =>
-            view.aborted ? Promise.resolve(false) : confirmPublication();
-        };
+      if (newDraftId === operationId || restoredBlank) {
+        const adopt =
+          (
+            root: AccountWorkbenchRoot,
+            owner: AbortSignal,
+            published: () => boolean,
+            confirmPublication: () => Promise<boolean>,
+          ): AdoptDraftView =>
+          (view, ready) => {
+            if (
+              leaseReleased ||
+              lifetime !== owner ||
+              owner.aborted ||
+              view.aborted ||
+              root !== hostRoot ||
+              knownRoot(root.target) !== root ||
+              blankScope(root.target) !== scope ||
+              root.target.threadId !== operationId ||
+              !awaitingFirstPrompt(operationId)
+            )
+              return;
+            // Keep the same persisted owner while changing which lifetime
+            // releases it. Ending the create must not relinquish this view.
+            lifetime.removeEventListener('abort', release);
+            lifetime = view;
+            lifetime.addEventListener('abort', release, { once: true });
+            draftViews.set(root, {
+              scope,
+              lease,
+              view,
+              ready: () => published() && ready(),
+              confirmPublication,
+              adopt: adopt(root, view, published, confirmPublication),
+            });
+            return () =>
+              view.aborted ? Promise.resolve(false) : confirmPublication();
+          };
+        transferBlankLease = (root, published, confirmPublication) =>
+          adopt(root, active, published, confirmPublication);
       }
     }
     if (operationId) {
@@ -3744,7 +3806,7 @@ export function createAccountWorkbenchBrowser(
     async function recordBlankLease(lifetime: AbortSignal) {
       if (!scope || !operationId || !lease) return;
       selectTiming.mark('blankLeaseStart');
-      if (restoringUnpublishedDraft) {
+      if (restoredBlank === 'unpublished') {
         const published = await blankIntents.confirmPublication(
           scope,
           operationId,
@@ -3963,6 +4025,13 @@ export function createAccountWorkbenchBrowser(
       if (!current || receipt.directory.revision < directoryRevision)
         throw Error('Session unavailable');
       if (
+        retainedView &&
+        (current !== retainedRoot ||
+          retainedView.view.aborted ||
+          draftViews.get(current) !== retainedView)
+      )
+        throw new TemporarySelectionFailure('Draft view changed');
+      if (
         options.draft &&
         !options.restoreOnly &&
         reusedDraft &&
@@ -3989,6 +4058,7 @@ export function createAccountWorkbenchBrowser(
       let publishing: Promise<boolean> | undefined;
       let published = false;
       const publicationCurrent = () =>
+        !leaseReleased &&
         current === hostRoot &&
         knownRoot(current.target) === current &&
         blankScope(current.target) === scope;
@@ -4022,33 +4092,32 @@ export function createAccountWorkbenchBrowser(
         if (liveCatalog && publishNativeDraft) {
           publishNativeDraft(current, nativeDraft, liveCatalog);
           if (freshCatalog && transferBlankLease) {
-            const transfer = transferBlankLease;
             options.onDraftViewLease?.(
               current,
-              (view, ready) =>
-                transfer(
-                  current,
-                  view,
-                  () => published && ready(),
-                  confirmPublication,
-                ),
+              transferBlankLease(current, () => published, confirmPublication),
               'fresh',
             );
           }
         }
       }
       if (
-        restoringUnpublishedDraft &&
-        transferBlankLease &&
+        (retainedView || restoredBlank) &&
         awaitingFirstPrompt(current.target.threadId)
       ) {
-        const transfer = transferBlankLease;
-        options.onDraftViewLease?.(
-          current,
-          (view, ready) =>
-            transfer(current, view, ready, () => Promise.resolve(true)),
-          'restored',
-        );
+        if (retainedView) {
+          void retainedView.confirmPublication();
+          options.onDraftViewLease?.(current, retainedView.adopt, 'restored');
+        } else if (restoredBlank && transferBlankLease) {
+          options.onDraftViewLease?.(
+            current,
+            transferBlankLease(
+              current,
+              () => true,
+              () => Promise.resolve(true),
+            ),
+            'restored',
+          );
+        }
       }
       if (options.draft) staleRenewedDraft = false;
       selectTiming.watchEditable(
@@ -6410,7 +6479,7 @@ export function createAccountWorkbenchBrowser(
                 )
                   return rejected();
               }
-              const freshDraft = freshDraftPrompts.get(root);
+              const freshDraft = draftViews.get(root);
               const navigation = currentNavigation.signal;
               const freshReady = () =>
                 !freshDraft ||
@@ -6699,7 +6768,7 @@ export function createAccountWorkbenchBrowser(
           })();
         }
         if (endpoint.data === 'commands/execute' && hostRoot) {
-          const freshDraft = freshDraftPrompts.get(hostRoot);
+          const freshDraft = draftViews.get(hostRoot);
           if (
             freshDraft &&
             !firstPrompt.wasAccepted(hostRoot) &&

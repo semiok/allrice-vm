@@ -50,6 +50,7 @@ import {
   dEntryEmployeeAgentPresetId,
   dEntryNewSessionTitle,
   dEntryProjectionChanges,
+  dEntrySavedThreadUnavailable,
   isDEntryHostReadingEndpoint,
   accountNativeDraftCatalogSchema,
   type AccountNativeDraftCatalog,
@@ -288,6 +289,7 @@ declare global {
     };
     __a6Observed?: {
       createNativeBlank(workspaceId: string): Promise<string>;
+      failNextDraftHistory(nativeId: string): () => boolean;
       draftEvidence(): Promise<{
         draft: string;
         references: string[];
@@ -2720,6 +2722,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           | 'early-native-history'
           | 'early-native-publication-retry'
           | 'early-native-publication-reload'
+          | 'early-native-publication-unavailable'
           | 'employee'
           | 'login',
       ) =>
@@ -8075,8 +8078,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }
             const retryPublication =
               scenario === 'early-native-publication-retry';
+            const unavailablePublication =
+              scenario === 'early-native-publication-unavailable';
             const reloadPublication =
-              scenario === 'early-native-publication-reload';
+              scenario === 'early-native-publication-reload' ||
+              unavailablePublication;
             if (
               scenario === 'early-native-history' ||
               retryPublication ||
@@ -8574,7 +8580,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   .request()
                   .postDataJSON();
                 restored.push({ threadId: selection.threadId, operationId });
-                if (restored.length === 1)
+                if (unavailablePublication)
+                  await route.fulfill({
+                    status: 404,
+                    json: { error: { code: dEntrySavedThreadUnavailable } },
+                  });
+                else if (restored.length === 1)
                   await route.fulfill({
                     status: 503,
                     json: { error: 'Retry the exact draft' },
@@ -8583,7 +8594,46 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               };
               await page.route(selectUrl, restore);
               await page.route(queueUrl, holdQueue);
+              const sentPrompts: PlaywrightRequest[] = [];
+              const observePrompt = (request: PlaywrightRequest) => {
+                if (
+                  new URL(request.url()).pathname !==
+                    '/api/v1/d-entry/account/rpc' ||
+                  request.method() !== 'POST'
+                )
+                  return;
+                const body = request.postDataJSON();
+                if (body?.endpoint === 'session/prompt' && !body.promptReceipt)
+                  sentPrompts.push(request);
+              };
+              page.on('request', observePrompt);
+              const accepted =
+                Promise.withResolvers<
+                  Parameters<DEntryTaskNativeInbox['send']>[0]
+                >();
+              let executions = 0;
+              const worker = startDraftPromptRuntime(async (task) => {
+                executions++;
+                accepted.resolve(task);
+              });
               try {
+                if (unavailablePublication) {
+                  await page.reload({ waitUntil: 'domcontentloaded' });
+                  await page
+                    .getByText('当前会话不可用', { exact: true })
+                    .waitFor();
+                  expect(
+                    await page
+                      .getByRole('button', { name: '重试', exact: true })
+                      .count(),
+                  ).toBe(0);
+                  expect(restored).toEqual([
+                    { threadId: root.threadId, operationId: undefined },
+                  ]);
+                  expect(explicitCreates).toHaveLength(1);
+                  expect(await editor(root).count()).toBe(0);
+                  return;
+                }
                 const reopened = page.waitForNavigation({
                   waitUntil: 'domcontentloaded',
                 });
@@ -8605,12 +8655,30 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   () => window.__a6PublicationAborts === 1,
                 );
                 expect(await editor(root).count()).toBe(0);
+                const failedHistory = await page.evaluateHandle(
+                  (id) => window.__a6Observed!.failNextDraftHistory(id),
+                  root.nativeSessionId,
+                );
+                try {
+                  await retry.click();
+                  await page.waitForFunction(
+                    (failed) => failed(),
+                    failedHistory,
+                  );
+                } finally {
+                  await failedHistory.dispose();
+                }
                 await retry.click();
                 await waitForFocusedRoot(root);
                 await expect
                   .poll(() => editor(root).textContent())
                   .toContain(message);
                 await attachment().waitFor();
+                expect(
+                  await page.evaluate(() =>
+                    window.__a6Observed!.draftEvidence(),
+                  ),
+                ).toMatchObject({ files: [[file, 'original attachment']] });
                 await waitForAccountFixture(
                   'recovered draft task queue read',
                   queueRead.promise,
@@ -8627,20 +8695,80 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   ),
                 ).toBe('open');
                 expect(await rawDraftPrompt(root.nativeSessionId)).toBe(409);
+                expect(sentPrompts).toHaveLength(0);
+                expect(executions).toBe(0);
                 expect(
                   await db`select id from allrice_d_entry_task_queue where thread_id=${root.threadId}`,
                 ).toEqual([]);
                 expect(explicitCreates).toHaveLength(1);
                 expect(restored).toEqual(
-                  Array.from({ length: 3 }, () => ({
+                  Array.from({ length: 4 }, () => ({
                     threadId: root.threadId,
                     operationId: undefined,
                   })),
                 );
+                await nativeConversation(page)
+                  .getByRole('button', { name: '发送消息', exact: true })
+                  .click({ timeout: 7_000 });
+                allowQueue.resolve();
+                const task = await waitForAccountFixture(
+                  'recovered draft first task',
+                  accepted.promise,
+                  10_000,
+                ).catch(async (cause) => {
+                  throw Error(
+                    'Recovered draft did not submit ' +
+                      JSON.stringify({
+                        sent: sentPrompts.length,
+                        calls: calls
+                          .filter(({ method }) => method === 'session/prompt')
+                          .slice(-5),
+                        failedResponses,
+                        view: await page.evaluate(
+                          ({ threadId, nativeSessionId }) => ({
+                            selection:
+                              window.__ALLRICE_ACCOUNT_WORKBENCH__?.selectionDiagnostics?.(),
+                            sidebar: window.__a6Observed?.inspectSidebar(
+                              threadId,
+                              nativeSessionId,
+                            ),
+                          }),
+                          root,
+                        ),
+                      }),
+                    { cause },
+                  );
+                });
+                expect(sentPrompts).toHaveLength(1);
+                const { request } = JSON.parse(
+                  sentPrompts[0]!.postDataJSON().envelope,
+                ).payload.args;
+                expect(request.content).toEqual(
+                  expect.arrayContaining([
+                    { type: 'text', text: message },
+                    expect.objectContaining({ type: 'file' }),
+                  ]),
+                );
+                expect(task.threadId).toBe(root.threadId);
+                expect(task.requestId).toBe(request.requestId);
+                await expect
+                  .poll(
+                    () =>
+                      taskQueue.readPromptReceipt(
+                        context,
+                        root.threadId,
+                        request.requestId,
+                      ),
+                    { timeout: 10_000 },
+                  )
+                  .toMatchObject({ nativeAccepted: true });
+                expect(executions).toBe(1);
               } finally {
+                page.off('request', observePrompt);
                 allowQueue.resolve();
                 await page.unroute(queueUrl, holdQueue);
                 await page.unroute(selectUrl, restore);
+                await worker.close();
               }
               return;
             }
@@ -18949,6 +19077,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       [
         'early-native-publication-reload',
         'restores the exact native draft after publication aborts before reload',
+      ],
+      [
+        'early-native-publication-unavailable',
+        'shows an unavailable draft without retrying its retired UUID',
       ],
     ] as const) {
       it(name, { timeout: 120_000 }, runAccountFixture(scenario));

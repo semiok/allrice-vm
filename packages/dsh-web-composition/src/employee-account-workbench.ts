@@ -51,6 +51,7 @@ import {
 } from '../../../apps/web/app/chatflow/employee-instances';
 import {
   findAccountWorkbenchRoot,
+  isAccountDraftRestoreUnavailable,
   isAccountPreviousDraftPending,
   isAccountThreadDataUnavailable,
   type AccountWorkbenchDirectory,
@@ -202,7 +203,7 @@ export type AccountNativeDraftView = {
   readonly hasSession: boolean;
 };
 
-type AdoptFreshDraft = (
+export type AdoptDraftView = (
   view: AbortSignal,
   canSend: () => boolean,
 ) => (() => Promise<boolean>) | undefined;
@@ -321,7 +322,7 @@ export interface EmployeeAccountWorkbenchPort {
       ) => AccountNativeDraftView | undefined;
       readonly onDraftViewLease?: (
         root: AccountWorkbenchRoot,
-        adopt: AdoptFreshDraft,
+        adopt: AdoptDraftView,
         kind: 'fresh' | 'restored',
       ) => void;
       readonly onBlankReuseClaimed?: (
@@ -500,6 +501,7 @@ export function bindEmployeeAccountWorkbench(
       let retryView: {
         root?: AccountWorkbenchRoot;
         draftScope?: EmployeeDraftHandoffScope;
+        canRestore?(): boolean;
         resume(): void;
         withdraw?(): void;
         abandonUnconfirmed?: boolean;
@@ -820,7 +822,8 @@ export function bindEmployeeAccountWorkbench(
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
       function RetrySessionPanel() {
         const retry = useSyncExternalStore(subscribe, () =>
-          retryView?.draftScope && !canRetryDraft(retryView.draftScope)
+          retryView?.canRestore?.() === false ||
+          (retryView?.draftScope && !canRetryDraft(retryView.draftScope))
             ? null
             : retryView,
         );
@@ -2339,7 +2342,7 @@ export function bindEmployeeAccountWorkbench(
         settleStagedDraft?: (claimed: boolean) => void,
         restoredModel = false,
         persisted?: DraftInput,
-        adoptDraftLease?: AdoptFreshDraft,
+        adoptDraftLease?: AdoptDraftView,
         freshDraft = false,
       ) {
         if (
@@ -2864,7 +2867,7 @@ export function bindEmployeeAccountWorkbench(
         let draftViewLease:
           | {
               root: AccountWorkbenchRoot;
-              adopt: AdoptFreshDraft;
+              adopt: AdoptDraftView;
               kind: 'fresh' | 'restored';
             }
           | undefined;
@@ -3529,6 +3532,15 @@ export function bindEmployeeAccountWorkbench(
               return;
             }
           }
+          if (options.restoreOnly && isAccountThreadDataUnavailable(reason)) {
+            const retired = activeRoot();
+            if (retired?.target.threadId === reason.threadId) {
+              dispatched = false;
+              current.abort();
+              withdrawCurrent(false, true, retired);
+              return;
+            }
+          }
           if (
             isAccountThreadDataUnavailable(reason) &&
             !create &&
@@ -3556,20 +3568,21 @@ export function bindEmployeeAccountWorkbench(
           if (recover || (preparingNew && !denied && source !== 'plugin')) {
             const target = recover ? root.target : selection;
             const prefill = request?.prefill;
+            const canRestore = () =>
+              !isAccountDraftRestoreUnavailable(reason) &&
+              !!restoredThreadId &&
+              !!restorationVersion &&
+              employeeFor(selection.employeeInstanceId)?.currentVersion.id ===
+                restorationVersion;
             let withdrawing = false;
             const next = {
               root: recover && !preparingNew ? root : undefined,
               draftScope:
                 recover && preparingNew ? draftScope(root) : undefined,
+              ...(options.restoreOnly && { canRestore }),
               resume() {
                 if (options.restoreOnly) {
-                  if (
-                    !restoredThreadId ||
-                    !restorationVersion ||
-                    employeeFor(selection.employeeInstanceId)?.currentVersion
-                      .id !== restorationVersion
-                  )
-                    return;
+                  if (!canRestore()) return;
                   void select(
                     { ...selection, threadId: restoredThreadId },
                     true,

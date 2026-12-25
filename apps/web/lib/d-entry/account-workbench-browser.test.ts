@@ -1949,6 +1949,14 @@ describe('account workbench browser focus', () => {
       fresh: 'retry',
     },
     {
+      outcome:
+        'Forward restores the draft before a pending Back releases its view',
+      readback: false,
+      awaitingFirstPrompt: true,
+      duringLease: false,
+      fresh: 'return',
+    },
+    {
       outcome: 'the view releases its lease while publication is pending',
       readback: false,
       awaitingFirstPrompt: true,
@@ -1996,7 +2004,9 @@ describe('account workbench browser focus', () => {
       let confirmed: AccountBootstrap['directory'] | undefined;
       const writing = deferred<void>();
       const releaseWrite = deferred<void>();
+      const leaving = deferred<void>();
       const ownView = new AbortController();
+      const returnedView = new AbortController();
       let confirmPublication: (() => Promise<boolean>) | undefined;
       const onDraftViewLease: NonNullable<
         Parameters<typeof f.workbench.openThread>[1]['onDraftViewLease']
@@ -2009,6 +2019,21 @@ describe('account workbench browser focus', () => {
         const request = JSON.parse(String(init.body));
         select(request);
         if (!request.operationId) {
+          if (
+            fresh === 'return' &&
+            request.selection.threadId === f.first.threadId
+          ) {
+            return new Promise<Response>((_, reject) => {
+              leaving.resolve();
+              init.signal?.addEventListener(
+                'abort',
+                () => reject(init.signal?.reason),
+                {
+                  once: true,
+                },
+              );
+            });
+          }
           assert(confirmed);
           if (unavailable)
             return Promise.resolve(
@@ -2072,7 +2097,7 @@ describe('account workbench browser focus', () => {
             heldDraftCommit = undefined;
             writing.resolve();
             await releaseWrite.promise;
-            if (fresh === 'retry') abort();
+            if (fresh === 'retry' || fresh === 'return') abort();
           };
         } else {
           f.publishMux(socket, f.connectionId, {
@@ -2198,18 +2223,56 @@ describe('account workbench browser focus', () => {
             });
           }
           releaseWrite.resolve();
-          if (fresh === 'retry') {
+          if (fresh === 'return') {
+            await expect(first).resolves.toBe(false);
+            const departure = f.workbench.openThread(f.first, {
+              create: false,
+              signal: ownView.signal,
+            });
+            void departure.catch(() => {});
+            await leaving.promise;
+            const restoration = new AbortController();
+            let acknowledge: (() => Promise<boolean>) | undefined;
+            const reused = vi.fn<typeof onDraftViewLease>((root, adopt) => {
+              const view = AbortSignal.any([returnedView.signal, root.signal]);
+              acknowledge = adopt(view, () => !view.aborted);
+            });
+            await expect(
+              f.workbench.openThread(target, {
+                create: true,
+                restoreOnly: true,
+                draft: true,
+                signal: restoration.signal,
+                onDraftViewLease: reused,
+              }),
+            ).resolves.toBe(threadId);
+            await expect(departure).rejects.toMatchObject({
+              name: 'AbortError',
+            });
+            expect(reused).toHaveBeenCalledWith(
+              expect.objectContaining({
+                target: expect.objectContaining({ threadId }),
+              }),
+              expect.any(Function),
+              'restored',
+            );
+            restoration.abort();
+            ownView.abort();
+            await expect(confirmPublication()).resolves.toBe(false);
+            assert(acknowledge);
+            await expect(acknowledge()).resolves.toBe(true);
+          } else if (fresh === 'retry') {
             await expect(first).resolves.toBe(false);
             await expect(confirmPublication()).resolves.toBe(true);
             await expect(confirmPublication()).resolves.toBe(true);
           } else {
-            await first;
+            await expect(first).resolves.toBe(false);
             await expect(confirmPublication()).resolves.toBe(false);
             await expect(directPrompt()).resolves.toMatchObject({
               status: 409,
             });
           }
-          expect(select).toHaveBeenCalledTimes(1);
+          expect(select).toHaveBeenCalledTimes(fresh === 'return' ? 3 : 1);
           const scope = JSON.stringify([
             f.workbench.loginSessionId,
             f.next.personId,
@@ -2231,13 +2294,17 @@ describe('account workbench browser focus', () => {
             expect.objectContaining({
               id: threadId,
               published: true,
-              viewOwners: fresh === 'retry' ? [expect.any(Object)] : [],
+              viewOwners:
+                fresh === 'retry' || fresh === 'return'
+                  ? [expect.any(Object)]
+                  : [],
             }),
           ]);
         }
       } finally {
         releaseWrite.resolve();
         ownView.abort();
+        returnedView.abort();
         navigation.abort();
         f.cancel();
       }
@@ -9399,6 +9466,7 @@ it('reclaims only the original unpublished draft after the owning document close
       { employeeVersionId },
     );
     assert(id && id !== 'checking');
+    const onRestoreBusy = vi.fn();
     const recover = (preferred: string) =>
       restored.claim(
         scope,
@@ -9408,13 +9476,16 @@ it('reclaims only the original unpublished draft after the owning document close
         () => true,
         undefined,
         renewedLease,
-        { employeeVersionId, restoreOnly: true, preferred },
+        { employeeVersionId, restoreOnly: true, preferred, onRestoreBusy },
       );
     expect(await recover(id)).toBeUndefined();
+    expect(onRestoreBusy).toHaveBeenCalledOnce();
+    onRestoreBusy.mockClear();
     author.abort();
     await vi.waitFor(() => expect(held.size).toBe(1));
     expect(await recover(crypto.randomUUID())).toBeUndefined();
     expect(await recover(id)).toBe(id);
+    expect(onRestoreBusy).not.toHaveBeenCalled();
     const saved = await restored.readIntent(scope, id, recovering.signal);
     expect(saved?.published).toBeUndefined();
     expect(saved?.viewOwners).toEqual([
@@ -9426,6 +9497,9 @@ it('reclaims only the original unpublished draft after the owning document close
     await expect(
       restored.confirmPublication(scope, id, renewedLease, recovering.signal),
     ).resolves.toBe(true);
+    await restored.change(scope, id, 'retire-unavailable', recovering.signal);
+    expect(await recover(id)).toBeUndefined();
+    expect(onRestoreBusy).not.toHaveBeenCalled();
   } finally {
     author.abort();
     recovering.abort();

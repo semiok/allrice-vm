@@ -110,6 +110,27 @@ window.__ModuleLoader__.load({
           },
           createNativeBlank: (workspaceId) =>
             ctx.sessions.create({ workspaceId }),
+          failNextDraftHistory(nativeId) {
+            const sessions = ctx.sessions;
+            const retain = sessions.retain;
+            let failed = false;
+            sessions.retain = function (id, options) {
+              const reference = retain.call(this, id, options);
+              if (
+                id !== nativeId ||
+                options?.source !== 'allriceAccountOpening'
+              )
+                return reference;
+              sessions.retain = retain;
+              failed = true;
+              void reference.ready.catch(() => {});
+              return {
+                ready: Promise.reject(new Error('Fixture history read failed')),
+                release: () => reference.release(),
+              };
+            };
+            return () => failed;
+          },
           toggleSidebar: () => ctx.layout.toggleSidebar(),
           settingsSlots: () => ({
             shells: ctx.slots.entries('sidebar.settings').length,

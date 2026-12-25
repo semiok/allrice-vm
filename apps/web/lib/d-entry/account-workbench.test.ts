@@ -1,10 +1,22 @@
 import { describe, expect, it } from 'vitest';
 import type { Workspace } from '../../app/chatflow/chatflow-types';
 import {
+  AccountThreadDataUnavailable,
   findAccountWorkbenchRoot,
+  isAccountDraftRestoreUnavailable,
   type AccountWorkbenchDirectory,
   type AccountWorkbenchRoot,
 } from './account-workbench';
+
+it.each([
+  [new AccountThreadDataUnavailable('original-thread'), true],
+  [new DOMException('No saved empty conversation', 'InvalidStateError'), true],
+  [new DOMException('History timed out', 'TimeoutError'), false],
+  [new TypeError('Network unavailable'), false],
+  [new Error('Temporary selection failure'), false],
+] as const)('classifies draft restore failures (%s)', (error, unavailable) => {
+  expect(isAccountDraftRestoreUnavailable(error)).toBe(unavailable);
+});
 
 function fixture() {
   const principal = { organizationId: 'org', personId: 'viewer', vmId: 'vm' };

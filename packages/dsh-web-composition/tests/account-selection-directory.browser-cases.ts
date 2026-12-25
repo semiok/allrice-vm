@@ -2087,13 +2087,13 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         page.setDefaultTimeout(7_000);
         const allowSelection = Promise.withResolvers<void>();
         const allowDirectory = Promise.withResolvers<void>();
-        let directoryReads = 0;
+        const directoryRead = Promise.withResolvers<Request>();
         try {
           await page.setViewportSize({ width: 390, height: 844 });
           await page.route('**' + controls + 'rpc', async (route) => {
             if (route.request().postDataJSON()?.endpoint !== 'schedule/catalog')
               return route.fallback();
-            directoryReads++;
+            directoryRead.resolve(route.request());
             await allowDirectory.promise;
             await route.fallback();
           });
@@ -2131,7 +2131,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .getByRole('button', { name: '自动化任务', exact: true })
             .click();
           await hiddenDrawer.waitFor({ state: 'attached' });
-          await expect.poll(() => directoryReads).toBeGreaterThan(0);
+          const catalogRequest = await waitForAccountFixture(
+            'held automation directory read',
+            directoryRead.promise,
+            7_000,
+          );
           const tasks = page.getByTestId('task-manager-page');
           const create = tasks
             .getByRole('button', { name: /^新建(?:任务)?$/ })
@@ -2142,7 +2146,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             hasText: /^正在读取员工…$/,
           });
           await create.click();
-          await reading.first().waitFor();
+          await reading.filter({ visible: true }).first().waitFor();
           await expand.click();
           await drawer.waitFor();
           await colleague
@@ -2159,13 +2163,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await drawer.waitFor();
           }
           allowDirectory.resolve();
+          await waitForAccountFixture(
+            'superseded automation directory read to settle',
+            catalogRequest.response().then((response) => response?.finished()),
+            7_000,
+          );
           await expect.poll(() => reading.count()).toBe(0);
-          expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
-          expect(
-            await page
-              .getByRole('dialog', { name: '选择员工', includeHidden: true })
-              .count(),
-          ).toBe(0);
+          const picker = page.getByRole('dialog', {
+            name: '选择员工',
+            includeHidden: true,
+          });
+          expect(await picker.count()).toBe(0);
           allowSelection.resolve();
           await expect
             .poll(() => page.evaluate(() => window.__f0.selection().thread))
@@ -2179,6 +2187,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               .waitFor({ state: 'hidden' });
             await expand.waitFor();
           }
+          expect(await picker.count()).toBe(0);
+          expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
         } finally {
           allowDirectory.resolve();
           allowSelection.resolve();
