@@ -51,14 +51,11 @@ export function OrganizationFeishuAppSettings({
       lifetime.current?.abort();
       setApp(undefined);
       setEditing(false);
-      setBusy(false);
       setRetired(true);
       setError(message);
-      setNotice('');
-      onBusy(false);
       onDirty(false);
     },
-    [onBusy, onDirty],
+    [onDirty],
   );
 
   useEffect(() => {
@@ -93,21 +90,22 @@ export function OrganizationFeishuAppSettings({
   }, [attempt, endpoint, onBusy, onDirty, retire]);
 
   async function save(change: OrganizationFeishuChange) {
-    const signal = lifetime.current?.signal;
     const expected = login.current;
-    if (!signal || !expected || saving.current || !checkLogin.current?.())
-      return;
+    if (!expected || saving.current || !checkLogin.current?.()) return;
     saving.current = true;
     setBusy(true);
     onBusy(true);
     setError('');
     setNotice('');
     try {
-      const value = await organizationApi(endpoint, 'PUT', change, signal, {
+      const value = await organizationApi(endpoint, 'PUT', change, undefined, {
         expected,
         received: () => {},
       });
-      if (!checkLogin.current?.()) return;
+      if (!checkLogin.current?.()) {
+        setNotice('飞书应用配置已提交，请刷新页面查看当前状态。');
+        return;
+      }
       setApp(OrganizationFeishuAppSchema.parse(value));
       setEditing(false);
       onDirty(false);
@@ -119,20 +117,24 @@ export function OrganizationFeishuAppSettings({
             : '企业飞书应用已停用。',
       );
     } catch (cause) {
-      if (!signal.aborted) {
-        if (cause instanceof OrganizationApiError && cause.receiptWithheld) {
-          retire('');
-          setNotice('飞书应用配置已提交，请刷新页面查看当前状态。');
-        } else if (cause instanceof OrganizationApiError && cause.authorityLost)
-          retire(cause.message);
-        else setError(organizationErrorMessage(cause));
-      }
+      const current = checkLogin.current?.();
+      if (cause instanceof OrganizationApiError && cause.receiptWithheld) {
+        if (current) retire('');
+        setNotice('飞书应用配置已提交，请刷新页面查看当前状态。');
+      } else if (
+        current &&
+        cause instanceof OrganizationApiError &&
+        cause.authorityLost
+      )
+        retire(cause.message);
+      else if (!(cause instanceof OrganizationApiError)) {
+        if (current) retire('');
+        setNotice('飞书应用配置结果待核对，请暂缓重复提交。');
+      } else if (current) setError(organizationErrorMessage(cause));
     } finally {
       saving.current = false;
-      if (!signal.aborted) {
-        setBusy(false);
-        onBusy(false);
-      }
+      setBusy(false);
+      onBusy(false);
     }
   }
 
@@ -272,9 +274,9 @@ export function OrganizationFeishuAppSettings({
           重试
         </AdminButton>
       )}
-      {notice && (
+      {(notice || (retired && busy)) && (
         <p role="status" className={styles.meta}>
-          {notice}
+          {notice || '正在核对飞书应用配置结果…'}
         </p>
       )}
     </section>

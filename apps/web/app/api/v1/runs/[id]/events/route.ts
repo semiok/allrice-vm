@@ -19,6 +19,7 @@ import {
   getDatabase,
   listRunEvents,
   subscribeChatFlowWakeups,
+  subscribeDEntryAccountRouteChanges,
 } from '@allrice/database';
 
 import { executionErrorResponse } from '../../../../../../lib/execution/responses';
@@ -124,8 +125,28 @@ async function streamEvents(input: {
   const login = { loginSessionId, personId: input.context.actor.id };
   const waiter = createChatFlowWaiter();
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeAuthority: (() => void) | undefined;
+  let checkAuthority = false;
   let notifyActive = false;
   try {
+    const recheck = () => {
+      checkAuthority = true;
+      waiter.signal();
+    };
+    const authority = await subscribeDEntryAccountRouteChanges(
+      input.request.signal,
+      (change) => {
+        if (
+          (change.table === 'allrice_users' && change.id === login.personId) ||
+          (change.table === 'allrice_sessions' && change.id === loginSessionId)
+        )
+          recheck();
+      },
+      recheck,
+    ).catch(() => undefined);
+    unsubscribeAuthority = authority?.close;
+    // Cover a commit after GET authenticated and before the listener attached.
+    checkAuthority = true;
     if (input.preferNotify) {
       try {
         unsubscribe = await subscribeChatFlowWakeups(
@@ -151,9 +172,9 @@ async function streamEvents(input: {
     }
     if (!notifyActive) incrementChatFlowMetric('pollingConnections');
     while (!input.request.signal.aborted) {
-      const context = pending.length
-        ? await input.reauthorize()
-        : input.context;
+      const reauthorize = checkAuthority || pending.length > 0;
+      checkAuthority = false;
+      const context = reauthorize ? await input.reauthorize() : input.context;
       if (!context) break;
       const run = await getRunForRead(context, input.workspaceId, input.runId);
       if (input.request.signal.aborted) break;
@@ -237,6 +258,7 @@ async function streamEvents(input: {
     }
   } finally {
     unsubscribe?.();
+    unsubscribeAuthority?.();
   }
 }
 

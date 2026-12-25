@@ -3,6 +3,7 @@ import {
   accountEntrySessionHeader,
   ApiErrorSchema,
   sessionRevocationReasonHeader,
+  UuidSchema,
 } from '@allrice/contracts';
 import type {
   ApiErrorCodeSchema,
@@ -88,4 +89,14 @@ export function accountDisabledReply(loginSessionId?: string) {
 export function accountDisabledProblem(loginSessionId?: string) {
   const { body, ...init } = accountDisabledReply(loginSessionId);
   return Response.json(body, init);
+}
+
+export function accountDisabledLoginId(response: Response) {
+  if (
+    response.status !== 403 ||
+    response.headers.get(sessionRevocationReasonHeader) !== accountDisabledCode
+  )
+    return undefined;
+  return UuidSchema.safeParse(response.headers.get(accountEntrySessionHeader))
+    .data;
 }

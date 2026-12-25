@@ -77,6 +77,7 @@ export {
 export { withMcpServiceTransaction } from './common.ts';
 export {
   OrganizationFeishuAdministrationError,
+  publishOrganizationFeishuApp,
   readOrganizationFeishuApp,
   updateOrganizationFeishuApp,
 } from './organization-app-administration.ts';

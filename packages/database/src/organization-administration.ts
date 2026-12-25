@@ -415,6 +415,19 @@ export async function setOrganizationAccountStatus(
       update allrice_sessions s set revoked_at=revocation_time.at,
         revocation_reason=case when expires_at>revocation_time.at then 'account_disabled' end
       from live, revocation_time where s.id=live.id`;
+        // Device revocation expires its connection and notifies every Web
+        // listener in this same commit, including devices in other tenants.
+        await tx`with devices as materialized (
+          select id from allrice_bridge_devices where owner_id=${userId} and revoked_at is null
+          order by id for no key update
+        ) update allrice_bridge_devices d set revoked_at=clock_timestamp()
+          from devices where d.id=devices.id`;
+        await tx`with jobs as materialized (
+          select id from allrice_jobs where owner_id=${userId} and cancel_requested_at is null
+            and status in ('queued','claimed','running','retry_wait','waiting_approval')
+          order by id for no key update nowait
+        ) update allrice_jobs j set cancel_requested_at=clock_timestamp(),cancel_reason='account_disabled',
+          updated_at=clock_timestamp() from jobs where j.id=jobs.id`;
       }
       await tx`update allrice_users set status=${value.active ? 'active' : 'disabled'},updated_at=now() where id=${userId}`;
       await checkRoster?.();
@@ -451,7 +464,10 @@ export async function resetOrganizationPassword(
     if (!hash || (!value.password && row.username !== snapshot?.username))
       throw new OrganizationAdministrationError('account_conflict');
     await tx`update allrice_users set password_hash=${hash},updated_at=now() where id=${userId}`;
-    await tx`update allrice_sessions set revoked_at=now() where user_id=${userId} and revoked_at is null`;
+    await tx`with live as materialized (
+      select id from allrice_sessions where user_id=${userId} and revoked_at is null
+      order by id for no key update
+    ) update allrice_sessions s set revoked_at=now() from live where s.id=live.id`;
     await audit(
       tx,
       context,

@@ -542,6 +542,7 @@ export function createDEntryNativeGateway({
       return work.run(async () => {
         let closingBrowserForWorkerFailure = false;
         let rejection = 403;
+        let rejectedLogin;
         try {
           if (stopping) throw Error('D_ENTRY_STOPPING');
           const origin = new URL(String(request.headers.origin));
@@ -684,6 +685,11 @@ export function createDEntryNativeGateway({
           )
             throw Error('D_ENTRY_BINDING');
           let login;
+          const accountLogin = account
+            ? UuidSchema.safeParse(
+                response.headers.get(accountEntrySessionHeader),
+              ).data
+            : undefined;
           if (!account && forwardLoginFrame) {
             login = {
               loginSessionId: UuidSchema.parse(
@@ -795,6 +801,7 @@ export function createDEntryNativeGateway({
               lowWaterMark: 1,
             });
           let accountCloseCode = 1000;
+          let accountCloseLogin;
           let firstCloseCause;
           const noteClose = (cause) => (firstCloseCause ??= cause);
           const connectionRef = account
@@ -807,7 +814,7 @@ export function createDEntryNativeGateway({
           let firstDownlinkFailure;
           let downlinkFrame;
           const closeAccountPeer = (code, reason) => {
-            if (peer.readyState !== WebSocket.OPEN) return;
+            if (peer?.readyState !== WebSocket.OPEN) return;
             requestedCloseCode = code;
             peer.close(code, reason);
             // A paused browser can indefinitely hold a pending send or a
@@ -1110,9 +1117,16 @@ export function createDEntryNativeGateway({
                 dEntryPageReconnectProtocol;
           });
           workerClosed = new Promise((resolve) =>
-            worker.once('close', (code) => {
+            worker.once('close', (code, reason) => {
               if (account && code !== 1000) noteClose('worker-close');
               if (
+                accountLogin &&
+                code === accountDisabledSocketCode &&
+                reason.toString() === accountLogin
+              ) {
+                accountCloseCode = code;
+                accountCloseLogin = accountLogin;
+              } else if (
                 account &&
                 accountCloseCode !== 4403 &&
                 [1011, 1012, 4401, 4403].includes(code)
@@ -1150,6 +1164,14 @@ export function createDEntryNativeGateway({
             worker.once('unexpected-response', (_, response) => {
               if ([400, 401, 403, 404, 503].includes(response.statusCode))
                 rejection = response.statusCode;
+              if (
+                accountLogin &&
+                rejection === 403 &&
+                response.headers[sessionRevocationReasonHeader] ===
+                  accountDisabledCode &&
+                response.headers[accountEntrySessionHeader] === accountLogin
+              )
+                rejectedLogin = accountLogin;
               response.resume();
               stop();
             });
@@ -2189,7 +2211,7 @@ export function createDEntryNativeGateway({
               )
                 .then(async () => {
                   if (!account || abort.signal.aborted) return;
-                  closeAccountPeer(accountCloseCode);
+                  closeAccountPeer(accountCloseCode, accountCloseLogin);
                   await browserClosed;
                 })
                 .catch(async (error) => {
@@ -2219,8 +2241,14 @@ export function createDEntryNativeGateway({
                   noteClose('downlink');
                   noteDownlinkFailure(error, false);
                   const accessClose = accountAccessFailureCloseCode(error);
-                  if (accessClose === accountDisabledSocketCode)
-                    closeAccountPeer(accountDisabledSocketCode);
+                  if (
+                    accessClose === accountDisabledSocketCode ||
+                    accountCloseCode === accountDisabledSocketCode
+                  )
+                    closeAccountPeer(
+                      accountDisabledSocketCode,
+                      accountCloseLogin ?? error?.loginSessionId,
+                    );
                   else if (accountCloseCode === 4401 || accessClose === 4401)
                     closeAccountPeer(4401);
                   else if (accountCloseCode === 4403 || accessClose === 4403)
@@ -2246,7 +2274,7 @@ export function createDEntryNativeGateway({
           }
         } catch {
           if (!peer && !socket.destroyed && !socket.writableEnded)
-            await rejectHttp(rejection);
+            await rejectHttp(rejection, rejectedLogin);
         } finally {
           abort.abort();
           if (closingBrowserForWorkerFailure) await browserClosed;

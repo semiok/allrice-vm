@@ -359,6 +359,31 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     return { f, h, vmStore, planId, store, user, makeDue, runDue, planStatus };
   }
 
+  it('preserves a stopped VM wake through freeze and requires a fresh claim after thaw', async () => {
+    const x = await retainedFixture();
+    await x.makeDue();
+    const claim = (await x.store.claim(30_000))!;
+    expect(claim.planId).toBe(x.planId);
+    await db`update allrice_users set status='disabled' where id=${x.f.binding.personId}`;
+    await expect(x.store.isCurrent(claim)).resolves.toBe(false);
+    await expect(x.store.claim(30_000)).resolves.toBeNull();
+    await db`update allrice_users set status='active' where id=${x.f.binding.personId}`;
+    await expect(x.store.readClaimStartup(claim)).resolves.toBeNull();
+    await expect(
+      x.store.settle(claim, {
+        state: 'blocked',
+        reason: 'CURRENT_AUTHORITY_DENIED',
+      }),
+    ).resolves.toBe(true);
+    expect(await x.planStatus()).toEqual({
+      state: 'waiting',
+      reason: 'ACCOUNT_DISABLED',
+    });
+    expect(await x.runDue()).toBe(true);
+    expect(await x.runDue()).toBe(false);
+    expect(await x.planStatus()).toEqual({ state: 'ready', reason: null });
+  }, 30_000);
+
   it.each(['running', 'scheduled-wake', 'compaction'] as const)(
     'meters an exact native reminder without a login in the %s VM',
     { timeout: 30000 },

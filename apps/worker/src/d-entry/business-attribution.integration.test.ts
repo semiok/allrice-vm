@@ -2182,6 +2182,39 @@ suite('4.1 account Host business attribution on PostgreSQL', () => {
     },
   );
 
+  it('pauses a running VM schedule through freeze and resumes the same native definition on thaw', async () => {
+    const f = await setup();
+    const address = {
+      id: 'frozen-schedule',
+      sessionId: f.a.address.nativeSessionId,
+    };
+    const remove = vi.fn();
+    const sweep = createDEntryBusinessScheduleRetirement({
+      host: f.host,
+      async assertHostCurrent() {},
+      native: { active: async () => [address], delete: remove },
+    });
+    const personId = f.host.personId;
+    await f.db`update allrice_users set status='disabled' where id=${personId}`;
+    try {
+      expect(await sweep(signal)).toEqual([
+        { nativeSessionId: address.sessionId, kind: 'paused' },
+      ]);
+      await expect(
+        f.issue(f.request(f.a.address), f.call(f.a)),
+      ).rejects.toThrow();
+    } finally {
+      await f.db`update allrice_users set status='active' where id=${personId}`;
+    }
+    expect(await sweep(signal)).toEqual([
+      { nativeSessionId: address.sessionId, kind: 'current' },
+    ]);
+    expect(remove).not.toHaveBeenCalled();
+    await expect(
+      f.issue(f.request(f.a.address), f.call(f.a)),
+    ).resolves.toBeDefined();
+  }, 30_000);
+
   it.each(['withdraw', 'archive', 'purge'] as const)(
     'refuses new work and retires exact native tasks with readback after %s',
     { timeout: 30_000 },

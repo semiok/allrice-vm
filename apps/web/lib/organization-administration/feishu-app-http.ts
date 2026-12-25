@@ -6,6 +6,7 @@ import { DataAccessError, IdentityError } from '@allrice/database';
 import {
   deferMcpServicesHttpReply,
   OrganizationFeishuAdministrationError,
+  publishOrganizationFeishuApp,
   readOrganizationFeishuApp,
   updateOrganizationFeishuApp,
 } from '@allrice/database/mcp-services';
@@ -35,6 +36,7 @@ async function verifyCredentials(
   fetchProvider: typeof fetch,
 ) {
   let result: { code?: unknown; tenant_access_token?: unknown } | null;
+  let accepted = false;
   try {
     const response = await fetchProvider(feishuCredentialCheckUrl, {
       method: 'POST',
@@ -47,25 +49,23 @@ async function verifyCredentials(
         app_secret: credentials.appSecret,
       }),
     });
-    if (!response.ok) {
-      await response.body?.cancel();
-      throw Error();
-    }
-    result = await response.json();
+    accepted = response.ok;
+    result = (await readAdminJson(response, 16_384)) as typeof result;
   } catch {
     throw new OrganizationFeishuAdministrationError(
       'FEISHU_VALIDATION_UNAVAILABLE',
     );
   }
   if (
+    accepted &&
     result?.code === 0 &&
     typeof result.tenant_access_token === 'string' &&
     result.tenant_access_token
   )
     return;
-  // Feishu's authentication errors 10003/10004 are invalid app ID/secret.
   throw new OrganizationFeishuAdministrationError(
-    result?.code === 10003 || result?.code === 10004
+    typeof result?.code === 'number' &&
+      [10003, 10004, 10014, 10015].includes(result.code)
       ? 'FEISHU_CREDENTIALS_INVALID'
       : 'FEISHU_VALIDATION_UNAVAILABLE',
   );
@@ -93,7 +93,7 @@ export async function organizationFeishuAppHttp(
       if (
         deferMcpServicesHttpReply(async (send) => {
           try {
-            await readOrganizationFeishuApp(
+            await publishOrganizationFeishuApp(
               context,
               organizationId,
               request.signal,
@@ -137,7 +137,7 @@ export async function organizationFeishuAppHttp(
     if (
       deferMcpServicesHttpReply(async (send) => {
         try {
-          await readOrganizationFeishuApp(
+          await publishOrganizationFeishuApp(
             context,
             organizationId,
             request.signal,
@@ -161,7 +161,7 @@ export async function organizationFeishuAppHttp(
         }
       })
     )
-      return new Response(null, { headers: replyHeaders });
+      return new Response(null, { headers });
     return Response.json(app, { headers: replyHeaders });
   } catch (error) {
     return feishuAppError(error);

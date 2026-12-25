@@ -103,7 +103,7 @@ export function createEmployeePanelsHandlers(
     async (request: Request, input: PanelRoute) => {
       const diagnostic = activePreviewDiagnostics();
       try {
-        const authenticate = bindContext?.(request);
+        const authenticate = bindContext?.(request, true);
         const params = await input.params;
         const scope = await previewPhase(diagnostic, 'panel-access', () =>
           requireEmployeePanelsContext(

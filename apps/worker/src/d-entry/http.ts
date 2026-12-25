@@ -7,6 +7,9 @@ import { z } from 'zod';
 import { TYPERT_REMOTE } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { RemoteError } from '@deepseek-ai/dsh-typert-protocol';
 import {
+  accountDisabledCode,
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
   DEntryNativeOwnerRequestSchema,
   DEntrySessionChangeRequestSchema,
   DEntryNativePrewarmAcceptedSchema,
@@ -22,6 +25,7 @@ import {
 import {
   authenticateSession,
   DataAccessError,
+  IdentityError,
   DEntryAccountMetadataConflict,
   DEntrySavedThreadUnavailable,
   requireDEntryNativeIdentity,
@@ -126,10 +130,15 @@ export async function currentDEntryRequest(
 ) {
   signal.throwIfAborted();
   await deps.assertLegacyCutover?.();
-  const context = await deps.authenticate(token, {
-    organizationId: input.organizationId,
-    workspaceId: input.selection.workspaceId,
-  });
+  const context = await deps.authenticate(
+    token,
+    {
+      organizationId: input.organizationId,
+      workspaceId: input.selection.workspaceId,
+    },
+    undefined,
+    { reportAccountDisabled: true },
+  );
   if (!context) throw new DataAccessError('authentication_required');
   const identity = await deps.identity(context, input.selection);
   signal.throwIfAborted();
@@ -172,17 +181,29 @@ type DEntryHttpProblem = {
   status: number;
   code:
     | 'AUTHENTICATION_REQUIRED'
+    | typeof accountDisabledCode
     | 'RESOURCE_NOT_FOUND'
     | typeof dEntrySavedThreadUnavailable
     | 'VALIDATION_FAILED'
     | 'CONFLICT'
     | 'DEPENDENCY_UNAVAILABLE';
   retryable?: boolean;
+  loginSessionId?: string | undefined;
 };
 
 function classifyDEntryDomainError(
   nodes: readonly object[],
 ): DEntryHttpProblem | undefined {
+  const frozen = nodes.find(
+    (node): node is IdentityError =>
+      node instanceof IdentityError && node.code === 'account_disabled',
+  );
+  if (frozen)
+    return {
+      status: 403,
+      code: accountDisabledCode,
+      loginSessionId: frozen.loginSessionId,
+    };
   for (const current of nodes) {
     if (current instanceof FollowPublicationUnavailable)
       return { status: 503, code: 'DEPENDENCY_UNAVAILABLE', retryable: true };
@@ -242,16 +263,22 @@ export function sendDEntryHttpProblem(
     response.destroy();
     return;
   }
-  const problem = options?.documentDenied
-    ? {
-        status: options.documentDenied,
-        code: 'AUTHORIZATION_DENIED' as const,
-        retryable: false,
-      }
-    : dEntryHttpProblem(error);
+  const classified = dEntryHttpProblem(error);
+  const problem: DEntryHttpProblem =
+    options?.documentDenied && classified.code !== accountDisabledCode
+      ? {
+          status: options.documentDenied,
+          code: 'AUTHORIZATION_DENIED' as const,
+          retryable: false,
+        }
+      : classified;
   response.writeHead(problem.status, {
     'content-type': 'application/json',
     'cache-control': 'no-store',
+    ...(problem.loginSessionId && {
+      [accountEntrySessionHeader]: problem.loginSessionId,
+      [sessionRevocationReasonHeader]: accountDisabledCode,
+    }),
   });
   response.end(
     JSON.stringify({
@@ -374,7 +401,11 @@ export function createDEntryHttpHandler(
       // Authenticate before buffering a native RPC's potentially large body.
       // The context used for authorization is resolved AGAIN with the parsed
       // tenant/selection; this first result never establishes that scope.
-      if (!(await deps.authenticate(token)))
+      if (
+        !(await deps.authenticate(token, undefined, undefined, {
+          reportAccountDisabled: true,
+        }))
+      )
         throw new DataAccessError('authentication_required');
       signal.throwIfAborted();
       if (statusRequest) {

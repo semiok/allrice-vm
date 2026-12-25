@@ -2104,6 +2104,47 @@ suite(
       });
     });
 
+    it('retains a native monthly receipt during account freeze and dispatches it after thaw', async () => {
+      const t = await historicalTask('latest');
+      const bound = await sqlBinding(t.id);
+      const userId = f.context.actor.id;
+      await f.db`update allrice_users set status='disabled' where id=${userId}`;
+      try {
+        await bound.receipt();
+        expect(await dispatchNextNativeRecurringOccurrence(randomUUID())).toBe(
+          false,
+        );
+        expect(
+          await materializeOrdinaryMonthlyCalendar(
+            calendar(),
+            writer,
+            reference,
+          ),
+        ).toBe(false);
+        expect(
+          await f.db`select status from allrice_automations where id=${t.id}`,
+        ).toEqual([{ status: 'enabled' }]);
+        expect(
+          await f.db`select outbox_state from allrice_native_recurring_occurrences
+          where calendar_period_id=${bound.periodId}`,
+        ).toEqual([{ outbox_state: 'pending' }]);
+        expect(
+          await f.db`select id from allrice_automation_runs where automation_id=${t.id}`,
+        ).toEqual([]);
+      } finally {
+        await f.db`update allrice_users set status='active' where id=${userId}`;
+      }
+      expect(await dispatchNextNativeRecurringOccurrence(randomUUID())).toBe(
+        true,
+      );
+      expect(await dispatchNextNativeRecurringOccurrence(randomUUID())).toBe(
+        false,
+      );
+      expect(
+        await f.db`select scheduled_for from allrice_automation_runs where automation_id=${t.id}`,
+      ).toEqual([{ scheduled_for: t.P }]);
+    });
+
     it('coalesces old P to only the latest legal missed P, then creates exactly one scheduled paid Run and future N', async () => {
       const t = await historicalTask('old'),
         first = await sqlBinding(t.id);

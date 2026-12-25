@@ -11,12 +11,18 @@ import {
   type ApiProblemOptions,
 } from '../api-error-response';
 import { executionErrorResponse } from '../execution/responses';
+import { accountDisabledProblem } from '../api-problem';
 import { getRequestContext } from './session';
 
 export const administrationHeaders = { 'Cache-Control': 'private, no-store' };
 
 export async function requireAdministrationLogin(request: Request) {
-  const context = await getRequestContext(request);
+  const context = await getRequestContext(
+    request,
+    undefined,
+    request.signal,
+    true,
+  );
   if (!context || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   return context;
@@ -39,6 +45,8 @@ export function administrationError(error: unknown) {
   )
     return privateResponse(executionErrorResponse(error));
   if (error instanceof IdentityError) {
+    if (error.code === 'account_disabled')
+      return accountDisabledProblem(error.loginSessionId);
     if (error.code === 'authentication_failed')
       return problem({
         status: 401,

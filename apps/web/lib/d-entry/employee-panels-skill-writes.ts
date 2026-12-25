@@ -77,7 +77,9 @@ async function requireSkillWrite(
   const dependencies = vocational
     ? vocationalSkillDependencies
     : employeePanelsDependencies;
-  const authenticate = originalCookie ? bindRequestContext(request) : null;
+  const authenticate = originalCookie
+    ? bindRequestContext(request, true)
+    : null;
   const scope = await requireEmployeePanelsContext(
     request,
     instanceId,
@@ -170,7 +172,7 @@ function skillWriteError(
   } else response = employeeHubErrorResponse(error);
   for (const [header, value] of Object.entries(workbenchFileHeaders))
     response.headers.set(header, value);
-  withEmployeePanelAccessLoss(response, error);
+  response = withEmployeePanelAccessLoss(response, error);
   return operation === 'confirm' || operation === 'preview'
     ? addSkillSourceErrorReason(response, error, operation)
     : response;

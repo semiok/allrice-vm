@@ -349,6 +349,7 @@ async function authenticatedDevice(token: string) {
       d.protocol_version, d.capabilities, d.token_hash, d.last_seen_at, d.created_at,
       d.revoked_at, t.metadata
     from allrice_bridge_devices d
+    join allrice_users u on u.id=d.owner_id and u.status='active'
     left join allrice_execution_targets t on t.organization_id=d.organization_id
       and t.workspace_id=d.workspace_id and t.kind='rice_bridge'
       and t.target_key='bridge.'||d.id::text
@@ -357,6 +358,26 @@ async function authenticatedDevice(token: string) {
   const row = rows[0];
   if (!row) throw new BridgeDataError('device_unauthorized');
   return row;
+}
+
+export async function lockCurrentBridgeDevice(
+  tx: postgres.TransactionSql,
+  deviceId: string,
+) {
+  const [device] = await tx`
+    select id from allrice_bridge_devices
+    where id=${deviceId} and revoked_at is null for share`;
+  if (!device) throw new BridgeDataError('device_unauthorized');
+}
+
+async function touchCurrentBridgeDevice(
+  tx: postgres.TransactionSql,
+  deviceId: string,
+) {
+  const [device] = await tx`
+    update allrice_bridge_devices set last_seen_at=now(),updated_at=now()
+    where id=${deviceId} and revoked_at is null returning id`;
+  if (!device) throw new BridgeDataError('device_unauthorized');
 }
 
 export async function createBridgePairing(
@@ -373,11 +394,13 @@ export async function createBridgePairing(
     insert into allrice_bridge_pairing_codes (
       id, organization_id, workspace_id, owner_id, device_name,
       code_hash, expires_at
-    ) values (
+    ) select
       ${id}, ${context.organizationId}, ${parsed.workspaceId}, ${ownerId},
       ${parsed.deviceName}, ${sha256(code)}, now() + interval '10 minutes'
-    ) returning expires_at
+    from allrice_users u where u.id=${ownerId} and u.status='active'
+    returning expires_at
   `;
+  if (!rows[0]) throw new DataAccessError('authorization_denied');
   await audit({
     organizationId: context.organizationId,
     workspaceId: parsed.workspaceId,
@@ -676,12 +699,16 @@ export async function heartbeatBridgeDevice(token: string, input?: unknown) {
 export async function bridgeDeviceStatus(token: string) {
   const device = await authenticatedDevice(token);
   const sql = getDatabase();
-  const grants = await sql<GrantRow[]>`
-    select id, device_id, label, root_fingerprint, created_at, revoked_at
-    from allrice_bridge_folder_grants
-    where device_id = ${device.id} and revoked_at is null order by created_at
-  `;
-  return { device: mapDevice(device), grants: grants.map(mapGrant) };
+  const grants = await sql<(GrantRow | { id: null })[]>`
+    select g.id,g.device_id,g.label,g.root_fingerprint,g.created_at,g.revoked_at
+    from allrice_bridge_devices d
+    left join allrice_bridge_folder_grants g on g.device_id=d.id and g.revoked_at is null
+    where d.id=${device.id} and d.revoked_at is null order by g.created_at`;
+  if (!grants.length) throw new BridgeDataError('device_unauthorized');
+  return {
+    device: mapDevice(device),
+    grants: grants.flatMap((grant) => (grant.id ? [mapGrant(grant)] : [])),
+  };
 }
 
 export async function revokeCurrentBridgeDevice(token: string) {
@@ -917,6 +944,7 @@ export async function claimNextBridgeWorkspaceSelection(token: string) {
   const leaseToken = randomUUID();
   const sql = getDatabase();
   const request = await sql.begin(async (transaction) => {
+    await touchCurrentBridgeDevice(transaction, device.id);
     await transaction`
       update allrice_bridge_workspace_selection_requests
       set status = 'failed', completed_at = now(), updated_at = now(),
@@ -936,10 +964,6 @@ export async function claimNextBridgeWorkspaceSelection(token: string) {
       from candidate where request.id = candidate.id
       returning request.id, request.device_id, request.status,
         request.lease_token, request.requested_at
-    `;
-    await transaction`
-      update allrice_bridge_devices set last_seen_at = now(), updated_at = now()
-      where id = ${device.id}
     `;
     return rows[0] ?? null;
   });
@@ -962,9 +986,13 @@ export async function completeBridgeWorkspaceSelection(
       errorCode: parsed.errorCode ?? null,
     });
     const [late] = await sql<{ status: 'failed' | 'canceled' }[]>`
+      with live as materialized (
+        select id as live_id from allrice_bridge_devices where id=${device.id}
+          and revoked_at is null for share
+      )
       update allrice_bridge_workspace_selection_requests set
         late_receipt=${sql.json(receipt)},late_receipt_at=coalesce(late_receipt_at,clock_timestamp())
-      where id=${requestId} and device_id=${device.id} and lease_token=${parsed.leaseToken}
+      from live where id=${requestId} and device_id=live.live_id and lease_token=${parsed.leaseToken}
         and (status='canceled' or (status='failed' and error_code='selection_timeout'))
         and (late_receipt is null or late_receipt=${sql.json(receipt)})
       returning status`;
@@ -1001,11 +1029,15 @@ export async function completeBridgeWorkspaceSelection(
     if (!grants[0]) throw new BridgeDataError('grant_missing');
   }
   const rows = await sql<{ id: string }[]>`
+    with live as materialized (
+      select id as live_id from allrice_bridge_devices where id=${device.id}
+        and revoked_at is null for share
+    )
     update allrice_bridge_workspace_selection_requests set
       status = ${parsed.status}, selected_grant_id = ${parsed.grantId ?? null},
       error_code = ${parsed.errorCode ?? null}, completed_at = now(),
       updated_at = now()
-    where id = ${requestId} and device_id = ${device.id}
+    from live where id = ${requestId} and device_id = live.live_id
       and lease_token = ${parsed.leaseToken} and status = 'claimed'
     returning id
   `;
@@ -1082,7 +1114,7 @@ export async function claimNextBridgeCommand(token: string) {
         await transaction`update allrice_bridge_commands set status='canceled',error_code='FOLDER_RULE_UNAVAILABLE',completed_at=clock_timestamp(),updated_at=clock_timestamp() where id=${candidate.id} and status='queued'`;
         return null;
       }
-    }
+    } else await touchCurrentBridgeDevice(transaction, device.id);
     const rows = await transaction<CommandRow[]>`
       with candidate as (
         select c.id from allrice_bridge_commands c
@@ -1103,14 +1135,6 @@ export async function claimNextBridgeCommand(token: string) {
         command.lease_token, command.created_at, command.timeout_at,
         command.result, command.summary, command.error_code
     `;
-    // Folder admission has already frozen the real heartbeat with a SHARE
-    // lock. Do not upgrade it after the command: concurrent claim/revocation
-    // would invert the lock order. The existing heartbeat owns its timestamp.
-    if (!candidate.folder_event_id)
-      await transaction`
-        update allrice_bridge_devices set last_seen_at = now(), updated_at = now()
-        where id = ${device.id}
-      `;
     return rows[0] ?? null;
   });
   return command ? mapCommand(command) : null;
@@ -1153,11 +1177,15 @@ export async function completeBridgeCommand(
     }
   }
   const rows = await sql<CommandRow[]>`
+    with live as materialized (
+      select id as live_id from allrice_bridge_devices where id=${device.id}
+        and revoked_at is null for share
+    )
     update allrice_bridge_commands set
       status = ${parsed.status}, result = ${sql.json(toJsonValue(parsed.output ?? null))},
       summary = ${parsed.summary}, error_code = ${parsed.errorCode ?? null},
       completed_at = now(), updated_at = now()
-    where id = ${commandId} and device_id = ${device.id}
+    from live where id = ${commandId} and device_id = live.live_id
       and lease_token = ${parsed.leaseToken}
       and ((status in ('claimed', 'running') and timeout_at > now())
         or (capability like 'local.file.%' and status in ('claimed','running','unknown','canceled','expired')))
@@ -1176,9 +1204,13 @@ export async function completeBridgeCommand(
       errorCode: parsed.errorCode ?? null,
     });
     const [late] = await sql<{ id: string }[]>`
+      with live as materialized (
+        select id as live_id from allrice_bridge_devices where id=${device.id}
+          and revoked_at is null for share
+      )
       update allrice_bridge_commands set
         late_receipt=${sql.json(receipt)},late_receipt_at=coalesce(late_receipt_at,clock_timestamp())
-      where id=${commandId} and device_id=${device.id} and lease_token=${parsed.leaseToken}
+      from live where id=${commandId} and device_id=live.live_id and lease_token=${parsed.leaseToken}
         and capability not like 'local.file.%'
         and (status in ('expired','canceled','unknown') or (status in ('claimed','running') and timeout_at<=now()))
         and (late_receipt is null or late_receipt=${sql.json(receipt)})

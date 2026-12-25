@@ -23,6 +23,9 @@ import {
   accountFramePrefix,
   accountMuxSeatStream,
   accountMuxStreamLimit,
+  accountDisabledSocketCode,
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
   accountPortalDeadlineHeader,
   brandMediaRelease,
   brandMediaConversationSelector,
@@ -2149,7 +2152,15 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           };
           const response = await readAccountResponse(login);
           expect(response.status).toBe(403);
-          expect(await response.text()).toBe('');
+          expect(response.headers.get(accountEntrySessionHeader)).toBe(
+            context.sessionId,
+          );
+          expect(response.headers.get(sessionRevocationReasonHeader)).toBe(
+            'ACCOUNT_DISABLED',
+          );
+          expect(await response.json()).toMatchObject({
+            error: { code: 'ACCOUNT_DISABLED' },
+          });
           expect(disable).toHaveBeenCalledOnce();
           expect(active.receipts).toEqual([]);
         } finally {
@@ -2258,6 +2269,10 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 };
                 const reply = await readAccountResponse(login);
                 expect(reply.status).toBe(disabled ? 403 : 401);
+                if (disabled)
+                  expect(reply.headers.get(accountEntrySessionHeader)).toBe(
+                    context.sessionId,
+                  );
                 expect(failedCarrier).toHaveBeenCalledOnce();
                 expect(active.receipts).toEqual([]);
                 continue;
@@ -2300,7 +2315,9 @@ it.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                     peer.ping(accountBrowserPresencePing);
                   } else refresh.resolve();
                 }
-                expect((await closed)[0]).toBe(disabled ? 4403 : 4401);
+                const [code, reason] = await closed;
+                expect(code).toBe(disabled ? accountDisabledSocketCode : 4401);
+                if (disabled) expect(reason.toString()).toBe(context.sessionId);
                 if (!presence) expect(failedCarrier).toHaveBeenCalledOnce();
                 expect(
                   active.receipts.filter(

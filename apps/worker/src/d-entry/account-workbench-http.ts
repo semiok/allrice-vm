@@ -37,7 +37,11 @@ import {
   accountStartupTarget,
   type AccountStartupSelection,
   accountFirstEntryResult,
+  accountDisabledSocketCode,
+  accountDisabledCode,
+  accountEntrySessionHeader,
   accountFramePrefix,
+  sessionRevocationReasonHeader,
   isAccountAccessRestorationBatch,
   isAccountAccessRevocationBatch,
   accountPortalDeadlineHeader,
@@ -878,7 +882,10 @@ export function createDEntryAccountWorkbenchHandlers(
         ...(workspace && { workspaceId: workspace }),
       },
       undefined,
-      options && { recordActivity: 'recordActivity' in options },
+      {
+        recordActivity: options !== undefined && 'recordActivity' in options,
+        reportAccountDisabled: true,
+      },
     );
     signal.throwIfAborted();
     if (
@@ -1454,7 +1461,11 @@ export function createDEntryAccountWorkbenchHandlers(
       const observedNavigation = Boolean(brandMedia || navigation);
       if (!brandMedia && !navigation && operation !== 'delegation') {
         try {
-          if (!(await dependencies.authenticate(token)))
+          if (
+            !(await dependencies.authenticate(token, undefined, undefined, {
+              reportAccountDisabled: true,
+            }))
+          )
             throw new DataAccessError('authentication_required');
         } catch (error) {
           // The login can still be valid after losing its last tenant. Let
@@ -2637,12 +2648,19 @@ export function createDEntryAccountWorkbenchHandlers(
       : dEntryHttpProblem(error).status;
   }
 
-  function closePeer(peer: WebSocket, status: number, revoked?: AbortSignal) {
+  function closePeer(
+    peer: WebSocket,
+    status: number,
+    loginSessionId?: string,
+    revoked?: AbortSignal,
+  ) {
     if (peer.readyState !== WebSocket.OPEN) return;
     const revokedStatus = revoked?.aborted
       ? muxFailureStatus(revoked.reason)
       : undefined;
-    if (status === 401 || revokedStatus === 401) peer.close(4401);
+    if ((status === 403 || revokedStatus === 403) && loginSessionId)
+      peer.close(accountDisabledSocketCode, loginSessionId);
+    else if (status === 401 || revokedStatus === 401) peer.close(4401);
     else if (status === 404 || revokedStatus === 404) {
       peer.send(accountFramePrefix + JSON.stringify({ type: 'revoked' }));
       peer.close(4403);
@@ -2673,11 +2691,12 @@ export function createDEntryAccountWorkbenchHandlers(
     const signal = signalLink.signal;
     const connection: { peer?: WebSocket } = {};
     let firstCloseCause: string | undefined;
+    let document: DEntryAccountDocument | undefined;
     function closeMux(cause: string, status: number, revoked?: AbortSignal) {
       firstCloseCause ??= cause;
-      if (connection.peer) closePeer(connection.peer, status, revoked);
+      if (connection.peer)
+        closePeer(connection.peer, status, document?.loginSessionId, revoked);
     }
-    let document: DEntryAccountDocument | undefined;
     let admission: Awaited<ReturnType<typeof enter>> | undefined;
     try {
       if (
@@ -2920,7 +2939,7 @@ export function createDEntryAccountWorkbenchHandlers(
             const { status } = dEntryHttpProblem(error);
             // An uncertain read cannot renew presence. Leave recovery of the
             // native connection to its existing owner.
-            if (status === 401 || status === 404) {
+            if (status === 401 || status === 403 || status === 404) {
               const failure =
                 status === 404 &&
                 !(error instanceof DEntryAccountBrowserRevoked) &&
@@ -2932,7 +2951,7 @@ export function createDEntryAccountWorkbenchHandlers(
               const confirmed = muxFailureStatus(failure);
               closeMux(
                 'browser-presence',
-                confirmed === 401 ? confirmed : status,
+                confirmed === 401 || confirmed === 403 ? confirmed : status,
                 admitted.revoked,
               );
               stop.abort(failure);
@@ -3695,13 +3714,17 @@ export function createDEntryAccountWorkbenchHandlers(
       }
     } catch (error) {
       const { peer } = connection;
-      const status = dEntryHttpProblem(error).status;
+      const { status, loginSessionId } = dEntryHttpProblem(error);
       if (!peer) {
         if (!socket.destroyed)
           socket.end(
             'HTTP/1.1 ' +
               status +
-              ' Account Workbench\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+              ' Account Workbench\r\nConnection: close\r\n' +
+              (loginSessionId
+                ? `${accountEntrySessionHeader}: ${loginSessionId}\r\n${sessionRevocationReasonHeader}: ${accountDisabledCode}\r\n`
+                : '') +
+              'Content-Length: 0\r\n\r\n',
           );
       } else closeMux('mux', muxFailureStatus(error), document?.revoked);
     } finally {

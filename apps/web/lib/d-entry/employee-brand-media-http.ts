@@ -488,7 +488,7 @@ async function bootstrapEmployeeBrandMedia(
       throw new DataAccessError('authorization_denied');
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(4500)]);
     const context = await observeAccountRead(signal, () =>
-      getRequestContext(request),
+      getRequestContext(request, undefined, undefined, true),
     );
     const token = new NextRequest(request.url, {
       headers: request.headers,

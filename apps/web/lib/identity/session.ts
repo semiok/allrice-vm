@@ -94,7 +94,8 @@ export async function getRequestContext(
     if (
       scopedSettings &&
       !(signal?.aborted && error === signal.reason) &&
-      error instanceof IdentityError
+      error instanceof IdentityError &&
+      error.code !== 'account_disabled'
     )
       return null;
     throw error;

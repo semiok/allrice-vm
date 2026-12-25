@@ -30,6 +30,7 @@ import {
   CompanyAssetDirectorySchema,
   CompanyAssetRevisionSchema,
   CompanyAssetSchema,
+  accountEntrySessionHeader,
   withheldWriteReceiptHeader,
 } from '@allrice/contracts';
 import { tenantValidationFixture } from '../../../../packages/database/src/tenant-validation.fixture.ts';
@@ -156,11 +157,19 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
               parts[5]!,
               async (_url, init) => {
                 const { app_secret } = JSON.parse(String(init?.body));
-                return Response.json(
-                  app_secret === 'bad-fixture-secret'
-                    ? { code: 10004 }
-                    : { code: 0, tenant_access_token: 'fixture-tenant-token' },
-                );
+                if (app_secret === 'bad-fixture-secret')
+                  return Response.json({ code: 10014 }, { status: 400 });
+                if (app_secret === 'bad-disabled-fixture-secret')
+                  return Response.json({ code: 10015 });
+                if (app_secret === 'oversize-fixture-secret')
+                  return Response.json({
+                    code: 0,
+                    tenant_access_token: 'x'.repeat(17_000),
+                  });
+                return Response.json({
+                  code: 0,
+                  tenant_access_token: 'fixture-tenant-token',
+                });
               },
             );
             res.writeHead(
@@ -321,6 +330,31 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
           .getByRole('alert')
           .filter({ hasText: /飞书未通过校验/ })
           .waitFor();
+        const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+        for (const [appSecret, status, code] of [
+          ['bad-disabled-fixture-secret', 400, 'FEISHU_CREDENTIALS_INVALID'],
+          ['oversize-fixture-secret', 503, 'FEISHU_VALIDATION_UNAVAILABLE'],
+        ] as const) {
+          const invalid = await context.request.put(endpoint, {
+            headers: {
+              origin,
+              'x-allrice-expected-session-id': admin.sessionId!,
+            },
+            data: {
+              action: 'credentials',
+              expectedRevision: 0,
+              appId: 'cli_firstfixture',
+              appSecret,
+            },
+          });
+          expect(invalid.status()).toBe(status);
+          expect(await invalid.json()).toMatchObject({ error: { code } });
+        }
+        expect(await (await context.request.get(endpoint)).json()).toEqual({
+          appId: null,
+          enabled: false,
+          revision: 0,
+        });
         await secret.fill('valid-first-fixture-secret');
         await section.getByRole('button', { name: '校验并保存' }).click();
         await section.getByText('已停用', { exact: true }).waitFor();
@@ -423,6 +457,70 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
       await context.close();
     }
   });
+
+  it('shows the committed Feishu receipt after the editor retires during PUT', async () => {
+    const admin = (await authenticateSession(adminToken))!;
+    const company = await createManagedOrganization(admin, {
+      name: '飞书写回执会话隔离',
+    });
+    const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+    const context = await browser.newContext();
+    await context.addCookies([
+      { name: 'fixture_session', value: adminToken, url: origin },
+    ]);
+    const page = await context.newPage();
+    const staged = deferred(),
+      release = deferred();
+    try {
+      await page.goto(origin);
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await page.getByRole('tab', { name: '应用与电脑' }).click();
+      const section = page.getByRole('region', { name: '企业飞书应用' });
+      await section.getByText('未配置', { exact: true }).waitFor();
+      await page.route(endpoint, async (route) => {
+        if (route.request().method() !== 'PUT') return route.continue();
+        const saved = await route.fetch();
+        expect(saved.status()).toBe(200);
+        staged.resolve();
+        await release.promise;
+        await route.fulfill({
+          status: 503,
+          headers: { [withheldWriteReceiptHeader]: '1' },
+          json: { error: { code: 'DEPENDENCY_UNAVAILABLE' } },
+        });
+      });
+      await section.getByLabel('App ID').fill('cli_receiptfixture');
+      await section.getByLabel('App Secret').fill('synthetic-rotating-secret');
+      await section.getByRole('button', { name: '校验并保存' }).click();
+      await staged.promise;
+      const replacement = await createSession(admin.actor.id);
+      await context.addCookies([
+        { name: 'fixture_session', value: replacement.token, url: origin },
+        { name: 'allrice_login_receipt', value: replacement.id, url: origin },
+      ]);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await section
+        .getByRole('alert')
+        .filter({ hasText: '管理员登录已变更' })
+        .waitFor();
+      expect(await section.getByLabel('App Secret').count()).toBe(0);
+      release.resolve();
+      await section
+        .getByRole('status')
+        .filter({ hasText: '飞书应用配置已提交' })
+        .waitFor();
+      const current = await context.request.get(endpoint);
+      expect(current.headers()[accountEntrySessionHeader]).toBe(replacement.id);
+      expect(await current.json()).toEqual({
+        appId: 'cli_receiptfixture',
+        enabled: false,
+        revision: 1,
+      });
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  }, 30_000);
 
   it('keeps a committed reset and retires stale people responses', async () => {
     const admin = (await authenticateSession(adminToken))!;

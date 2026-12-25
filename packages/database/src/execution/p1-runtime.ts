@@ -487,6 +487,7 @@ export async function createManagedBrowserTask(
      and run.workspace_id = t.workspace_id
      and run.owner_id = ${context.policySnapshot.subjectId}
      and run.state in ('queued', 'running')
+    join allrice_users owner on owner.id=run.owner_id and owner.status='active'
     join allrice_jobs job
       on job.id = ${context.jobId}
      and job.organization_id = run.organization_id
@@ -608,6 +609,9 @@ export async function startManagedBrowserTask(input: {
   const lease = ManagedBrowserExecutionLeaseSchema.parse(input.lease);
   const sql = getDatabase();
   const outcome = await sql.begin(async (transaction) => {
+    const [owner] = await transaction`select id from allrice_users
+      where id=${input.context.policySnapshot.subjectId} and status='active' for share nowait`;
+    if (!owner) return { kind: 'not_found' as const };
     const rows = await transaction<
       (BrowserTaskRow & {
         target_concurrency_limit: number;
@@ -759,19 +763,31 @@ export async function isManagedBrowserTaskCancelRequested(input: {
 }) {
   const sql = getDatabase();
   const rows = await sql<
-    { cancel_requested_at: Date | null; status: BrowserTaskRow['status'] }[]
+    {
+      cancel_requested_at: Date | null;
+      owner_active: boolean;
+      status: BrowserTaskRow['status'];
+    }[]
   >`
-    select cancel_requested_at, status
-    from allrice_managed_browser_tasks
-    where id = ${UuidSchema.parse(input.taskId)}
-      and organization_id = ${UuidSchema.parse(input.organizationId)}
-      and workspace_id = ${UuidSchema.parse(input.workspaceId)}
-      and run_id = ${UuidSchema.parse(input.runId)}
+    select coalesce(t.cancel_requested_at,j.cancel_requested_at) cancel_requested_at,
+      owner.status='active' as owner_active,t.status
+    from allrice_managed_browser_tasks t
+    join allrice_runs r on r.id=t.run_id and r.organization_id=t.organization_id and r.workspace_id=t.workspace_id
+    join allrice_users owner on owner.id=r.owner_id
+    left join allrice_jobs j on j.id=t.job_id and j.run_id=r.id
+      and j.organization_id=t.organization_id and j.workspace_id=t.workspace_id
+    where t.id = ${UuidSchema.parse(input.taskId)}
+      and t.organization_id = ${UuidSchema.parse(input.organizationId)}
+      and t.workspace_id = ${UuidSchema.parse(input.workspaceId)}
+      and t.run_id = ${UuidSchema.parse(input.runId)}
   `;
   const row = rows[0];
   if (!row) throw new DataAccessError('not_found');
   return {
-    requested: row.cancel_requested_at !== null || row.status === 'canceled',
+    requested:
+      row.cancel_requested_at !== null ||
+      row.status === 'canceled' ||
+      !row.owner_active,
     requestedAt: row.cancel_requested_at?.toISOString() ?? null,
     status: row.status,
   };

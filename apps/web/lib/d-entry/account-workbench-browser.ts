@@ -2769,12 +2769,15 @@ export function createAccountWorkbenchBrowser(
     { once: true },
   );
   let accountRevocation: Promise<boolean> | undefined;
-  function retireFrozenLogin(proven = true) {
+  function retireFrozenLogin(
+    proven = true,
+    reason: 'denied' | 'sign-in' = 'denied',
+  ) {
     accountRevocation = retireAccountDisabledLogin(loginSessionId, {
       sourceId: authSourceId,
       onRetire: clearRetiredLoginDrafts,
     });
-    cancel('denied');
+    cancel(reason);
     if (proven) clearRetiredLoginDrafts();
   }
 
@@ -8325,8 +8328,9 @@ export function createAccountWorkbenchBrowser(
                 peer.controller.abort();
                 if (connectingAccount === accountId) {
                   if (event.code === accountDisabledSocketCode)
-                    retireFrozenLogin();
-                  else if (event.code === 4401) cancel('sign-in');
+                    retireFrozenLogin(event.reason === loginSessionId);
+                  else if (event.code === 4401)
+                    retireFrozenLogin(false, 'sign-in');
                   else if (event.code === 4403) retireFrozenLogin(false);
                   else void revalidate(event.code === 1012, draft);
                 }

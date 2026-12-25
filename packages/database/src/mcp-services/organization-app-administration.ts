@@ -47,7 +47,21 @@ export async function readOrganizationFeishuApp(
   context: RequestContext,
   organizationIdInput: string,
   signal: AbortSignal = AbortSignal.timeout(5_000),
-  send?: (app: OrganizationFeishuApp) => void,
+) {
+  signal.throwIfAborted();
+  const sql = getDatabase();
+  const organizationId = UuidSchema.parse(organizationIdInput);
+  await requireCurrentPlatformAdmin(context, sql, false);
+  const app = await readApp(sql, organizationId);
+  signal.throwIfAborted();
+  return app;
+}
+
+export async function publishOrganizationFeishuApp(
+  context: RequestContext,
+  organizationIdInput: string,
+  signal: AbortSignal,
+  send: (app: OrganizationFeishuApp) => void,
 ) {
   const sql = getDatabase();
   const organizationId = UuidSchema.parse(organizationIdInput);
@@ -59,8 +73,7 @@ export async function readOrganizationFeishuApp(
       await tx`select id from allrice_organizations where id=${organizationId} for share`;
       await requireCurrentPlatformAdmin(context, tx);
       const app = await readApp(tx, organizationId);
-      if (send) publication.publish(() => send(app));
-      return app;
+      publication.publish(() => send(app));
     },
   );
 }

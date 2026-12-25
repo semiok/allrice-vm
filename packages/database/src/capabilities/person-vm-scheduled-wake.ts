@@ -449,11 +449,13 @@ async function readClaimStartup(
   // Recheck the immutable stopped source and its original receipt here.
   const [plan] = await tx<PlanRow[]>`
   select p.* from ${wakeBinding(tx, claim)} vm
+  join allrice_users u on u.id=vm.person_id and u.status='active'
   cross join lateral (${wakeReceipt(tx)}) receipt
   join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
   where p.plan_id=${claim.planId} and p.claim_id=${claim.claimId}
     and receipt.result='succeeded' and p.state='claimed'
     and p.claim_until>clock_timestamp() and p.revoked_at is null
+    and p.reason is distinct from 'ACCOUNT_DISABLED'
     and p.target_at=${claim.targetAt}
     ${lock ? tx`for share of p` : tx``}`;
   if (
@@ -663,6 +665,7 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
             ${plan.planId},${[...plan.receiptIds]}::uuid[],${plan.targetAt},${plan.wakeAt},
             case when ${plan.targetAt}::timestamptz is null then 'empty' else 'waiting' end
           from person_virtual_machines vm
+          join allrice_users u on u.id=vm.person_id and u.status='active'
           where vm.person_id=${plan.personId} and vm.organization_id=${plan.organizationId}
             and vm.vm_id=${plan.vmId} and vm.instance_id=${plan.instanceId}
             and vm.lease_epoch=${plan.leaseEpoch} and vm.phase='running'
@@ -684,6 +687,7 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
           PlanRow[]
         >`select w.* from person_vm_scheduled_wakes w
           join person_virtual_machines vm using (person_id,organization_id,vm_id,instance_id,lease_epoch)
+          join allrice_users u on u.id=vm.person_id and u.status='active'
           where w.plan_id=${plan.planId} and w.person_id=${plan.personId}
             and w.revoked_at is null and vm.phase='running'
             and not ${hasInvalidation(tx, plan.receiptIds)}`;
@@ -710,6 +714,7 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
             retry_at=null,attempts=w.attempts+1,reason=null,updated_at=now()
           from (
             select p.plan_id, vm.instance_id, vm.lease_epoch from person_virtual_machines vm
+            join allrice_users u on u.id=vm.person_id and u.status='active'
             cross join lateral (${wakeReceipt(tx)}) receipt
             join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
             where vm.phase in ('stopped','cold') and vm.disk_retained
@@ -787,11 +792,13 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
 
     async isCurrent(claim: ScheduledWakeClaim): Promise<boolean> {
       const [row] = await sql`select 1 from ${wakeBinding(sql, claim)} vm
+        join allrice_users u on u.id=vm.person_id and u.status='active'
         cross join lateral (${wakeReceipt(sql)}) receipt
         join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(sql)}
         where p.plan_id=${claim.planId} and receipt.result='succeeded'
           and p.claim_id=${claim.claimId} and p.state='claimed' and p.claim_until>now()
           and p.revoked_at is null
+          and p.reason is distinct from 'ACCOUNT_DISABLED'
           and not ${hasInvalidation(sql, claim.receiptIds)}`;
       return !!row;
     },
@@ -972,22 +979,29 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
     ): Promise<boolean> {
       return sql.begin(async (tx) => {
         let outcome = result;
+        const stopped =
+          (outcome.state === 'waiting' || outcome.state === 'blocked') &&
+          (await stoppedWakeExists(tx, claim));
         if (
           (outcome.state === 'waiting' ||
             (outcome.state === 'blocked' &&
               outcome.reason === 'RETRY_LIMIT')) &&
-          !(await stoppedWakeExists(tx, claim))
+          !stopped
         )
           outcome = { state: 'unknown', reason: 'START_UNCONFIRMED' };
         const reason = 'reason' in outcome ? outcome.reason : null;
         const retryDelayMs =
           outcome.state === 'waiting' ? outcome.retryDelayMs : null;
+        const suspended = tx`reason='ACCOUNT_DISABLED' and ${stopped}`;
         const [row] = await tx<
           (PlanRow & { reason: string | null })[]
         >`update person_vm_scheduled_wakes
-          set state=case when revoked_at is not null then 'blocked' else ${outcome.state} end,
+          set state=case when revoked_at is not null then 'blocked'
+              when ${suspended} then 'waiting' else ${outcome.state} end,
             claim_id=null,claim_until=null,
-            reason=case when revoked_at is not null then 'STALE_PLAN' else ${reason} end,
+            attempts=case when revoked_at is null and ${suspended} then attempts-1 else attempts end,
+            reason=case when revoked_at is not null then 'STALE_PLAN'
+              when ${suspended} then 'ACCOUNT_DISABLED' else ${reason} end,
             retry_at=case when revoked_at is null then
               now()+${retryDelayMs}::double precision * interval '1 millisecond' end,
             updated_at=now()

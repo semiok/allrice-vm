@@ -356,6 +356,19 @@ describe('sidebar browser Web host transport', () => {
           allowEgress.resolve();
         }
 
+        const interrupted = connect();
+        const frozenWorker = once(carrier, 'connection');
+        await once(interrupted, 'open');
+        const [frozenPeer] = await frozenWorker;
+        fixture.frozenLogin = fixture.loginSessionId;
+        const interruptedClose = once(interrupted, 'close');
+        // Worker sees the freeze first and terminates before Web's listener.
+        frozenPeer.terminate();
+        const [freezeCode, freezeLogin] = await interruptedClose;
+        expect(freezeCode).toBe(accountDisabledSocketCode);
+        expect(freezeLogin.toString()).toBe(fixture.loginSessionId);
+        fixture.frozenLogin = undefined;
+
         const replaced = connect();
         const workerConnection = once(carrier, 'connection');
         await once(replaced, 'open');

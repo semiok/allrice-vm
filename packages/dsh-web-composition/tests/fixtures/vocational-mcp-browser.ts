@@ -422,7 +422,12 @@ export async function exerciseVocationalMcp(
       ),
     );
     expect(fixture.directoryReads()).toBe(reads);
-    await popup.getByRole('button', { name: '完成授权', exact: true }).click();
+    await Promise.all([
+      popup.waitForEvent('close'),
+      popup
+        .getByRole('button', { name: '完成授权', exact: true })
+        .click({ noWaitAfter: true }),
+    ]);
   }
   async function disconnect(name: string) {
     const detail = dialog(name);

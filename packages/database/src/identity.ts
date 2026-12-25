@@ -170,14 +170,15 @@ export async function readAccountDisabledLogin(
   sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
 ) {
   const [disabled] = await sql<{ id: string }[]>`
-    select id from allrice_sessions
+    select s.id from allrice_sessions s
+    join allrice_users u on u.id=s.user_id and u.status='disabled'
     where ${
       'token' in login
-        ? sql`token_hash=${hashOpaqueToken(login.token)}`
-        : sql`id=${login.loginSessionId}`
+        ? sql`s.token_hash=${hashOpaqueToken(login.token)}`
+        : sql`s.id=${login.loginSessionId}`
     }
-      and (${login.personId ?? null}::uuid is null or user_id=${login.personId ?? null})
-      and revocation_reason='account_disabled' and expires_at>clock_timestamp()`;
+      and (${login.personId ?? null}::uuid is null or s.user_id=${login.personId ?? null})
+      and s.revocation_reason='account_disabled' and s.expires_at>clock_timestamp()`;
   return disabled?.id;
 }
 
@@ -192,6 +193,7 @@ export async function readAccountDisabledLogins(
       ${logins.map(({ personId }) => personId)}::uuid[]
     ) principal(session_id, person_id)
     join allrice_sessions s on s.id=principal.session_id and s.user_id=principal.person_id
+    join allrice_users u on u.id=s.user_id and u.status='disabled'
     where s.revocation_reason='account_disabled' and s.expires_at>clock_timestamp()`;
   return new Set(rows.map(({ id }) => id));
 }
@@ -752,7 +754,7 @@ export async function authenticateSession(
   token: string,
   tenant?: SessionTenant,
   expectedAccountKind?: 'employee',
-  options?: { recordActivity: boolean },
+  options?: { recordActivity?: boolean; reportAccountDisabled?: boolean },
 ): Promise<RequestContext | null> {
   const record = options?.recordActivity === true;
   const login = await resolveSessionContext(
@@ -762,6 +764,10 @@ export async function authenticateSession(
     record ? { auditTenantDenials: true } : undefined,
   );
   const context = login?.context ?? null;
+  if (!context && options?.reportAccountDisabled) {
+    const frozen = await readAccountDisabledLogin({ token });
+    if (frozen) throw new IdentityError('account_disabled', frozen);
+  }
   // An execution may hold a share lock on this login while awaiting another
   // authenticated request. Activity recording must never wait for that lock.
   if (context && record)

@@ -190,6 +190,7 @@ export const McpServiceOAuthPopupMessageSchema = z.strictObject({
 });
 
 export const McpServiceErrorCodeSchema = z.enum([
+  'ACCOUNT_DISABLED',
   'MCP_INVALID_REQUEST',
   'MCP_AUTHENTICATION_REQUIRED',
   'MCP_AUTHORIZATION_DENIED',

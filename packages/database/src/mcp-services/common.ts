@@ -1,4 +1,4 @@
-import type { RequestContext } from '@allrice/contracts';
+import { accountDisabledCode, type RequestContext } from '@allrice/contracts';
 import type {
   McpServiceAppKey,
   McpServiceErrorCode,
@@ -7,6 +7,7 @@ import type postgres from 'postgres';
 import { readContentPrincipal } from '../content-maintenance.ts';
 import { getDatabase } from '../core/client.ts';
 import { withRetryableTransaction } from '../core/transaction-retries.ts';
+import { IdentityError } from '../identity.ts';
 
 export class McpServiceError extends Error {
   constructor(public readonly code: McpServiceErrorCode) {
@@ -39,8 +40,19 @@ export function isConfirmedMcpPublicationRollback(error: unknown) {
 export function mcpServiceProblem(error: unknown): {
   code: McpServiceErrorCode;
   status: number;
+  loginSessionId?: string | undefined;
 } {
   const chain = errorChain(error);
+  const frozen = chain.find(
+    (cause): cause is IdentityError =>
+      cause instanceof IdentityError && cause.code === 'account_disabled',
+  );
+  if (frozen)
+    return {
+      code: accountDisabledCode,
+      status: 403,
+      loginSessionId: frozen.loginSessionId,
+    };
   for (const cause of chain) {
     if (cause instanceof McpServiceError)
       return { code: cause.code, status: errorStatus[cause.code] };
@@ -71,6 +83,7 @@ export function mcpServiceProblem(error: unknown): {
 }
 
 const errorStatus: Record<McpServiceErrorCode, number> = {
+  ACCOUNT_DISABLED: 403,
   MCP_INVALID_REQUEST: 400,
   MCP_AUTHENTICATION_REQUIRED: 401,
   MCP_AUTHORIZATION_DENIED: 403,

@@ -1,9 +1,5 @@
-import {
-  accountDisabledCode,
-  accountEntrySessionHeader,
-  sessionRevocationReasonHeader,
-  UuidSchema,
-} from '@allrice/contracts';
+import { UuidSchema } from '@allrice/contracts';
+export { accountDisabledLoginId } from '../api-problem';
 import {
   broadcastAuthEpoch,
   markAccountDisabledToastShown,
@@ -17,16 +13,6 @@ import {
 
 const intentKey = 'allrice:account-disabled-login';
 const exits = new Map<string, Promise<boolean>>();
-
-export function accountDisabledLoginId(response: Response) {
-  if (
-    response.status !== 403 ||
-    response.headers.get(sessionRevocationReasonHeader) !== accountDisabledCode
-  )
-    return undefined;
-  return UuidSchema.safeParse(response.headers.get(accountEntrySessionHeader))
-    .data;
-}
 
 export function takeAccountDisabledIntent() {
   try {

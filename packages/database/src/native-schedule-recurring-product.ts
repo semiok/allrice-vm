@@ -1423,6 +1423,15 @@ async function dispatchOrdinaryMonthlyNative(
       control.controlId,
     ),
     scope = scopeOf(control);
+  if (fact?.frozen) {
+    // The dispatcher may have acquired this lease immediately before the
+    // freeze. Release just that lease, keeping the native receipt pending.
+    await tx`update allrice_native_recurring_occurrences
+      set outbox_owner_id=null,outbox_token_digest=null,outbox_expires_at=null
+      where occurrence_id=${claimed.occurrence_id} and outbox_owner_id=${workerId}
+        and outbox_epoch=${claimed.outbox_epoch} and outbox_token_digest=${tokenDigest}`;
+    return;
+  }
   const [plan] = await tx<
     Plan[]
   >`select * from allrice_automations where id=${control.automationId}`;
@@ -1660,7 +1669,10 @@ export async function dispatchNextNativeRecurringOccurrence(workerId: string) {
           and o.calendar_period_id is not null and not exists(select 1 from allrice_native_calendar_decisions d where d.period_id=o.calendar_period_id)))
         and (o.outbox_owner_id is null or o.outbox_expires_at<=clock_timestamp())
         and (o.calendar_period_id is null
-          or (o.payload->'control'->'dispatch'->>'consumer'='ordinary-monthly-v1' and ${ordinaryMonthlyEnabled()}))
+          or (o.payload->'control'->'dispatch'->>'consumer'='ordinary-monthly-v1'
+            and ${ordinaryMonthlyEnabled()} and not exists(
+              select 1 from allrice_automations a join allrice_users u on u.id=a.owner_id
+              where a.id=o.automation_id and u.status='disabled')))
       order by o.created_at,o.occurrence_id limit 1 for update of o skip locked`;
     if (!row) return null;
     const [claimed] = await tx<

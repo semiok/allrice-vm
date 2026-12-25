@@ -384,11 +384,11 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
           upstream.once('close', (code) =>
             release(
               code === sidebarBrowserViewerReplaced,
-              code === accountDisabledSocketCode || code === 4403,
+              [accountDisabledSocketCode, 4401, 4403, 1006].includes(code),
             ),
           );
           upstream.on('error', () => {
-            if (client) stop();
+            if (client) release(false, true);
           });
           await once(upstream, 'open', { signal });
           signal.throwIfAborted();

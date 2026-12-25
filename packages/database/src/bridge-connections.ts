@@ -36,12 +36,15 @@ export function createBridgeConnectionAuthority(
       return database.begin(async (tx) => {
         await tx`set local statement_timeout='3000ms'`;
         await tx`set local lock_timeout='2000ms'`;
-        // Authenticate and lock the device BEFORE registering/replacing its connection.
-        // Revocation takes this same row lock, so a revoked device cannot race a new lease.
+        // Account freeze takes the person before the device and connection.
+        const tokenHash = createHash('sha256').update(token).digest('hex');
         const [device] = await tx<
           { id: string; organization_id: string; workspace_id: string }[]
-        >`select id,organization_id,workspace_id from allrice_bridge_devices
-          where token_hash=${createHash('sha256').update(token).digest('hex')} and revoked_at is null for update`;
+        >`with owner as materialized (
+            select u.id from allrice_users u join allrice_bridge_devices d on d.owner_id=u.id
+            where d.token_hash=${tokenHash} and d.revoked_at is null and u.status='active' for share of u
+          ) select d.id,d.organization_id,d.workspace_id from allrice_bridge_devices d
+          join owner u on u.id=d.owner_id where d.token_hash=${tokenHash} and d.revoked_at is null for update of d`;
         if (!device) throw new BridgeConnectionError('device_unauthorized');
         const connectionId = randomUUID();
         const [row] = await tx<{ epoch: string }[]>`
@@ -65,12 +68,14 @@ export function createBridgeConnectionAuthority(
       const rows = renew
         ? await database<{ device_id: string }[]>`
             update allrice_bridge_connections c set expires_at=clock_timestamp()+${leaseMs}*interval '1 millisecond',updated_at=clock_timestamp()
-            from allrice_bridge_devices d where c.device_id=${connection.deviceId}
+            from allrice_bridge_devices d join allrice_users u on u.id=d.owner_id and u.status='active'
+            where c.device_id=${connection.deviceId}
               and c.organization_id=${connection.organizationId} and c.workspace_id=${connection.workspaceId}
               and c.connection_id=${connection.connectionId} and c.server_id=${serverId} and c.epoch=${connection.epoch}
               and c.expires_at>clock_timestamp() and d.id=c.device_id and d.revoked_at is null returning c.device_id`
         : await database<{ device_id: string }[]>`
             select c.device_id from allrice_bridge_connections c join allrice_bridge_devices d on d.id=c.device_id
+            join allrice_users u on u.id=d.owner_id and u.status='active'
               where c.device_id=${connection.deviceId} and c.organization_id=${connection.organizationId} and c.workspace_id=${connection.workspaceId}
               and c.connection_id=${connection.connectionId} and c.server_id=${serverId} and c.epoch=${connection.epoch}
               and c.expires_at>clock_timestamp() and d.revoked_at is null`;

@@ -1,6 +1,7 @@
 import { NextRequest } from 'next/server';
 import { z } from 'zod';
-import type { RequestContext } from '@allrice/contracts';
+import { accountDisabledCode, type RequestContext } from '@allrice/contracts';
+import { IdentityError } from '@allrice/database';
 import {
   McpServiceErrorResponseSchema,
   type McpServiceAppKey,
@@ -10,6 +11,7 @@ import {
   mcpServiceScope,
 } from '@allrice/database/mcp-services';
 import { sessionCookieName } from '../identity/session';
+import { accountDisabledLoginId } from '../api-problem';
 
 type Operation =
   | { operation: 'feishu-binding' }
@@ -89,9 +91,13 @@ export async function requestMcpServicesWorker<T>(
     throw new McpServiceError('MCP_TEMPORARILY_UNAVAILABLE');
   }
   if (!response.ok) {
+    if (accountDisabledLoginId(response) === loginSessionId)
+      throw new IdentityError('account_disabled', loginSessionId);
     const problem = McpServiceErrorResponseSchema.safeParse(json);
     throw new McpServiceError(
-      problem.success ? problem.data.code : 'MCP_TEMPORARILY_UNAVAILABLE',
+      problem.success && problem.data.code !== accountDisabledCode
+        ? problem.data.code
+        : 'MCP_TEMPORARILY_UNAVAILABLE',
     );
   }
   const result = responseSchema.safeParse(json);

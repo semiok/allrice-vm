@@ -426,6 +426,9 @@ export async function probeAccountWorkbench(request: Request) {
       new Response(null, {
         status: 204,
         headers: {
+          ...(context.sessionId && {
+            [accountEntrySessionHeader]: context.sessionId,
+          }),
           ...(portalExpiresAt !== undefined && {
             [accountPortalDeadlineHeader]: String(portalExpiresAt),
           }),

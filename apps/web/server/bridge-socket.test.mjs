@@ -15,7 +15,13 @@ import {
   bridgeSocketProtocol,
   bridgeSocketMaximumFrameBytes,
 } from '@allrice/contracts';
-import { createBridgeConnectionAuthority } from '@allrice/database';
+import {
+  authenticateSession,
+  createBridgeConnectionAuthority,
+  createSession,
+  listOrganizationPeople,
+  setOrganizationAccountStatus,
+} from '@allrice/database';
 import {
   afterAll,
   afterEach,
@@ -338,6 +344,55 @@ suite(
       ).toMatchObject({ status: 404 });
       expect(g.operations()).toBe(2);
       expect(g.foreignUpgrades()).toBe(0);
+    });
+
+    it('closes both live Bridge gateways on account freeze and rejects the old device token after thaw', async () => {
+      const target = await device();
+      const admin = await device();
+      const login = await createSession(admin.user);
+      await database`insert into allrice_memberships(organization_id,workspace_id,user_id,role,active)
+        values(${target.organization},${target.workspace},${target.user},'member',true),
+          (${admin.organization},${admin.workspace},${admin.user},'admin',true)`;
+      const context = await authenticateSession(login.token);
+      const previous = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+      vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', `${admin.user}@example.test`);
+      try {
+        const otherDevice = await device();
+        await database`update allrice_bridge_devices set owner_id=${target.user} where id=${otherDevice.id}`;
+        const first = await gateway({ heartbeatMs: 10_000 });
+        const second = await gateway({ heartbeatMs: 10_000 });
+        const firstPeer = await connect(first, target.token);
+        const secondPeer = await connect(second, otherDevice.token);
+        const {
+          people: [person],
+        } = await listOrganizationPeople(context, target.organization);
+        const { person: frozen } = await setOrganizationAccountStatus(
+          context,
+          target.organization,
+          target.user,
+          { active: false, expectedVersion: person.version },
+        );
+        await waitUntil(
+          () => firstPeer.closed() !== null && secondPeer.closed() !== null,
+        );
+        expect([firstPeer.closed(), secondPeer.closed()]).toEqual([4009, 4009]);
+        expect(await rejected(first, { token: target.token })).toBe(401);
+        await expect(
+          bridgeDeviceStatus(otherDevice.token),
+        ).rejects.toMatchObject({ code: 'device_unauthorized' });
+        expect((await bridgeDeviceStatus(admin.token)).device.ownerId).toBe(
+          admin.user,
+        );
+        await setOrganizationAccountStatus(
+          context,
+          target.organization,
+          target.user,
+          { active: true, expectedVersion: frozen.version },
+        );
+        expect(await rejected(second, { token: otherDevice.token })).toBe(401);
+      } finally {
+        vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', previous);
+      }
     });
 
     test('replaces across instances and late close cannot revoke the newer connection', async () => {
