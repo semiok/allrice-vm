@@ -3396,7 +3396,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   .poll(
                     async () => db`select 1 as waiting from pg_stat_activity
                   where ${renamePid!}=any(pg_blocking_pids(pid))
-                    and query like '%for share of i,a,u,o,ws,e%'`,
+                    and query like '%select i.workspace_id,i.id as instance_id,i.revision%'`,
                     { timeout: 8000, interval: 10 },
                   )
                   .not.toEqual([]);

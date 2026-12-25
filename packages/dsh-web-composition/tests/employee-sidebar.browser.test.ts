@@ -855,17 +855,6 @@ suite('real AllRice sidebar in installed native profiles', () => {
           .toBe('true');
         await assertFeedback(menu);
         await view.keyboard.press('Escape');
-        const inactive = sidebar
-          .locator('[data-employee-heading="writer"]')
-          .getByRole('treeitem');
-        await view.mouse.move(900, 900);
-        const idleFill = (await togglePaint(inactive)).cardFill;
-        await inactive.hover();
-        const inactiveHover = await togglePaint(inactive);
-        expect.soft(inactiveHover.cardFill).not.toBe(idleFill);
-        expect.soft(inactiveHover.painted).toBe(false);
-        expect.soft(inactiveHover.height).toBe(inactiveHover.cardHeight);
-
         const empty = sidebar.getByRole('region', {
           name: '空员工',
           exact: true,
@@ -874,6 +863,14 @@ suite('real AllRice sidebar in installed native profiles', () => {
           name: '空员工',
           exact: true,
         });
+        await view.mouse.move(900, 900);
+        await emptyRow.evaluate((button) => (button as HTMLElement).blur());
+        const idleFill = (await togglePaint(emptyRow)).cardFill;
+        await emptyRow.hover();
+        const inactiveHover = await togglePaint(emptyRow);
+        expect.soft(inactiveHover.cardFill).not.toBe(idleFill);
+        expect.soft(inactiveHover.painted).toBe(false);
+        expect.soft(inactiveHover.height).toBe(inactiveHover.cardHeight);
         await emptyRow.click();
         await emptyRow.press('ArrowRight');
         expect.soft(await emptyRow.getAttribute('aria-expanded')).toBeNull();

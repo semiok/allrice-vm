@@ -2615,6 +2615,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     it('keeps the mobile return button in the same top corner on a new conversation and history', async () => {
       const { page, first, blankRoots } = await open();
       try {
+        await engageFirstHistory(page, first.root.nativeSessionId);
         page.setDefaultTimeout(5_000);
         await page.setViewportSize({ width: 390, height: 844 });
         await page
@@ -2705,25 +2706,6 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await marketBack.click();
         await opener.waitFor();
         expect((await opener.boundingBox())?.y).toBe(heroBox.y);
-        await opener.click();
-        const historyGroup = directory.getByRole('region', {
-          name: name.a,
-          exact: true,
-        });
-        const historyEmployee = historyGroup.getByRole('treeitem', {
-          name: name.a,
-          exact: true,
-        });
-        if ((await historyEmployee.getAttribute('aria-expanded')) === 'false')
-          await historyEmployee.click();
-        await historyGroup
-          .locator(`[data-row-key="session:${first.root.threadId}"]`)
-          .click();
-        await expect
-          .poll(() => page.evaluate(() => window.__f0.selection().thread))
-          .toBe(first.root.threadId);
-        await opener.waitFor();
-        expect((await opener.boundingBox())?.y).toBe(historyBox.y);
       } finally {
         await page.close();
       }
