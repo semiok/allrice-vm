@@ -1,99 +1,16 @@
 .surface {
-  height: 100%;
-  min-width: 0;
-  overflow: auto;
-  overscroll-behavior: contain;
-  background: var(--ar-surface);
-  color: var(--ar-text);
-  font: var(--ar-font-body);
-  scrollbar-gutter: stable;
+  min-inline-size: 0;
 }
 
-.topbar {
-  display: flex;
-  align-items: center;
-  min-height: 56px;
-  padding-inline: var(--ar-space-6);
-  border-bottom: 1px solid var(--ar-border-subtle);
+.filter.filter[aria-pressed='true'] {
+  color: var(--dsw-alias-label-primary);
+  font-weight: var(--ar-font-weight-medium);
 }
 
-.page {
-  box-sizing: border-box;
-  max-width: 1248px;
-  margin-inline: auto;
-  padding: var(--ar-space-8) clamp(16px, 3.2vw, 40px) var(--ar-space-10);
+.filter.filter[aria-pressed='true']::before {
+  background: var(--dsw-alias-interactive-bg-active);
 }
 
-.heading {
-  margin-bottom: var(--ar-space-4);
-}
-
-.heading h1 {
-  margin: 0;
-  font: var(--dsw-font-xl-24, var(--ar-font-title));
-  letter-spacing: -0.025em;
-}
-
-.heading p {
-  margin: var(--ar-space-1) 0 0;
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-}
-
-.surface .tabs {
-  gap: 26px;
-  border-bottom-color: var(--ar-border);
-}
-
-.surface .tabs [role='tab'] {
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-label);
-}
-
-.surface .tabs [aria-selected='true'] {
-  color: var(--ar-text);
-  font-weight: 600;
-}
-
-.tabs [role='tab'] {
-  padding-inline: 1px;
-}
-
-.tabs [role='tab'] span {
-  margin-inline-start: var(--ar-space-1);
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
-}
-
-.directory {
-  display: grid;
-  align-items: start;
-  grid-template-columns: 208px minmax(0, 1fr);
-  gap: var(--ar-space-5);
-  margin-top: var(--ar-space-5);
-}
-
-.rail {
-  position: sticky;
-  top: var(--ar-space-5);
-  display: grid;
-  gap: var(--ar-space-1);
-  min-width: 0;
-  max-height: calc(100dvh - 116px);
-  overflow: auto;
-  padding: 3px var(--ar-space-3) var(--ar-space-1) 3px;
-  border-inline-end: 1px solid var(--ar-border);
-}
-
-.railRule {
-  height: 1px;
-  margin: var(--ar-space-1) 3px;
-  background: var(--ar-border-subtle);
-}
-
-.filter,
 .card,
 .backDetail {
   color: inherit;
@@ -101,33 +18,6 @@
   font: inherit;
   text-align: start;
   cursor: pointer;
-}
-
-.filter {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: var(--ar-space-2);
-  padding-inline: 10px;
-  border: 1px solid transparent;
-  border-radius: var(--ar-radius-md);
-  font: var(--ar-font-caption);
-}
-
-.filter:is(:hover, [aria-pressed='true']) {
-  background: var(--ar-surface-hover);
-}
-
-.filter[data-slot='workbench-button'][aria-pressed='true'] {
-  border-color: var(--ar-border);
-  font-weight: 600;
-}
-
-.filter > span:last-child {
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-  font-weight: 400;
-  font-variant-numeric: tabular-nums;
 }
 
 .cards {
@@ -222,7 +112,7 @@
 .mission {
   display: block;
   color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
+  font: var(--ar-font-body);
 }
 
 .tagline {
@@ -235,7 +125,7 @@
   padding: 1px 0 1px 10px;
   border-inline-start: 2px solid var(--ar-border);
   color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
+  font: var(--ar-font-body);
 }
 
 .relay strong {
@@ -263,7 +153,7 @@
   border: 1px solid var(--ar-border-subtle);
   border-radius: var(--ar-radius-pill);
   background: var(--ar-surface-raised);
-  font: var(--ar-font-caption);
+  font: var(--ar-font-body);
 }
 
 .member strong {
@@ -274,10 +164,6 @@
 .arrow,
 .roleSub {
   color: var(--ar-text-secondary);
-}
-
-.member > span {
-  font: var(--ar-font-caption);
 }
 
 .arrow {
@@ -491,57 +377,12 @@
 }
 
 @media (max-width: 1100px) {
-  .directory {
-    grid-template-columns: 164px minmax(0, 1fr);
-  }
-
   .cards[data-view='role'] {
     grid-template-columns: minmax(0, 1fr);
   }
 }
 
-@media (max-width: 900px) {
-  .directory {
-    grid-template-columns: 140px minmax(0, 1fr);
-  }
-}
-
 @media (max-width: 767px) {
-  .page {
-    padding-top: var(--ar-space-5);
-  }
-
-  .topbar {
-    min-height: 54px;
-    padding-inline: var(--ar-space-4);
-  }
-
-  .directory {
-    grid-template-columns: minmax(0, 1fr);
-    gap: var(--ar-space-3);
-    margin-top: var(--ar-space-3);
-  }
-
-  .rail {
-    position: static;
-    display: flex;
-    flex-wrap: wrap;
-    align-items: center;
-    max-height: none;
-    padding: 2px;
-    border: 0;
-  }
-
-  .railRule {
-    width: 1px;
-    height: 18px;
-  }
-
-  .filter {
-    gap: 6px;
-    padding-inline: 7px;
-  }
-
   .cardBody {
     padding-inline: var(--ar-space-3);
   }

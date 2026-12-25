@@ -495,6 +495,8 @@ export function EmployeeSidebarView({
             group.sessions.length < group.sessionCount
           : archive?.hasMore(group.key);
         const remaining = Math.max(0, group.sessionCount - rows.length);
+        const canExpand = group.sessionCount > 0 || rows.length > 0;
+        const expanded = canExpand && group.expanded;
         const setGroupExpanded = (expanded: boolean) => {
           setExpansion((current) => ({ ...current, [group.key]: expanded }));
           if (!expanded)
@@ -518,7 +520,7 @@ export function EmployeeSidebarView({
                       pendingEmployeeAssignmentId === group.key))) ||
                 undefined
               }
-              data-expanded={group.expanded || undefined}
+              data-expanded={expanded || undefined}
               data-dragging={drag?.id === group.key || undefined}
               data-insert={
                 drag?.target === group.key ? drag?.position : undefined
@@ -550,7 +552,7 @@ export function EmployeeSidebarView({
                 tabIndex={0}
                 aria-label={group.label}
                 aria-describedby={statusId + group.key}
-                aria-expanded={group.expanded}
+                aria-expanded={canExpand ? expanded : undefined}
                 aria-keyshortcuts={
                   canMove ? 'Alt+ArrowUp Alt+ArrowDown' : undefined
                 }
@@ -559,16 +561,17 @@ export function EmployeeSidebarView({
                     suppressClick.current = false;
                     return;
                   }
-                  setGroupExpanded(!group.expanded);
+                  if (canExpand) setGroupExpanded(!expanded);
                 }}
                 onKeyDown={(event) => {
                   if (
+                    canExpand &&
                     !event.altKey &&
                     !event.ctrlKey &&
                     !event.metaKey &&
                     !event.shiftKey &&
-                    ((event.key === 'ArrowRight' && !group.expanded) ||
-                      (event.key === 'ArrowLeft' && group.expanded))
+                    ((event.key === 'ArrowRight' && !expanded) ||
+                      (event.key === 'ArrowLeft' && expanded))
                   ) {
                     event.preventDefault();
                     setGroupExpanded(event.key === 'ArrowRight');
@@ -737,7 +740,7 @@ export function EmployeeSidebarView({
                 )}
               </div>
             </div>
-            {group.expanded && (
+            {expanded && (
               <div
                 role="group"
                 aria-label={`${group.label}的会话`}
@@ -802,11 +805,6 @@ export function EmployeeSidebarView({
                     />
                   </div>
                 ))}
-                {group.sessionCount === 0 &&
-                  activeGroup !== group.key &&
-                  pendingEmployeeAssignmentId !== group.key && (
-                    <span className={css.empty}>点卡片上的加号开始</span>
-                  )}
                 {needsPreview && !pagination?.error && (
                   <span role="status" className={css.empty}>
                     正在加载会话…

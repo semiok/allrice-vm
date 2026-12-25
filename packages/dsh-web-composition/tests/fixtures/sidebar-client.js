@@ -15,6 +15,7 @@ window.__ModuleLoader__.load({
     const { Context } = require('@deepseek-ai/cordis');
     const { first, second } = window.__allriceSidebarNativeSessions;
     const fixtureEmployee = window.__allriceFixtureEmployee ?? 'rice';
+    const chromeFixture = window.__allriceSidebarChromeFixture === true;
     const { employees, sessions } = window.__allriceSidebarFixtureData;
     return {
       inject: [
@@ -381,8 +382,14 @@ window.__ModuleLoader__.load({
               : () => record('create-employee');
           },
           get management() {
-            return createdEmployee ? creationManagement : undefined;
+            return createdEmployee || chromeFixture
+              ? creationManagement
+              : undefined;
           },
+          ...(chromeFixture && {
+            employeeMarket: true,
+            vocationalSkillsPanel: 'allrice.vocational-skills',
+          }),
           openArchive: () => {
             record('open-archive');
             setFilter('only');

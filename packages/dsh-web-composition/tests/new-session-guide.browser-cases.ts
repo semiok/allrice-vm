@@ -1469,7 +1469,8 @@ async function checkLandscapeHeroAntiClip(page: Page) {
         return {
           headerHeight: headerRect?.height ?? 0,
           headingTop: headingRect?.top ?? -1,
-          hasIndependentMenu: Boolean(menu && !menu.closest('header')),
+          hasHeaderMenu: Boolean(menu && header?.contains(menu)),
+          menuBottom: menu?.getBoundingClientRect().bottom ?? -1,
           overflowX: document.documentElement.scrollWidth > window.innerWidth,
           overflowY,
           scrollMax,
@@ -1477,9 +1478,9 @@ async function checkLandscapeHeroAntiClip(page: Page) {
           docScrollTop,
         };
       });
-      expect(metrics.headerHeight).toBe(0);
-      expect(metrics.headingTop).toBeGreaterThanOrEqual(-0.5);
-      expect(metrics.hasIndependentMenu).toBe(true);
+      expect(metrics.headerHeight).toBeGreaterThan(0);
+      expect(metrics.hasHeaderMenu).toBe(true);
+      expect(metrics.headingTop).toBeGreaterThanOrEqual(metrics.menuBottom);
       expect(metrics.overflowX).toBe(false);
       expect(metrics.overflowY).toBe('auto');
       if (metrics.scrollMax > 0) {

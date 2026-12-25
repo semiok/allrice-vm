@@ -84,29 +84,27 @@
   );
 }
 
-/* The primary conversation's hero has no header, including its focus targets. */
-.allrice-account-workbench
-  [data-phase='hero']:has(
-    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
-  )
-  > header[data-window-drag],
-.allrice-account-workbench
-  [data-phase='hero']:has(
-    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
-  )
-  > [data-slot='conversation.header']
-  > header[data-window-drag] {
-  display: none;
+/* Keep the mobile native leading control in the blank conversation header. */
+@media (width >= 768px) {
+  .allrice-account-workbench
+    [data-phase='hero']:has(
+      [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+    )
+    > header[data-window-drag],
+  .allrice-account-workbench
+    [data-phase='hero']:has(
+      [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
+    )
+    > [data-slot='conversation.header']
+    > header[data-window-drag] {
+    display: none;
+  }
 }
 
 .allrice-account-workbench
   [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
   [data-composer-input] {
   min-block-size: 36px;
-}
-
-.allrice-account-workbench [data-allrice-hero-sidebar] {
-  display: none;
 }
 
 /* Hide the developer section while retaining native task activity. */
@@ -143,7 +141,14 @@
 }
 
 @media (width < 768px) {
-  /* Keep the native dock clear of the mobile opener at every text size. */
+  .allrice-account-workbench
+    [data-phase='hero']
+    > :is(header[data-window-drag], [data-slot='conversation.header'])
+    [data-conversation-header-corner] {
+    display: none;
+  }
+
+  /* Reserve the native dock height while the blank conversation opens. */
   .allrice-account-workbench
     [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero'] {
     --ar-conversation-dock-height: calc(
@@ -174,14 +179,5 @@
     [data-composer-dock] {
     box-sizing: border-box;
     min-block-size: var(--ar-conversation-dock-height);
-  }
-
-  .allrice-account-workbench
-    [data-sidebar-collapsed]
-    [data-conversation-content][data-conversation-region='chat'][data-content-phase='hero']
-    [data-allrice-hero-sidebar] {
-    display: inline-flex;
-    bottom: env(safe-area-inset-bottom);
-    padding: 0;
   }
 }

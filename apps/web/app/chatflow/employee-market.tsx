@@ -38,6 +38,7 @@ import {
 import { readJson } from './chatflow-utils';
 import { EmployeeAvatar } from './employee-avatar';
 import type { EmployeeSidebarManagement } from './4.0/employee-sidebar-management';
+import catalogCss from '../../../../packages/dsh-web-composition/src/employee-vocational-catalog.module.css';
 import css from './employee-market.module.css';
 
 type Team = EmployeeMarketCatalog['teams'][number];
@@ -606,18 +607,30 @@ export function EmployeeMarket({
   }
 
   return (
-    <section className={css.surface} ref={scroller} aria-labelledby={titleId}>
-      <div className={css.topbar}>
-        <Button variant="ghost" size="sm" onClick={onBack}>
-          <IconChevronLeftOutlineRegular size={16} /> 返回聊天
+    <section
+      className={`${catalogCss.page} ${css.surface}`}
+      ref={scroller}
+      aria-labelledby={titleId}
+    >
+      <div className={catalogCss.back}>
+        <Button
+          variant="outline"
+          className={catalogCss.backButton}
+          startIcon={<IconChevronLeftOutlineRegular size={16} />}
+          onClick={onBack}
+        >
+          返回聊天
         </Button>
       </div>
-      <div className={css.page}>
-        <header className={css.heading}>
-          <h1 id={titleId}>员工市场</h1>
-          <p>
-            选一位得力的 AI 员工，或直接组建一支专业团队，把复杂的工作协同做完。
-          </p>
+      <div className={catalogCss.inner}>
+        <header className={catalogCss.header}>
+          <div>
+            <h1 id={titleId}>员工市场</h1>
+            <p>
+              选一位得力的 AI
+              员工，或直接组建一支专业团队，把复杂的工作协同做完。
+            </p>
+          </div>
         </header>
         {notice && (
           <div role="status" className={css.notice}>
@@ -660,45 +673,47 @@ export function EmployeeMarket({
           >
             <TabsList
               aria-label="招聘类型"
-              variant="underline"
               activateOnFocus
-              className={css.tabs}
+              className={catalogCss.tabs}
             >
               <TabsTrigger value="team">
-                团队招聘 <span>{teams.length}</span>
+                团队招聘{' '}
+                <span className={catalogCss.count}>{teams.length}</span>
               </TabsTrigger>
               <TabsTrigger value="role">
-                岗位招聘 <span>{roles.length}</span>
+                岗位招聘{' '}
+                <span className={catalogCss.count}>{roles.length}</span>
               </TabsTrigger>
             </TabsList>
-            <TabsContent value={view} className={css.directory}>
-              <nav className={css.rail} aria-label="职能">
+            <TabsContent
+              value={view}
+              className={`${catalogCss.body} ${catalogCss.directory}`}
+            >
+              <nav className={catalogCss.categorySidebar} aria-label="职能">
                 <Button
                   variant="ghost"
-                  size="sm"
                   type="button"
-                  className={css.filter}
+                  className={`${catalogCss.categoryTab} ${css.filter}`}
                   aria-pressed={category === 'hired'}
                   onClick={() => filter('hired')}
                 >
                   <span>已招{unit}</span>
-                  <span>
+                  <span className={catalogCss.count}>
                     {entries.reduce((sum, entry) => sum + entry.hired, 0)}
                   </span>
                 </Button>
-                <span className={css.railRule} aria-hidden="true" />
                 {['all', ...categories].map((item) => (
                   <Button
                     variant="ghost"
-                    size="sm"
                     type="button"
-                    className={css.filter}
+                    className={`${catalogCss.categoryTab} ${css.filter}`}
+                    data-starts-group={item === 'all' || undefined}
                     key={item}
                     aria-pressed={category === item}
                     onClick={() => filter(item)}
                   >
                     <span>{item === 'all' ? '全部' : item}</span>
-                    <span>
+                    <span className={catalogCss.count}>
                       {item === 'all'
                         ? entries.length
                         : entries.filter(({ team }) => team.category === item)

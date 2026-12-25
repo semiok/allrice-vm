@@ -326,14 +326,27 @@
     pointer-events: none;
   }
 
-  /* View B (expanded): allow the fullscreen fixed page to cover the viewport cleanly. */
+  /* The mobile directory takes the entire drawer seat before its first paint.
+   * An interpolated transform would contain and clip its fixed page. */
   .workbenchShell
     :global(
-      div:not([data-sidebar-collapsed]):has(> [data-shell-bottom])
-        > div:has(#chat-sidebar)
+      [data-sidebar-drawer]:not([data-sidebar-collapsed])
+        > div:has(> #chat-sidebar[data-mobile-page])
     ) {
+    inline-size: 100% !important;
+    max-inline-size: 100%;
     border-right: none;
     overflow: visible;
+    transform: none;
+    transition: none;
+  }
+
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:has(> div > #chat-sidebar[data-mobile-page])
+        > [data-sidebar-mask]
+    ) {
+    display: none;
   }
 
   /* Compact mobile header spacing so the back arrow, title, catalog, 4 entries and [|] fit cleanly at 390px. */
@@ -342,6 +355,7 @@
       header[data-window-drag]:has(> [data-conversation-header-leading])
     ) {
     padding-inline: var(--ar-space-1);
+    padding-block-start: max(10px, env(safe-area-inset-top));
   }
 
   .workbenchShell

@@ -15,19 +15,26 @@ import '../app/styles/sidebar-palette.css';
 
 const parameters = new URLSearchParams(location.search);
 applyTheme(parameters.get('theme') === 'dark' ? 'dark' : 'light');
-const scopeId = crypto.randomUUID();
 
 function Page() {
   const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [scopeId, setScopeId] = useState(() => crypto.randomUUID());
   const [version, setVersion] = useState(0);
   const [market, setMarket] = useState(true);
   const [sidebar, setSidebar] = useState(innerWidth > 767);
   const refresh = () => setVersion((value) => value + 1);
   useEffect(() => {
     const refreshDirectory = () => setVersion((value) => value + 1);
+    const switchSession = () => setScopeId(crypto.randomUUID());
     window.addEventListener('fixture-directory-changed', refreshDirectory);
-    return () =>
+    window.addEventListener('fixture-order-session-changed', switchSession);
+    return () => {
       window.removeEventListener('fixture-directory-changed', refreshDirectory);
+      window.removeEventListener(
+        'fixture-order-session-changed',
+        switchSession,
+      );
+    };
   }, []);
   useEffect(() => {
     const controller = new AbortController();
