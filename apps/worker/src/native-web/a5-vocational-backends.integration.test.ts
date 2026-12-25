@@ -2467,11 +2467,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               },
               { db, ...options },
             );
-          // Match the production admission retry while the live sidebar's
-          // heartbeat can own Root. Never retry browser dispatch here.
-          return sidebarLogin
+          // Match production admission while the open workspace heartbeat
+          // can own Root. Never retry physical browser dispatch here.
+          return sidebarLogin || outcome === 'screenshot_stage_recovery'
             ? withRetryableTransaction(db, transactionWork, {
-                site: 'test_d_entry_sidebar_browser_admission',
+                site: 'test_d_entry_browser_admission',
                 signal,
                 ...dEntryBrowserAdmissionRetry,
               })

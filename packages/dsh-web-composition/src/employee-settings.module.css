@@ -257,10 +257,7 @@
         > button[aria-haspopup='menu']
     ) {
     flex: none;
-    max-inline-size: 48%;
-    block-size: auto;
-    min-block-size: calc(var(--ar-space-8) + var(--ar-space-1));
-    padding: var(--ar-space-1) var(--ar-space-2);
+    max-inline-size: 60%;
     white-space: normal;
   }
 }

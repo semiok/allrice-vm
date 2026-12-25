@@ -280,20 +280,23 @@
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']
-        > [data-dockkit-tab-title]:not(:has(> *))
+        > [data-dockkit-tab-title]
     ) {
-    display: block;
-    mask-image: none;
-    text-overflow: ellipsis;
+    mask-image: linear-gradient(to right, black calc(100% - 8px), transparent);
   }
 
+  /* The native occurrence wrapper uses display: contents for plain titles. */
   .workbenchShell
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']
-        > [data-dockkit-tab-title]:has(> *)
+        > [data-dockkit-tab-title]:has(
+          > [data-sidebar-right-tab]:not(:has(> *))
+        )
     ) {
-    mask-image: linear-gradient(to right, black calc(100% - 8px), transparent);
+    display: block;
+    mask-image: none;
+    text-overflow: ellipsis;
   }
 
   .workbenchShell

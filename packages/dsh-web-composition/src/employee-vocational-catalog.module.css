@@ -751,6 +751,7 @@
   :global(html:not([data-platform], [data-windows-titlebar]))
     :global([data-sidebar-drawer])
     .back {
+    box-sizing: border-box;
     position: sticky;
     inset-block-start: 0;
     z-index: 3;

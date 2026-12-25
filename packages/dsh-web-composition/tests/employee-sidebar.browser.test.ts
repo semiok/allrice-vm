@@ -1172,6 +1172,9 @@ suite('real AllRice sidebar in installed native profiles', () => {
       reducedMotion: 'no-preference',
     });
     try {
+      await view.addInitScript(() => {
+        Object.assign(window, { __allriceSidebarChromeFixture: true });
+      });
       await open(view, hosts[0]!);
       await view
         .locator('[data-sidebar-drawer][data-sidebar-collapsed]')

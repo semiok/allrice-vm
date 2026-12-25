@@ -24,7 +24,6 @@ import {
   IconButton,
 } from '@allrice/ui/workbench';
 import {
-  Button as DshButton,
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
@@ -553,7 +552,7 @@ function wrapSchedule(
             <div
               className={`${catalogCss.back} ${mobileCss.automationToolbar}`}
             >
-              <DshButton
+              <Button
                 variant="outline"
                 className={catalogCss.backButton}
                 startIcon={<IconChevronLeftOutlineRegular size={16} />}
@@ -561,7 +560,7 @@ function wrapSchedule(
                 onClick={toggleSidebar}
               >
                 展开侧边栏
-              </DshButton>
+              </Button>
             </div>
             {offline?.length || oversized?.length || failure ? (
               <div className={styles.noticeColumn}>

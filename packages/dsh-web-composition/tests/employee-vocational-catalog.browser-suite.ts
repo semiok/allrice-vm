@@ -2739,7 +2739,10 @@ export function registerVocationalCatalogTests() {
               );
             }, change);
           try {
-            for (const hired of extras) await updateDirectory({ hired });
+            for (const hired of extras) {
+              mcpFixture.addEmployee(hired);
+              await updateDirectory({ hired });
+            }
             await expectReachableTab(
               tabs,
               tabs.getByRole('tab', { name: /^员工启停 4/ }),
@@ -2754,8 +2757,10 @@ export function registerVocationalCatalogTests() {
               );
             }
           } finally {
-            for (const { employeeInstanceId } of extras)
+            for (const { employeeInstanceId } of extras) {
+              mcpFixture.removeEmployeeFromDirectory(employeeInstanceId);
               await updateDirectory({ removedEmployeeId: employeeInstanceId });
+            }
           }
           await peerTab.click();
           expect(
