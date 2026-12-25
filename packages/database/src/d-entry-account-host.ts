@@ -33,6 +33,7 @@ import {
   withDatabaseShortReadProjection,
 } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import {
   hasUnfinishedDEntryA2Writes,
   recordLockedDEntryA2ScheduleWrite,
@@ -288,9 +289,9 @@ export async function readDEntryUpgradePredecessor(
           or instance_id is distinct from ${binding.instanceId}::uuid
           or lease_epoch is distinct from ${binding.leaseEpoch}::bigint) then 'unconfirmed'
         when count(*)>0 then 'active' end
-      from allrice_d_entry_a2_write_operations
+      from allrice_d_entry_a2_write_operations w
       where person_id=${binding.personId} and organization_id=${binding.organizationId}
-        and vm_id=${binding.vmId} and finished_at is null) as "writeBlocker",
+        and vm_id=${binding.vmId} and ${activeDEntryA2Write(tx, 'w')}) as "writeBlocker",
     (exists (
       select 1 from allrice_model_gateway_slots where person_id=${binding.personId}
     ) or exists (
@@ -1084,7 +1085,7 @@ export function createDEntryAccountHostStore(
                   and w.vm_id=allrice_d_entry_account_hosts.vm_id
                   and w.instance_id=allrice_d_entry_account_hosts.instance_id
                   and w.lease_epoch=allrice_d_entry_account_hosts.lease_epoch
-                  and w.finished_at is null
+                  and ${activeDEntryA2Write(tx, 'w')}
               )
             )
           returning *`;

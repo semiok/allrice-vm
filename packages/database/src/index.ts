@@ -20,6 +20,7 @@ export * from './d-entry.ts';
 export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
 export { nativePromptAccepted } from './d-entry-first-prompt.ts';
+export { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 export {
   assertDEntryA2WriteOpen,
   DEntryA2WriteFrozenError,

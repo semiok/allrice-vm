@@ -11,6 +11,7 @@ import type { RequestContext } from '@allrice/contracts';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import type postgres from 'postgres';
 import { activeAssignmentPredicate } from '../employees/employee-instance-policy.ts';
+import { mcpDispatchCutoff } from './dispatch-cutoff.ts';
 import {
   appFilter,
   liveMcpServiceSubject,
@@ -190,7 +191,7 @@ type OperationRow = McpOperationReceipt & {
 };
 
 function expiredMcpDispatch(sql: Sql) {
-  return sql`outcome='dispatching' and created_at <= clock_timestamp() - interval '60 seconds'`;
+  return sql`outcome='dispatching' and created_at <= ${mcpDispatchCutoff(sql)}`;
 }
 
 function pendingMcpOutcome(sql: Sql) {
@@ -201,9 +202,8 @@ function visibleMcpOutcome(sql: Sql) {
   return sql`case when ${expiredMcpDispatch(sql)} then 'unknown' else outcome end`;
 }
 
-/** The connection row orders admission against opt-outs. Each native
- * occurrence has its own slot; only an uncertain provider outcome stops
- * admission of a new operation for the app. */
+/** The connection row orders admission against opt-outs and in-flight writes.
+ * An unresolved effect only prevents further writes for its own task. */
 export async function claimMcpRuntimeOperation(
   tx: postgres.TransactionSql,
   scope: McpServiceAppScope,
@@ -226,11 +226,22 @@ export async function claimMcpRuntimeOperation(
       throw new McpServiceError('MCP_CONNECTION_CHANGED');
     return { claimed: false as const, receipt: prior };
   }
+  // Look up the current task separately from the app's recent dispatches.
+  // The latter uses the connection and timestamp index range, skipping history.
   const [pending] = await tx<McpOperationReceipt[]>`
-    select id, tool, 'unknown' as outcome, provider_reference
-    from allrice_user_mcp_operation_receipts
-    where ${appFilter(tx, scope)} and ${pendingMcpOutcome(tx)}
-    order by created_at, id limit 1`;
+    select id, tool, outcome, provider_reference from (
+      (select id, tool, ${visibleMcpOutcome(tx)} as outcome, provider_reference, 0 as priority
+       from allrice_user_mcp_operation_receipts
+       where ${appFilter(tx, scope)} and task_id=${call.taskId}
+         and outcome in ('dispatching','unknown')
+       limit 1)
+      union all
+      (select id, tool, outcome, provider_reference, 1 as priority
+       from allrice_user_mcp_operation_receipts
+       where ${appFilter(tx, scope)} and task_id<>${call.taskId}
+         and outcome='dispatching' and created_at > ${mcpDispatchCutoff(tx)}
+       order by created_at desc limit 1)
+    ) pending order by priority limit 1`;
   if (pending) return { claimed: false as const, receipt: pending };
   const [inserted] = await tx<{ id: string }[]>`
     insert into allrice_user_mcp_operation_receipts
@@ -306,8 +317,10 @@ export async function readMcpRuntimeReceipt(
   sql: Sql = mcpDatabase(),
 ) {
   const scope = { ...mcpServiceScope(context), appKey };
-  const [row] = await sql<McpOperationReceipt[]>`
-    select id, tool, ${visibleMcpOutcome(sql)} as outcome, provider_reference
+  const [row] = await sql<
+    (McpOperationReceipt & { acknowledged_at: Date | null })[]
+  >`
+    select id, tool, ${visibleMcpOutcome(sql)} as outcome, provider_reference, acknowledged_at
     from allrice_user_mcp_operation_receipts
     where ${appFilter(sql, scope)}
       and ${id === null ? pendingMcpOutcome(sql) : sql`id=${id}`}
@@ -348,8 +361,7 @@ export function acknowledgeMcpRuntimeReceipt(
       settled_at=coalesce(settled_at, clock_timestamp()),
       acknowledged_at=clock_timestamp()
       where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
-        and (outcome='succeeded' or (${pendingMcpOutcome(tx)}
-          and created_at <= clock_timestamp() - interval '60 seconds'))
+        and (outcome='succeeded' or (${pendingMcpOutcome(tx)}))
       returning task_id`;
     if (checked)
       await stageDEntryTaskWake(tx, {

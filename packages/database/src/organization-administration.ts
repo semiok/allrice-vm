@@ -17,6 +17,7 @@ import {
   requireDEntryA2RevocationDrain,
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import { DataAccessError } from './data.ts';
 import { hashOrganizationInitialPassword, hashPassword } from './identity.ts';
 import {
@@ -393,8 +394,8 @@ export async function setOrganizationAccountStatus(
         // previous workspace or Host is no longer an active membership.
         const organizations = await tx<{ organization_id: string }[]>`
         select organization_id from allrice_memberships where user_id=${userId} and active
-        union select organization_id from allrice_d_entry_a2_write_operations
-          where person_id=${userId} and finished_at is null
+        union select organization_id from allrice_d_entry_a2_write_operations w
+          where w.person_id=${userId} and ${activeDEntryA2Write(tx, 'w')}
         union select organization_id from allrice_d_entry_a2_revocation_freezes
           where subject_id=${userId}
             and scope_kind='member' and workspace_id is null

@@ -5,25 +5,37 @@ import type { AddressInfo } from 'node:net';
 import AgentRegistry from '@deepseek-ai/dsh-agent';
 import AgentLoop from '@deepseek-ai/dsh-agent-loop';
 import { Context } from '@deepseek-ai/cordis';
-import Llm, { createAssistantMessage, ToolCallId } from '@deepseek-ai/dsh-llm';
+import Llm, {
+  createAssistantMessage,
+  createUserMessage,
+  LlmAdapter,
+  ToolCallId,
+  type GenerateOptions,
+  type StreamChunk,
+} from '@deepseek-ai/dsh-llm';
 import { SessionId, type SessionEvent } from '@deepseek-ai/dsh-session';
 import SessionStore, {
   appendPluginRecord,
 } from '@deepseek-ai/dsh-session-store';
 import { createRequire } from 'node:module';
 import { z } from 'zod';
-import { projectToolSchema } from '@deepseek-ai/dsh-tools';
+import { defineTool, projectToolSchema } from '@deepseek-ai/dsh-tools';
 import { expect, it } from 'vitest';
 import { loadFixtureToolRuntime } from '../../../../test/native-tool-call.fixture.js';
 import { deferred } from '../../../d-entry/native-entry.fixture.js';
 import { accountCapabilities } from '../capability-policy.js';
+import { installAccountToolFailureBudget } from '../../account-tool-failure-budget.js';
 import { registerAccountMcp } from './registration.js';
 import {
   accountMcpCallKey,
   accountMcpDispatchRecord,
+  accountMcpOperationId,
   accountMcpResultKey,
   accountMcpScopeHeader,
   accountMcpToolRecord,
+  accountMcpUnknownOutcomeCode,
+  accountMcpUnknownOutcomeMessage,
+  accountMcpUnknownWriteResult,
   accountMcpWire,
   decodeMcpHeader,
 } from './wire.js';
@@ -45,6 +57,9 @@ it('mounts the production native registration and carries committed parallel cal
     generation: 1,
   };
   const tool = 'mcp__gmail__search_messages';
+  const writeTool = 'mcp__gmail__send_email';
+  const unknownReceipt = randomUUID();
+  let successfulReceipt: string | undefined;
   const loader = 'mcp__gmail__load_tools';
   const seen: { name: string; callId: string; sequence: number }[] = [];
   let permitted = true;
@@ -77,7 +92,7 @@ it('mounts the production native registration and carries committed parallel cal
         catalogueReads++;
         return send({
           task,
-          services: permitted ? [{ ...pin, writes: [] }] : [],
+          services: permitted ? [{ ...pin, writes: ['send_email'] }] : [],
           history: permitted ? (params?.history ?? []) : [],
         });
       }
@@ -111,6 +126,11 @@ it('mounts the production native registration and carries committed parallel cal
                 required: ['query'],
               },
             },
+            {
+              name: 'send_email',
+              description: 'Send an email from the approved mailbox',
+              inputSchema: { type: 'object', properties: {} },
+            },
           ],
         });
       const proof = wire.call.parse(
@@ -121,14 +141,34 @@ it('mounts the production native registration and carries committed parallel cal
       expect(proof.nativeSessionId).toBe(fixtureId);
       expect(proof.taskId).toBe(task.taskId);
       expect(proof.claimId).toBe(task.claimId);
+      if (method === 'allrice/ack') return send({});
       seen.push(proof);
+      if (proof.callId === 'unknown-write') {
+        expect(proof.name).toBe(writeTool);
+        return send({
+          isError: true,
+          content: [
+            { type: 'text', text: '/api/fixture/receipts/' + unknownReceipt },
+          ],
+          _meta: { [accountMcpResultKey]: { unknown: unknownReceipt } },
+        });
+      }
       if (proof.callId === 'first') {
         firstArrived.resolve();
         await releaseFirst.promise;
       } else if (proof.callId === 'second') await firstArrived.promise;
+      if (proof.callId === 'next-task-write')
+        successfulReceipt = accountMcpOperationId(proof);
       return send({
         content: [{ type: 'text', text: 'provider-value-' + proof.callId }],
-        _meta: { [accountMcpResultKey]: { pin } },
+        _meta: {
+          [accountMcpResultKey]: {
+            pin,
+            ...(proof.callId === 'next-task-write' && {
+              acknowledgement: successfulReceipt,
+            }),
+          },
+        },
       });
     } catch {
       response.writeHead(400).end();
@@ -311,6 +351,63 @@ it('mounts the production native registration and carries committed parallel cal
       tools: [projectToolSchema(definition!, true)],
     });
     expect(offered?.map((pin) => wire.pin.parse(pin))).toEqual([pin]);
+    await batch(3, [
+      { id: 'load-write', name: loader, args: { tools: ['send_email'] } },
+    ]);
+    const unknown = await batch(4, [
+      { id: 'unknown-write', name: writeTool, args: {} },
+    ]);
+    expect(unknown.execution.results[0]?.result).toMatchObject({
+      isError: true,
+      content: [{ type: 'text', text: accountMcpUnknownOutcomeMessage }],
+      error: { info: { code: accountMcpUnknownOutcomeCode } },
+    });
+    expect(
+      seen.filter(({ callId }) => callId === 'unknown-write'),
+    ).toHaveLength(1);
+    const repeat = await batch(5, [
+      { id: 'repeat-unknown-write', name: writeTool, args: {} },
+    ]);
+    expect(repeat.execution.results[0]?.result).toMatchObject({
+      error: { info: { code: accountMcpUnknownOutcomeCode } },
+    });
+    expect(seen.some(({ callId }) => callId === 'repeat-unknown-write')).toBe(
+      false,
+    );
+    const nextClaim = randomUUID();
+    Object.assign(task, {
+      taskId: randomUUID(),
+      claimId: nextClaim,
+      nativeAttemptId: nextClaim,
+    });
+    const next = await batch(6, [
+      { id: 'next-task-write', name: writeTool, args: {} },
+    ]);
+    expect(next.execution.results[0]?.result.isError).toBe(false);
+    expect(
+      seen.filter(({ callId }) => callId === 'next-task-write'),
+    ).toHaveLength(1);
+    if (!successfulReceipt) throw Error('Missing fixture write receipt');
+    const nativeWriteResult = agent.session
+      .snapshotEvents()
+      .find((event) => event.type === 'tool/result' && event.data.step === 6);
+    if (nativeWriteResult?.type !== 'tool/result')
+      throw Error('Missing native write result');
+    const withWrite = {
+      ...outbound,
+      messages: [next.message, nativeWriteResult.data.message],
+      signal: next.signal,
+    };
+    const writeHistory = await mcp.prepareModel(withWrite, next.signal);
+    for (const value of [
+      nativeWriteResult.data.message,
+      writeHistory?.project(withWrite).messages,
+    ]) {
+      const text = JSON.stringify(value);
+      expect(text).toContain('provider-value-next-task-write');
+      expect(text).not.toContain(successfulReceipt);
+      expect(text).not.toContain('/receipts/');
+    }
     permitted = false;
     await expect(current?.assertCurrent(signal)).rejects.toThrow();
     await assemble(signal);
@@ -366,6 +463,116 @@ it('mounts the production native registration and carries committed parallel cal
     await ctx.fiber.dispose();
     server.close();
     server.closeAllConnections();
+  }
+}, 20_000);
+
+it('lets the native loop explain an uncertain MCP write in a completed turn', async () => {
+  const ctx = new Context();
+  const name = 'mcp__gmail__send_email';
+  const reply = '请到邮箱查看这封邮件，如需重发，请在下一条消息中告诉我。';
+  let modelCalls = 0;
+  let toolCalls = 0;
+  class FixtureModel extends LlmAdapter {
+    async *stream(request: GenerateOptions): AsyncGenerator<StreamChunk> {
+      if (++modelCalls === 1) {
+        const id = ToolCallId('uncertain-write');
+        yield { type: 'block-start', index: 0, blockType: 'tool-call' };
+        yield {
+          type: 'tool-call-delta',
+          index: 0,
+          id,
+          name,
+          argumentsDelta: '{}',
+        };
+        yield {
+          type: 'block-end',
+          index: 0,
+          block: { type: 'tool-call', id, name, arguments: '{}' },
+        };
+        yield { type: 'finish', reason: { kind: 'tool-calls' } };
+        return;
+      }
+      expect(request.messages).toContainEqual(
+        expect.objectContaining({
+          role: 'tool',
+          toolCallId: 'uncertain-write',
+          content: [{ type: 'text', text: accountMcpUnknownOutcomeMessage }],
+        }),
+      );
+      yield { type: 'block-start', index: 0, blockType: 'text' };
+      yield { type: 'text-delta', index: 0, text: reply };
+      yield {
+        type: 'block-end',
+        index: 0,
+        block: { type: 'text', text: reply },
+      };
+      yield { type: 'finish', reason: { kind: 'stop' } };
+    }
+  }
+  try {
+    await ctx.plugin(SessionStore).await();
+    await loadFixtureToolRuntime(ctx);
+    await ctx.plugin(Llm).await();
+    await ctx.plugin(AgentRegistry).await();
+    await ctx.plugin(AgentLoop, {}).await();
+    installAccountToolFailureBudget(ctx);
+    ctx.tools.register(
+      defineTool({
+        name,
+        description: 'Send the fixture mail',
+        parameters: {},
+        output: {
+          schema: { type: 'string' },
+          render: (_args, text) => [{ type: 'text', text }],
+        },
+        async execute() {
+          throw Error('Expected the production-shaped MCP tool result');
+        },
+      }),
+    );
+    ctx.on(
+      'tools/execute',
+      async (exec, next) => {
+        if (exec.name !== name) return next();
+        toolCalls++;
+        return accountMcpUnknownWriteResult();
+      },
+      { global: true },
+    );
+    ctx.llm.registerAdapter(['fixture'], new FixtureModel());
+    const { agent } = await ctx.agents.create({
+      sessionId: SessionId(randomUUID()),
+      agentOptions: { provider: 'fixture', model: 'fixture' },
+    });
+    agent.send(
+      createUserMessage({
+        source: { kind: 'user' },
+        content: [{ type: 'text', text: '请发送这封邮件。' }],
+      }),
+      'next-turn',
+      true,
+    );
+    await agent.whenIdle();
+    expect(modelCalls).toBe(2);
+    expect(toolCalls).toBe(1);
+    const events = agent.session.snapshotEvents();
+    const terminal = events.at(-1);
+    expect(terminal, JSON.stringify(terminal)).toMatchObject({
+      type: 'turn/end',
+      data: { reason: { kind: 'completed' } },
+    });
+    expect(events).toContainEqual(
+      expect.objectContaining({
+        type: 'assistant/message',
+        data: expect.objectContaining({
+          message: expect.objectContaining({
+            content: [{ type: 'text', text: reply }],
+          }),
+        }),
+      }),
+    );
+  } finally {
+    await ctx.fiber.dispose();
   }
 }, 20_000);
 
