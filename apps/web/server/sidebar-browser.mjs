@@ -129,13 +129,15 @@ function createSidebarEgress(work) {
             try {
               await observe(signal.signal);
               const denied = [];
+              const retry = [];
               await publishDEntrySidebarFrames(
                 frames.map(({ target }) => target),
                 signal.signal,
-                (current, allowed, check) => {
+                (current, { allowed, pending }, check) => {
                   for (const [index, frame] of frames.entries()) {
                     check();
                     if (allowed.has(index)) frame.send(check);
+                    else if (pending.has(index)) retry.push(frame);
                     else
                       denied.push({
                         frame,
@@ -148,6 +150,7 @@ function createSidebarEgress(work) {
                 if (current) frame.stop();
                 else frame.stopLogin();
               }
+              for (const frame of retry) frame.defer();
             } catch {
               for (const frame of frames) frame.stop();
             }
@@ -433,6 +436,14 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
               },
               stop,
               stopLogin: () => release(false, true),
+              defer() {
+                if (signal.aborted) return;
+                if (replies.length + text.length > maximumReplies)
+                  return stop();
+                replies.unshift(...text);
+                latestFrame ??= frame;
+                egress.enqueue(stage, watched.throughCommit);
+              },
               send(check) {
                 if (client.bufferedAmount > 2 * sidebarBrowserFrameBytes)
                   return stop();

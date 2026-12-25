@@ -1,5 +1,6 @@
 import {
   lockDEntrySidebarFrameTargets,
+  type DEntrySidebarFrameProof,
   type DEntrySidebarFrameTarget,
 } from './sidebar-browser.ts';
 import {
@@ -437,10 +438,7 @@ export async function publishCurrentDEntryLogins<T = undefined>(
   logins: readonly { personId: string; loginSessionId: string }[],
   signal: AbortSignal,
   enqueue: (current: ReadonlySet<string>, check: () => void, proof?: T) => void,
-  pin?: (
-    tx: TransactionSql,
-    current: ReadonlySet<string>,
-  ) => Promise<T>,
+  pin?: (tx: TransactionSql, current: ReadonlySet<string>) => Promise<T>,
 ) {
   if (!logins.length) return;
   await withDEntryAccountReadPublication(
@@ -472,16 +470,16 @@ export function publishDEntrySidebarFrames(
   signal: AbortSignal,
   enqueue: (
     current: ReadonlySet<string>,
-    allowed: ReadonlySet<number>,
+    proof: DEntrySidebarFrameProof,
     check: () => void,
   ) => void,
 ) {
-  return publishCurrentDEntryLogins<ReadonlySet<number>>(
+  return publishCurrentDEntryLogins<DEntrySidebarFrameProof>(
     frames,
     signal,
-    (current, check, allowed) => {
-      if (!allowed) throw Error('D_ENTRY_SIDEBAR_FRAME_PROOF');
-      enqueue(current, allowed, check);
+    (current, check, proof) => {
+      if (!proof) throw Error('D_ENTRY_SIDEBAR_FRAME_PROOF');
+      enqueue(current, proof, check);
     },
     (tx, current) => lockDEntrySidebarFrameTargets(tx, frames, current),
   );

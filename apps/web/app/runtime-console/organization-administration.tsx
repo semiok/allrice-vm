@@ -23,6 +23,7 @@ import {
   organizationApi,
   OrganizationApiError,
   organizationErrorMessage as errorMessage,
+  watchOrganizationAdminLogin,
 } from './organization-api';
 export { organizationApi } from './organization-api';
 import {
@@ -453,6 +454,7 @@ export function OrganizationPeople({
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false),
     [busy, setBusy] = useState(false);
+  const [retired, setRetired] = useState(false);
   const [error, setError] = useState(''),
     [notice, setNotice] = useState('');
   const [editor, setEditor] = useState<
@@ -472,11 +474,41 @@ export function OrganizationPeople({
     title: string;
   } | null>(null);
   const editing = !!editor || !!aiTarget || managingDepartments;
+  const lifetime = useRef<AbortController | null>(null);
   const controller = useRef<AbortController | null>(null);
   const adminLogin = useRef<string | undefined>(undefined);
+  const checkLogin = useRef<(() => boolean) | null>(null);
+  const retire = useCallback((message: string) => {
+    lifetime.current?.abort();
+    controller.current?.abort();
+    setRetired(true);
+    setLoading(false);
+    setPeople([]);
+    setDepartments([]);
+    setNext(null);
+    setSelectedPeople([]);
+    setEditor(null);
+    setAiTarget(null);
+    setManagingDepartments(false);
+    setInitialUsername('');
+    setCustomPassword(null);
+    setNotice('');
+    setError(message);
+  }, []);
+  useEffect(() => {
+    const owner = new AbortController();
+    lifetime.current = owner;
+    checkLogin.current = watchOrganizationAdminLogin(
+      owner.signal,
+      () => adminLogin.current,
+      () => retire('管理员登录已变更，请刷新页面。'),
+    );
+    return () => owner.abort();
+  }, [retire]);
   const base = `/api/v1/admin/organizations/${organization.id}/people`;
   const load = useCallback(
     async (after?: string) => {
+      if (!checkLogin.current?.()) return;
       controller.current?.abort();
       const request = new AbortController();
       controller.current = request;
@@ -497,7 +529,7 @@ export function OrganizationPeople({
           }),
           loadOrganizationDepartmentOptions(organization.id, request.signal),
         ]);
-        if (request.signal.aborted) return;
+        if (request.signal.aborted || !checkLogin.current?.()) return;
         setDepartments(departmentOptions);
         setPeople((old) =>
           after
@@ -511,12 +543,15 @@ export function OrganizationPeople({
         );
         setNext(result.nextCursor);
       } catch (e) {
-        if (!request.signal.aborted) setError(errorMessage(e));
+        if (request.signal.aborted) return;
+        if (e instanceof OrganizationApiError && e.authorityLost)
+          retire(e.message);
+        else setError(errorMessage(e));
       } finally {
         if (!request.signal.aborted) setLoading(false);
       }
     },
-    [base, query, organization.id],
+    [base, query, organization.id, retire],
   );
   useEffect(() => {
     void load();
@@ -528,6 +563,8 @@ export function OrganizationPeople({
     input: unknown,
     message: string,
   ) {
+    const signal = lifetime.current?.signal;
+    if (!signal || !checkLogin.current?.()) return;
     setBusy(true);
     setError('');
     setNotice('');
@@ -541,19 +578,26 @@ export function OrganizationPeople({
         url,
         method,
         input,
-        undefined,
+        signal,
         expected ? { expected, received: () => {} } : undefined,
       );
+      if (!checkLogin.current?.()) return;
       setEditor(null);
       setNotice(message);
       await load();
-      onChanged();
+      if (checkLogin.current?.()) onChanged();
     } catch (e) {
-      if (e instanceof OrganizationApiError && e.status === 401) {
-        setPeople([]);
-        setEditor(null);
-      }
-      setError(errorMessage(e));
+      if (signal.aborted) return;
+      if (e instanceof OrganizationApiError && e.receiptWithheld) {
+        retire('');
+        setNotice(
+          url.endsWith('/password')
+            ? '员工密码已重置，旧登录已退出。请刷新页面。'
+            : '员工变更已提交，请刷新页面查看当前状态。',
+        );
+      } else if (e instanceof OrganizationApiError && e.authorityLost)
+        retire(e.message);
+      else setError(errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -594,6 +638,24 @@ export function OrganizationPeople({
     );
   }
   const edited = typeof editor === 'object' ? editor : null;
+  if (retired)
+    return (
+      <section aria-label="公司员工">
+        <div className={styles.sectionHeader}>
+          <h3>员工列表</h3>
+        </div>
+        {error && (
+          <p className={styles.error} role="alert">
+            {error}
+          </p>
+        )}
+        {notice && (
+          <p className={styles.notice} role="status">
+            {notice}
+          </p>
+        )}
+      </section>
+    );
   return (
     <section aria-label="公司员工">
       <div className={styles.sectionHeader}>

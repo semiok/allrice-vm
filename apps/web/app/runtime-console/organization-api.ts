@@ -1,4 +1,14 @@
-import { accountEntrySessionHeader, UuidSchema } from '@allrice/contracts';
+import {
+  accountEntrySessionHeader,
+  UuidSchema,
+  withheldWriteReceiptHeader,
+} from '@allrice/contracts';
+import {
+  authEpochRetiresDocument,
+  createAuthAuthoritySourceId,
+  readBrowserLoginReceipt,
+  subscribeAuthEpoch,
+} from '../../lib/d-entry/auth-authority-broadcast';
 
 const messages: Record<string, string> = {
   AUTHENTICATION_REQUIRED: '登录已过期，请重新登录。',
@@ -28,9 +38,41 @@ export class OrganizationApiError extends Error {
   constructor(
     readonly status: number,
     code: string,
+    readonly receiptWithheld = false,
   ) {
     super(messages[code] ?? '请求未完成，请刷新核对后重试。');
   }
+
+  get authorityLost() {
+    return [401, 403, 404].includes(this.status);
+  }
+}
+
+export function watchOrganizationAdminLogin(
+  signal: AbortSignal,
+  login: () => string | undefined,
+  changed: () => void,
+) {
+  const receipt = readBrowserLoginReceipt();
+  const check = () => {
+    if (signal.aborted) return false;
+    if (readBrowserLoginReceipt() === receipt) return true;
+    changed();
+    return false;
+  };
+  const cookieStore = (window as Window & { cookieStore?: EventTarget })
+    .cookieStore;
+  cookieStore?.addEventListener('change', check, { signal });
+  window.addEventListener('focus', check, { signal });
+  document.addEventListener('visibilitychange', check, { signal });
+  subscribeAuthEpoch({
+    sourceId: createAuthAuthoritySourceId(),
+    signal,
+    onAuthEpochChanged(message) {
+      if (authEpochRetiresDocument(message, login())) changed();
+    },
+  });
+  return check;
 }
 
 export async function organizationApi<T>(
@@ -52,8 +94,15 @@ export async function organizationApi<T>(
     },
     ...(input ? { body: JSON.stringify(input) } : {}),
   });
+  if (!response.ok) {
+    const body = await response.json().catch(() => undefined);
+    throw new OrganizationApiError(
+      response.status,
+      body?.error?.code ?? body?.code,
+      response.headers.get(withheldWriteReceiptHeader) === '1',
+    );
+  }
   const body = await response.json();
-  if (!response.ok) throw new OrganizationApiError(response.status, body.code);
   if (login) {
     const receipt = UuidSchema.safeParse(
       response.headers.get(accountEntrySessionHeader),

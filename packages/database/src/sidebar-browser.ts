@@ -250,13 +250,18 @@ export type DEntrySidebarFrameTarget = Pick<
   targetId: string;
 };
 
+export type DEntrySidebarFrameProof = {
+  allowed: ReadonlySet<number>;
+  pending: ReadonlySet<number>;
+};
+
 /** Pin every staged browser grant and active fence in the same transaction as
  * the login witness. Viewers sharing an observation share its SQL budget. */
 export async function lockDEntrySidebarFrameTargets(
   tx: TransactionSql,
   frames: readonly DEntrySidebarFrameTarget[],
   current: ReadonlySet<string>,
-) {
+): Promise<DEntrySidebarFrameProof> {
   const input = frames.flatMap((frame, position) =>
     current.has(frame.loginSessionId)
       ? [
@@ -275,30 +280,25 @@ export async function lockDEntrySidebarFrameTargets(
         ]
       : [],
   );
-  if (!input.length) return new Set<number>();
-  const visible = await tx<{ position: number }[]>`
-    with frames as materialized (
-      select * from jsonb_to_recordset(${tx.json(input)}) as f(
-        position int,browser_id uuid,grant_id uuid,target_id uuid,fence int,
-        organization_id uuid,workspace_id uuid,person_id uuid,thread_id uuid,login_id uuid
-      )
-    ), members as materialized (
+  const allowed = new Set<number>(),
+    pending = new Set<number>();
+  if (!input.length) return { allowed, pending };
+  const memberRows = tx`
       select m.id,m.organization_id,m.workspace_id,m.user_id
       from allrice_memberships m
       where m.active and m.role in ('admin','member')
         and exists(select 1 from frames f where m.organization_id=f.organization_id and m.user_id=f.person_id
-          and (m.workspace_id is null or m.workspace_id=f.workspace_id))
-      order by m.id for share of m nowait
-    ), grants as materialized (
+          and (m.workspace_id is null or m.workspace_id=f.workspace_id))`;
+  const grantRows = tx`
       select g.id,g.target_id,g.organization_id,g.workspace_id,g.owner_id,g.version,g.profile
       from allrice_browser_control_grants g
       where exists(select 1 from frames f where f.grant_id=g.id)
         and g.enabled and g.revoked_at is null and g.transport='cloud'
-        and g.profile->>'network' is distinct from 'local_sites'
-      order by g.id for share of g nowait
-    )
-    select f.position from frames f
-    join grants g on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
+        and g.profile->>'network' is distinct from 'local_sites'`;
+  const visible = (pin: boolean) => tx`
+    select f.position from ${pin ? tx`frames` : tx`missing`} f
+    join ${pin ? tx`grants` : tx`grant_candidates`} g
+      on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
       and g.organization_id=f.organization_id and g.workspace_id=f.workspace_id
     join allrice_browser_workspaces w on w.id=f.browser_id and w.grant_id=g.id
       and w.grant_version=g.version and w.profile=g.profile and w.control_fence=f.fence
@@ -324,11 +324,30 @@ export async function lockDEntrySidebarFrameTargets(
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
       and w.expires_at>clock_timestamp()
       and coalesce(task.started_at,clock_timestamp())+t.timeout_seconds*interval '1 second'>clock_timestamp()
-      and exists(select 1 from members m where m.user_id=f.person_id
+      and exists(select 1 from ${pin ? tx`members` : tx`member_candidates`} m where m.user_id=f.person_id
         and m.organization_id=f.organization_id and (m.workspace_id is null or m.workspace_id=f.workspace_id))
-    order by w.id,t.id,task.id,r.id,o.id
-    for share of w,t,task,r,o nowait`;
-  return new Set(visible.map(({ position }) => position));
+    ${pin ? tx`order by w.id,t.id,task.id,r.id,o.id for share of w,t,task,r,o skip locked` : tx``}`;
+  // Only pinned rows permit a send. For the remaining positions, a positive
+  // snapshot just keeps their connection open for the next observation.
+  const rows = await tx<{ position: number; pinned: boolean }[]>`
+    with frames as materialized (
+      select * from jsonb_to_recordset(${tx.json(input)}) as f(
+        position int,browser_id uuid,grant_id uuid,target_id uuid,fence int,
+        organization_id uuid,workspace_id uuid,person_id uuid,thread_id uuid,login_id uuid
+      )
+    ), members as materialized (
+      ${memberRows} order by m.id for share of m skip locked
+    ), grants as materialized (
+      ${grantRows} order by g.id for share of g skip locked
+    ), pinned as materialized (${visible(true)}), missing as materialized (
+      select f.* from frames f where not exists(select 1 from pinned p where p.position=f.position)
+    ), member_candidates as materialized (${memberRows}),
+      grant_candidates as materialized (${grantRows})
+    select position,true pinned from pinned
+    union all select position,false pinned from (${visible(false)}) unresolved`;
+  for (const { position, pinned } of rows)
+    (pinned ? allowed : pending).add(position);
+  return { allowed, pending };
 }
 
 /** Same grant-before-workspace order as browser-control revocation. Pin the

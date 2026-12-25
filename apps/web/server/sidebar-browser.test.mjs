@@ -27,6 +27,7 @@ const fixture = vi.hoisted(() => ({
   observe: undefined,
   accountKind: undefined,
   publish: undefined,
+  pendingTarget: undefined,
   frozenLogin: undefined,
   loginSessionId: '9f60f147-c09c-49da-8d5f-934bd7fc6c08',
   denialBatches: [],
@@ -53,15 +54,13 @@ vi.mock('@allrice/database', async (original) => {
       const current =
         fixture.publish?.(frames) ??
         new Set(frames.map(({ loginSessionId }) => loginSessionId));
-      enqueue(
-        current,
-        new Set(
-          frames.flatMap(({ loginSessionId }, index) =>
-            current.has(loginSessionId) ? [index] : [],
-          ),
-        ),
-        () => {},
-      );
+      const allowed = new Set(),
+        pending = new Set();
+      for (const [index, { id, loginSessionId }] of frames.entries()) {
+        if (!current.has(loginSessionId)) continue;
+        (id === fixture.pendingTarget ? pending : allowed).add(index);
+      }
+      enqueue(current, { allowed, pending }, () => {});
     },
     readAuthenticatedStreamSession: async (_token, scope, kind) => {
       fixture.accountKind = kind;
@@ -101,6 +100,7 @@ const closeServer = (server) => new Promise((resolve) => server.close(resolve));
 describe('sidebar browser Web host transport', () => {
   afterEach(() => {
     fixture.publish = fixture.frozenLogin = undefined;
+    fixture.pendingTarget = undefined;
     vi.unstubAllEnvs();
   });
 
@@ -383,6 +383,22 @@ describe('sidebar browser Web host transport', () => {
         await Promise.all(replies);
         expect(witnesses).toBe(1);
         try {
+          fixture.pendingTarget = settings.id;
+          const receivedWhilePending = [];
+          pair[0].on('message', (value) => receivedWhilePending.push(value));
+          const unaffected = once(pair[1], 'message');
+          pair[0].send(JSON.stringify({ kind: 'both' }));
+          pair[1].send(JSON.stringify({ kind: 'ready' }));
+          expect((await unaffected)[1]).toBe(true);
+          expect(receivedWhilePending).toEqual([]);
+          expect(pair[0].readyState).toBe(WebSocket.OPEN);
+          const unwound = once(pair[0], 'message');
+          fixture.pendingTarget = undefined;
+          expect(JSON.parse((await unwound)[0].toString())).toEqual({
+            kind: 'state',
+            view: 'protected',
+          });
+
           fixture.frozenLogin = fixture.loginSessionId;
           fixture.publish = () => new Set();
           fixture.denialBatches.length = 0;
@@ -403,6 +419,7 @@ describe('sidebar browser Web host transport', () => {
         } finally {
           for (const peer of pair) peer.terminate();
           fixture.publish = fixture.frozenLogin = fixture.observe = undefined;
+          fixture.pendingTarget = undefined;
         }
 
         for (const expiry of ['login', 'portal']) {

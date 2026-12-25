@@ -3319,7 +3319,26 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   activeLogins,
                 ),
               ),
-            ).resolves.toEqual(new Set([0, 1]));
+            ).resolves.toEqual({
+              allowed: new Set([0, 1]),
+              pending: new Set(),
+            });
+            await db.begin(async (renewal) => {
+              const [held] = await renewal`
+                select o.id from allrice_runtime_operations o
+                join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
+                where w.id=${paused.id} for update of o`;
+              expect(held?.id).toBeTruthy();
+              await expect(
+                db.begin((tx) =>
+                  lockDEntrySidebarFrameTargets(
+                    tx,
+                    [frameTarget],
+                    activeLogins,
+                  ),
+                ),
+              ).resolves.toEqual({ allowed: new Set(), pending: new Set([0]) });
+            });
             const rollback = Error('read-only authority fixture rollback');
             await expect(
               db.begin(async (tx) => {
@@ -3340,7 +3359,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     [frameTarget],
                     activeLogins,
                   ),
-                ).resolves.toEqual(new Set());
+                ).resolves.toEqual({ allowed: new Set(), pending: new Set() });
                 throw rollback;
               }),
             ).rejects.toBe(rollback);

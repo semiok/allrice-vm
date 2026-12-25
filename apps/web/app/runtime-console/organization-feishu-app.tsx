@@ -15,15 +15,10 @@ import {
 } from '@allrice/contracts';
 import { AdminButton, AdminStatus } from '../../components/admin/admin-ui';
 import {
-  authEpochRetiresDocument,
-  createAuthAuthoritySourceId,
-  readBrowserLoginReceipt,
-  subscribeAuthEpoch,
-} from '../../lib/d-entry/auth-authority-broadcast';
-import {
   organizationApi,
   OrganizationApiError,
   organizationErrorMessage,
+  watchOrganizationAdminLogin,
 } from './organization-api';
 import styles from './organization-administration.module.css';
 
@@ -41,6 +36,7 @@ export function OrganizationFeishuAppSettings({
     encodeURIComponent(organizationId) +
     '/feishu-app';
   const lifetime = useRef<AbortController | null>(null);
+  const checkLogin = useRef<(() => boolean) | null>(null);
   const saving = useRef(false);
   const login = useRef<string | undefined>(undefined);
   const [app, setApp] = useState<OrganizationFeishuApp>();
@@ -68,28 +64,12 @@ export function OrganizationFeishuAppSettings({
   useEffect(() => {
     const owner = new AbortController();
     lifetime.current = owner;
-    const receipt = readBrowserLoginReceipt();
-    const checkReceipt = () => {
-      if (readBrowserLoginReceipt() !== receipt)
-        retire('管理员登录已变更，请刷新页面。');
-    };
-    const cookieStore = (window as Window & { cookieStore?: EventTarget })
-      .cookieStore;
-    cookieStore?.addEventListener('change', checkReceipt, {
-      signal: owner.signal,
-    });
-    window.addEventListener('focus', checkReceipt, { signal: owner.signal });
-    document.addEventListener('visibilitychange', checkReceipt, {
-      signal: owner.signal,
-    });
-    subscribeAuthEpoch({
-      sourceId: createAuthAuthoritySourceId(),
-      signal: owner.signal,
-      onAuthEpochChanged(message) {
-        if (authEpochRetiresDocument(message, login.current))
-          retire('管理员登录已变更，请刷新页面。');
-      },
-    });
+    const checkReceipt = watchOrganizationAdminLogin(
+      owner.signal,
+      () => login.current,
+      () => retire('管理员登录已变更，请刷新页面。'),
+    );
+    checkLogin.current = checkReceipt;
     void organizationApi(endpoint, 'GET', undefined, owner.signal, {
       ...(login.current && { expected: login.current }),
       received: (id) => {
@@ -97,16 +77,11 @@ export function OrganizationFeishuAppSettings({
       },
     })
       .then((value) => {
-        checkReceipt();
-        if (!owner.signal.aborted)
-          setApp(OrganizationFeishuAppSchema.parse(value));
+        if (checkReceipt()) setApp(OrganizationFeishuAppSchema.parse(value));
       })
       .catch((cause) => {
         if (owner.signal.aborted) return;
-        if (
-          cause instanceof OrganizationApiError &&
-          [401, 403, 404].includes(cause.status)
-        )
+        if (cause instanceof OrganizationApiError && cause.authorityLost)
           retire(cause.message);
         else setError(organizationErrorMessage(cause));
       });
@@ -120,7 +95,8 @@ export function OrganizationFeishuAppSettings({
   async function save(change: OrganizationFeishuChange) {
     const signal = lifetime.current?.signal;
     const expected = login.current;
-    if (!signal || signal.aborted || !expected || saving.current) return;
+    if (!signal || !expected || saving.current || !checkLogin.current?.())
+      return;
     saving.current = true;
     setBusy(true);
     onBusy(true);
@@ -131,7 +107,7 @@ export function OrganizationFeishuAppSettings({
         expected,
         received: () => {},
       });
-      signal.throwIfAborted();
+      if (!checkLogin.current?.()) return;
       setApp(OrganizationFeishuAppSchema.parse(value));
       setEditing(false);
       onDirty(false);
@@ -144,10 +120,10 @@ export function OrganizationFeishuAppSettings({
       );
     } catch (cause) {
       if (!signal.aborted) {
-        if (
-          cause instanceof OrganizationApiError &&
-          [401, 403, 404].includes(cause.status)
-        )
+        if (cause instanceof OrganizationApiError && cause.receiptWithheld) {
+          retire('');
+          setNotice('飞书应用配置已提交，请刷新页面查看当前状态。');
+        } else if (cause instanceof OrganizationApiError && cause.authorityLost)
           retire(cause.message);
         else setError(organizationErrorMessage(cause));
       }
@@ -202,7 +178,7 @@ export function OrganizationFeishuAppSettings({
           />
         )}
       </header>
-      {!app && !error && (
+      {!app && !error && !retired && (
         <p role="status" className={styles.meta}>
           正在读取飞书应用配置…
         </p>

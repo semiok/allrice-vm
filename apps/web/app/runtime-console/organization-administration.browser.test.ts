@@ -30,6 +30,7 @@ import {
   CompanyAssetDirectorySchema,
   CompanyAssetRevisionSchema,
   CompanyAssetSchema,
+  withheldWriteReceiptHeader,
 } from '@allrice/contracts';
 import { tenantValidationFixture } from '../../../../packages/database/src/tenant-validation.fixture.ts';
 import { organizationActivityHttp } from '../../lib/organization-administration/activity-http';
@@ -403,6 +404,97 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
         revision: 0,
       });
     } finally {
+      await context.close();
+    }
+  });
+
+  it('keeps a committed reset and retires stale people responses', async () => {
+    const admin = (await authenticateSession(adminToken))!;
+    const company = await createManagedOrganization(admin, {
+      name: '员工回执会话隔离',
+    });
+    const username = `receipt-${randomUUID().slice(0, 8)}`;
+    await importOrganizationPeople(admin, company.organizationId, {
+      people: [{ username, displayName: '回执员工' }],
+    });
+    const employee = await login({ username, password: `${username}@123` });
+    const employeePath = `/api/v1/admin/organizations/${company.organizationId}`;
+    const context = await browser.newContext();
+    await context.addCookies([
+      { name: 'fixture_session', value: adminToken, url: origin },
+    ]);
+    const page = await context.newPage();
+    const readStaged = Promise.withResolvers<void>();
+    const finishRead = Promise.withResolvers<void>();
+    const readFinished = Promise.withResolvers<void>();
+    const section = page.getByRole('region', { name: '公司员工' });
+    const row = section.getByRole('row').filter({ hasText: username });
+    const refresh = section.getByRole('button', { name: '刷新员工' });
+    let resets = 0;
+    try {
+      await page.goto(origin);
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await row.waitFor();
+      await page.route(
+        '**' + employeePath + '/departments',
+        async (route) => {
+          const response = await route.fetch();
+          readStaged.resolve();
+          await finishRead.promise;
+          try {
+            await route.fulfill({ response });
+          } catch {
+            // Retiring the page aborts this held request.
+          } finally {
+            readFinished.resolve();
+          }
+        },
+        { times: 1 },
+      );
+      await page.route(
+        '**' + employeePath + '/people/*/password',
+        async (route) => {
+          const written = await route.fetch();
+          expect(written.ok()).toBe(true);
+          resets++;
+          await route.fulfill({
+            status: 503,
+            headers: { [withheldWriteReceiptHeader]: '1' },
+            json: { error: { code: 'DEPENDENCY_UNAVAILABLE' } },
+          });
+        },
+      );
+      await refresh.click();
+      await readStaged.promise;
+      await row.locator('summary').click();
+      await row.getByRole('button', { name: '重置密码', exact: true }).click();
+      await section
+        .getByRole('status')
+        .filter({ hasText: '员工密码已重置，旧登录已退出。请刷新页面。' })
+        .waitFor();
+      expect(resets).toBe(1);
+      expect(await authenticateSession(employee.session.token)).toBeNull();
+      finishRead.resolve();
+      await readFinished.promise;
+      expect(await row.count()).toBe(0);
+      expect(await refresh.count()).toBe(0);
+
+      await page.reload();
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await row.waitFor();
+      const replacement = await createSession(admin.actor.id);
+      await context.addCookies([
+        { name: 'fixture_session', value: replacement.token, url: origin },
+      ]);
+      await refresh.click();
+      await section
+        .getByRole('alert')
+        .filter({ hasText: '登录已过期' })
+        .waitFor();
+      expect(await row.count()).toBe(0);
+      expect(await section.getByRole('checkbox').count()).toBe(0);
+    } finally {
+      finishRead.resolve();
       await context.close();
     }
   });
