@@ -32,6 +32,65 @@ function optionalText(value: unknown) {
   return typeof value === 'string' && value.trim() ? value : undefined;
 }
 
+const inlineCodeOrCitation =
+  /(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)|\uE200cite(?:\uE202turn\d+[a-z]+\d+)+\uE201/g;
+const fenceLine = /^ {0,3}(?:(?:[-+*]|\d{1,9}[.)])[ \t]+)?(`{3,}|~{3,})(.*)$/;
+
+function displayCodexSearchOutput(
+  output: string,
+  sources: readonly WebSearchSource[],
+) {
+  const snippets = new Set(
+    sources.flatMap(({ snippet }) => (snippet ? [snippet.trim()] : [])),
+  );
+  let fence: { delimiter: string; quoteDepth: number } | undefined;
+  let previousWasExcerpt = false;
+  return output
+    .split(/(\r?\n)/)
+    .map((line, index, lines) => {
+      if (index % 2 !== 0) return line;
+      const quote = line.match(/^(?:[ \t]*>)+[ \t]?/)?.[0] ?? '';
+      const quoteDepth = quote.match(/>/g)?.length ?? 0;
+      const content = line.slice(quote.length);
+      const [, delimiter, tail = ''] = content.match(fenceLine) ?? [];
+      if (fence && quoteDepth < fence.quoteDepth) fence = undefined;
+      if (fence) {
+        if (
+          delimiter?.startsWith(fence.delimiter) &&
+          !tail.trim() &&
+          content.trimStart().startsWith(fence.delimiter)
+        )
+          fence = undefined;
+        return line;
+      }
+      if (delimiter && (delimiter.startsWith('~') || !tail.includes('`'))) {
+        fence = { delimiter, quoteDepth };
+        previousWasExcerpt = false;
+        return line;
+      }
+      if (/^(?: {4}|\t)/.test(content)) {
+        previousWasExcerpt = false;
+        return line;
+      }
+      // Strip only the opaque hosted-search token, outside inline literals.
+      const display = line.replace(inlineCodeOrCitation, (token, delimiter) =>
+        delimiter ? token : '',
+      );
+      // A bare thematic rule becomes a Setext heading when it touches an
+      // excerpt. Only separate identifiable snippets and pipe rows. Normal
+      // Setext headings and GFM table delimiter rows keep their syntax.
+      const thematicRule = /^ {0,3}-{3,}[ \t]*$/.test(display);
+      const separate = previousWasExcerpt && thematicRule;
+      previousWasExcerpt =
+        !thematicRule &&
+        (display !== line ||
+          snippets.has(display.trim()) ||
+          /^\s*\|.*\|\s*$|[^\s|]\s+\|\s+[^\s|]/.test(display));
+      return separate ? lines[index - 1] + display : display;
+    })
+    .join('');
+}
+
 function sourceFromCodex(value: unknown): WebSearchSource | null {
   if (!value || typeof value !== 'object' || !('url' in value)) return null;
   if (typeof value.url !== 'string') return null;
@@ -121,7 +180,9 @@ export function selectAccountSearchProvider(
               ok: true as const,
               authority: selected,
               value: {
-                content: optionalText(result.output),
+                content: optionalText(
+                  displayCodexSearchOutput(result.output, sources),
+                ),
                 sources,
                 truncated: result.truncated === true,
               },

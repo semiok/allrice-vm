@@ -87,6 +87,11 @@ type PromptSessionLike = {
   };
 };
 
+type ObserveComposerQueueSend = (
+  session: PromptSessionLike,
+  requestId: string,
+) => () => void;
+
 type ConversationSendServiceLike = {
   sendSession?(
     session: PromptSessionLike,
@@ -216,6 +221,7 @@ export function bindCancelledQueuedPromptConvergence(
     ): DraftVerification | Promise<DraftVerification>;
     captureDraftSelection?: CaptureDraftSelection;
   },
+  observeComposerQueueSend?: ObserveComposerQueueSend,
 ) {
   ctx.inject(['conversation', 'remote.session'], (scope) => {
     const conversation = scope.get('conversation') as
@@ -397,6 +403,13 @@ export function bindCancelledQueuedPromptConvergence(
       let promptStarted = false;
       let burstRequestId: string | undefined;
       let shouldBurst = true;
+      let releaseComposerEcho: (() => void) | undefined;
+      const stopObservingComposer = () => {
+        signal?.removeEventListener('abort', stopObservingComposer);
+        const release = releaseComposerEcho;
+        releaseComposerEcho = undefined;
+        release?.();
+      };
       const trackedSession = new Proxy(session, {
         get(target, prop) {
           if (prop === 'beginSubmission') {
@@ -419,6 +432,25 @@ export function bindCancelledQueuedPromptConvergence(
                 typeof target.getSnapshot === 'function'
                   ? target.getSnapshot()
                   : undefined;
+              // rc.4 publishes pendingSubmissions only after native acceptance.
+              // Use the minted ID during admission while the composer owns the echo.
+              if (
+                observeComposerQueueSend &&
+                sessionId &&
+                accept &&
+                mode === 'queue' &&
+                snapshot?.blank === false &&
+                !signal?.aborted
+              ) {
+                releaseComposerEcho = observeComposerQueueSend(
+                  session,
+                  handle.requestId,
+                );
+                signal?.addEventListener('abort', stopObservingComposer, {
+                  once: true,
+                });
+                if (signal?.aborted) stopObservingComposer();
+              }
               const pendingEntry = snapshot?.pendingSubmissions?.find(
                 (entry) => entry.requestId === handle.requestId,
               );
@@ -430,6 +462,7 @@ export function bindCancelledQueuedPromptConvergence(
               return {
                 requestId: handle.requestId,
                 abandon() {
+                  stopObservingComposer();
                   if (!promptStarted)
                     activeSendRequests.delete(handle.requestId);
                   if (sessionId) {
@@ -484,7 +517,14 @@ export function bindCancelledQueuedPromptConvergence(
           attachmentIds,
           mode,
           signal,
-          accept,
+          accept &&
+            (() => {
+              try {
+                accept();
+              } finally {
+                stopObservingComposer();
+              }
+            }),
         );
         if (
           trackFirst &&
@@ -516,6 +556,7 @@ export function bindCancelledQueuedPromptConvergence(
           return { kind: 'success' };
         throw error;
       } finally {
+        stopObservingComposer();
         if (submissionHandle && !promptStarted)
           activeSendRequests.delete(submissionHandle.requestId);
         if (sessionId) {
@@ -587,6 +628,25 @@ export function bindEmployeeAccountTaskQueue(
   captureDraftSelection?: CaptureDraftSelection,
 ) {
   const refreshers = new Map<string, SessionTaskQueueRefreshHandle>();
+  const composerRequests = new WeakMap<PromptSessionLike, string>();
+  const composerListeners = new Set<() => void>();
+  function subscribeComposer(listener: () => void) {
+    composerListeners.add(listener);
+    return () => composerListeners.delete(listener);
+  }
+  const observeComposerQueueSend: ObserveComposerQueueSend = (
+    session,
+    requestId,
+  ) => {
+    composerRequests.set(session, requestId);
+    composerListeners.forEach((listener) => listener());
+    return () => {
+      // An old settlement can arrive after the same session starts a new send.
+      if (composerRequests.get(session) !== requestId) return;
+      composerRequests.delete(session);
+      composerListeners.forEach((listener) => listener());
+    };
+  };
   const queueStates = new WeakMap<
     EmployeeAccountActiveRoot,
     'ready' | 'failed'
@@ -644,6 +704,7 @@ export function bindEmployeeAccountTaskQueue(
         );
       },
     },
+    observeComposerQueueSend,
   );
   const publishIdleQueue = bindEmployeeTurnContinuation(ctx, selection, (id) =>
     refreshers.get(id)?.refreshNow(),
@@ -676,6 +737,10 @@ export function bindEmployeeAccountTaskQueue(
     );
     const accountId = readAccountId?.();
     const pendingSubmissions = useSession((s) => s.pendingSubmissions);
+    const composerRequestId = useSyncExternalStore(subscribeComposer, () => {
+      const session = ctx.sessions.binding(sessionId)?.session;
+      return session && composerRequests.get(session);
+    });
     const running = useSession((s) => s.running);
     const queueMutable = useSession(
       (s) => s.subagent === null || s.subagent.address.mode === 'continuable',
@@ -981,6 +1046,12 @@ export function bindEmployeeAccountTaskQueue(
         <NativeTaskQueueStatus
           queue={queue}
           threadId={target.threadId}
+          sessionId={sessionId}
+          composerSubmission={
+            composerRequestId
+              ? { sessionId, requestId: composerRequestId }
+              : undefined
+          }
           pendingSubmissions={pendingSubmissions}
           running={running}
           queueMutable={queueMutable}

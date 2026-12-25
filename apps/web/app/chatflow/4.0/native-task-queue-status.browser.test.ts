@@ -83,6 +83,384 @@ suite(
         await new Promise<void>((resolve) => server.close(() => resolve()));
     });
 
+    for (const [width, theme] of [
+      [1440, 'light'],
+      [390, 'dark'],
+    ] as const) {
+      it(
+        'hides the active composer row until native acceptance at ' +
+          width +
+          'px',
+        async () => {
+          const page = await browser.newPage({
+            viewport: { width, height: 844 },
+          });
+          const sessionId = 'fixture-session';
+          const ids = {
+            thread: randomUUID(),
+            login: randomUUID(),
+            viewer: randomUUID(),
+            organization: randomUUID(),
+            account: randomUUID(),
+            session: sessionId,
+            theme,
+            running: '1',
+          };
+          const requestId = 'waiting-for-host';
+          const text = '请附上季度数据与来源';
+          const task = {
+            id: randomUUID(),
+            workspaceId: randomUUID(),
+            employeeInstanceId: randomUUID(),
+            threadId: ids.thread,
+            source: 'prompt',
+            state: 'queued',
+            enqueuedAt: '2026-12-10T00:00:00.000Z',
+            requestId,
+            previewText: text,
+            editableText: text,
+            attachments: [{ kind: 'file', name: 'quarterly.csv', bytes: 172 }],
+          };
+          const olderText = '已经受理的第一条追问';
+          const older = {
+            ...task,
+            id: randomUUID(),
+            requestId: 'already-accepted',
+            previewText: olderText,
+            editableText: olderText,
+            enqueuedAt: '2026-12-09T23:59:00.000Z',
+            attachments: [],
+          };
+          let tasks = [task];
+          try {
+            await page.route(
+              '**/api/v1/me/native-task-queue*',
+              async (route) => {
+                await route.fulfill({
+                  json: { activeLimit: 4, nextCursor: null, tasks },
+                });
+              },
+            );
+            await page.goto(origin + '/?' + new URLSearchParams(ids));
+            await page.waitForFunction(() =>
+              Boolean(window.__SET_QUEUE_FIXTURE__),
+            );
+            const queue = page.getByRole('group', { name: '任务队列' });
+            const copy = queue.getByText(text, { exact: true });
+            const setComposerSubmission = (
+              composerSubmission: {
+                sessionId: string;
+                requestId: string;
+              } | null,
+            ) =>
+              page.evaluate((composerSubmission) => {
+                window.__SET_QUEUE_FIXTURE__?.({ composerSubmission });
+              }, composerSubmission);
+            const refreshQueue = (rows: typeof tasks) => {
+              tasks = rows;
+              return page.evaluate(() =>
+                window.__SET_QUEUE_FIXTURE__?.({ refreshNow: true }),
+              );
+            };
+            await copy.waitFor();
+            const active = { sessionId, requestId };
+            await setComposerSubmission(active);
+            await queue.waitFor({ state: 'detached' });
+
+            await refreshQueue([older, task]);
+            const olderCopy = queue.getByText(olderText, { exact: true });
+            await olderCopy.waitFor();
+            expect(await queue.locator('li').count()).toBe(1);
+            expect(await copy.count()).toBe(0);
+            expect(await queue.getByText('quarterly.csv').count()).toBe(0);
+
+            await refreshQueue([task]);
+            await queue.waitFor({ state: 'detached' });
+
+            // An unrelated session or request must never hide this row, even
+            // when the composer is sending the same wording.
+            for (const composerSubmission of [
+              { sessionId: 'old-session', requestId },
+              { sessionId, requestId: 'other-request' },
+            ]) {
+              await setComposerSubmission(composerSubmission);
+              await copy.waitFor();
+              expect(await copy.count()).toBe(1);
+              await setComposerSubmission(active);
+              await queue.waitFor({ state: 'detached' });
+            }
+
+            // The native acceptance callback can clear the composer before the
+            // accepted echo is published in the Session snapshot.
+            await setComposerSubmission(null);
+            await copy.waitFor();
+
+            await setComposerSubmission(active);
+            await queue.waitFor({ state: 'detached' });
+            await page.evaluate(
+              ({ requestId, text }) =>
+                window.__SET_QUEUE_FIXTURE__?.({
+                  pendingSubmissions: [
+                    { requestId, placement: 'queued', text, attachments: [] },
+                  ],
+                }),
+              { requestId, text },
+            );
+            await copy.waitFor();
+            expect(await copy.count()).toBe(1);
+            expect(await queue.locator('[data-submission-echo]').count()).toBe(
+              0,
+            );
+            expect(await queue.getByText('quarterly.csv').isVisible()).toBe(
+              true,
+            );
+            for (const name of ['编辑排队消息', '删除排队消息', '插话发送']) {
+              expect(
+                await queue
+                  .getByRole('button', { name, exact: true })
+                  .isEnabled(),
+              ).toBe(true);
+            }
+          } finally {
+            await page.close();
+          }
+        },
+      );
+    }
+
+    it('projects split citations through the rc.4 process layout and leaves raw tool output and response typography intact', async () => {
+      const page = await browser.newPage();
+      try {
+        await page.goto(
+          origin +
+            '/?citations=1&' +
+            new URLSearchParams({
+              thread: randomUUID(),
+              login: randomUUID(),
+              viewer: randomUUID(),
+              organization: randomUUID(),
+            }),
+        );
+        await page.waitForFunction(() => Boolean(window.__SET_QUEUE_FIXTURE__));
+        const result = await page.evaluate(async () => {
+          const marker = '\uE200cite\uE202turn12search34\uE201';
+          // ChatNodeSeat puts the fold button, process group and formal
+          // response in separate flow seats. ToolDetails prose and ToolRow's
+          // raw ioCard have distinct descendants inside the group.
+          const flow = document.createElement('div');
+          flow.setAttribute('data-chat-flow', '');
+          flow.innerHTML = `
+            <div data-chat-flow-kind="turn-process">
+              <button data-turn-process="1">工作了 3 秒</button>
+            </div>
+            <div data-step-process>
+              <div data-step-process-body>
+                <div data-step-process-content data-chat-flow>
+                  <div data-chat-flow-kind="tool-call">
+                    <div data-tool="web_search"><div data-web="search"></div></div>
+                  </div>
+                  <div data-chat-flow-kind="tool-call">
+                    <div data-tool="plan">
+                      <ul><li><div class="DXqwVW_prose"></div></li></ul>
+                    </div>
+                  </div>
+                  <div data-chat-flow-kind="tool-call">
+                    <div data-tool="custom_raw">
+                      <div class="o3BgMG_ioCard"><span class="o3BgMG_ioText"></span></div>
+                    </div>
+                  </div>
+                </div>
+              </div>
+            </div>
+            <div data-chat-flow-kind="assistant-step" data-chat-group-part="response">
+              <h1>正式回复</h1>
+            </div>`;
+          const search = flow.querySelector('[data-web="search"]')!;
+          const prose = flow.querySelector('[class$="_prose"]')!;
+          const rawToolOutput = flow.querySelector('[class$="_ioText"]')!;
+          const response = flow.querySelector(
+            '[data-chat-group-part="response"]',
+          )!;
+          const finalTitle = response.querySelector('h1')!;
+          rawToolOutput.textContent = marker;
+          const source = document.createElement('a');
+          source.href = 'https://example.org/source';
+          source.textContent = '原始来源';
+          search.append(source);
+          const headings = [search, prose].flatMap((section) =>
+            Array.from({ length: 6 }, (_, index) => {
+              const heading = document.createElement('h' + (index + 1));
+              heading.textContent = '查询内容';
+              section.append(heading);
+              return heading;
+            }),
+          );
+          const rows = [search, prose, response].map((section) => {
+            const text = document.createElement('p');
+            text.append(document.createTextNode('来源\uE200ci'));
+            section.append(text);
+            for (const kind of [
+              'code',
+              'pre',
+              'math',
+              'katex',
+              'md-math',
+              'contenteditable',
+            ]) {
+              const element = document.createElement(
+                ['code', 'pre', 'math'].includes(kind) ? kind : 'span',
+              );
+              if (kind === 'contenteditable')
+                element.setAttribute(kind, 'true');
+              else if (kind === 'katex' || kind === 'md-math')
+                element.className = kind;
+              element.textContent = marker;
+              section.append(element);
+            }
+            return { section, text };
+          });
+          const control = document.createElement('h1');
+          control.textContent = '原生标题';
+          document.body.append(control, flow);
+
+          await new Promise(requestAnimationFrame);
+          const partial = rows.map(({ text }) => text.textContent);
+          for (const { text } of rows) {
+            text.append(
+              document.createTextNode('te\uE202turn12search34\uE201 已核对'),
+            );
+          }
+          await new Promise(requestAnimationFrame);
+          return {
+            partial,
+            text: rows.map(({ text }) => text.textContent),
+            literalCount: rows
+              .flatMap(({ section }) => [
+                ...section.querySelectorAll(
+                  'code, pre, math, .katex, .md-math, [contenteditable]',
+                ),
+              ])
+              .filter((node) => node.textContent === marker).length,
+            rawToolOutput: rawToolOutput.textContent,
+            source: source.href,
+            compact: headings.map(
+              (heading) => getComputedStyle(heading).fontSize,
+            ),
+            responseFont: getComputedStyle(finalTitle).fontSize,
+            baseline: getComputedStyle(control).fontSize,
+          };
+        });
+        expect(result.partial).toEqual(['来源', '来源', '来源']);
+        expect(result.text).toEqual([
+          '来源 已核对',
+          '来源 已核对',
+          '来源 已核对',
+        ]);
+        expect(result.literalCount).toBe(18);
+        expect(result.rawToolOutput).toBe(
+          '\uE200cite\uE202turn12search34\uE201',
+        );
+        expect(result.source).toBe('https://example.org/source');
+        expect(result.compact).toEqual(Array(12).fill('13px'));
+        expect(result.responseFont).toBe(result.baseline);
+        expect(parseFloat(result.responseFont)).toBeGreaterThan(14);
+      } finally {
+        await page.close();
+      }
+    });
+
+    it('applies neutral paint to Stop only while a separate Send is busy', async () => {
+      const page = await browser.newPage();
+      try {
+        await page.goto(
+          origin +
+            '/?' +
+            new URLSearchParams({
+              thread: randomUUID(),
+              login: randomUUID(),
+              viewer: randomUUID(),
+              organization: randomUUID(),
+            }),
+        );
+        const states = await page.evaluate(() => {
+          const style = document.createElement('style');
+          style.textContent =
+            '.fixture-primary { background-color: var(--dsw-alias-button-info-fill); color: var(--dsw-alias-label-on-color); }';
+          document.head.append(style);
+          const card = document.createElement('div');
+          card.setAttribute('data-composer-card', '');
+          document.body.append(card);
+          const primary = document.createElement('button');
+          primary.type = 'button';
+          primary.className = 'fixture-primary';
+          primary.setAttribute('aria-busy', 'false');
+          const stop = primary.cloneNode() as HTMLButtonElement;
+          stop.removeAttribute('aria-busy');
+          stop.ariaLabel = '停止生成';
+          const paint = (node: HTMLElement) => {
+            const css = getComputedStyle(node);
+            return [css.backgroundColor, css.color];
+          };
+          const reference = document.createElement('span');
+          reference.style.backgroundColor =
+            'var(--dsw-alias-button-ghost-active-fill)';
+          reference.style.color = 'var(--dsw-alias-label-primary)';
+          document.body.append(reference);
+          return [false, true].map((dark) => {
+            document.body.toggleAttribute('data-ds-dark-theme', dark);
+            card.replaceChildren(primary);
+            const normal = paint(primary);
+            primary.ariaLabel = '停止生成';
+            const runningEmpty = paint(primary);
+            primary.ariaLabel = '排队发送';
+            const runningDraft = paint(primary);
+            primary.ariaBusy = 'true';
+            primary.setAttribute('data-sending', '');
+            primary.ariaLabel = '正在发送消息';
+            primary.disabled = true;
+            card.prepend(stop);
+            stop.focus();
+            const sending = paint(primary);
+            const secondary = paint(stop);
+            const focus = document.activeElement === stop;
+            const accessible =
+              !stop.disabled &&
+              stop.ariaLabel === '停止生成' &&
+              primary.disabled &&
+              primary.ariaBusy === 'true';
+            primary.ariaBusy = 'false';
+            primary.ariaLabel = '发送消息';
+            primary.removeAttribute('data-sending');
+            primary.disabled = false;
+            stop.remove();
+            const recovered = paint(primary);
+            return {
+              normal,
+              runningEmpty,
+              runningDraft,
+              sending,
+              secondary,
+              neutral: paint(reference),
+              recovered,
+              focus,
+              accessible,
+            };
+          });
+        });
+        for (const state of states) {
+          expect(state.normal).toEqual(state.runningEmpty);
+          expect(state.normal).toEqual(state.runningDraft);
+          expect(state.normal).toEqual(state.sending);
+          expect(state.normal).toEqual(state.recovered);
+          expect(state.secondary[0]).not.toEqual(state.sending[0]);
+          expect(state.secondary).toEqual(state.neutral);
+          expect(state.focus && state.accessible).toBe(true);
+        }
+      } finally {
+        await page.close();
+      }
+    });
+
     it('recovers the queue on an initially hidden page and waits for visibility to poll again', async () => {
       const page = await browser.newPage();
       const ids = {
