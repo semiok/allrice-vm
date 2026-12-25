@@ -21,6 +21,7 @@ import { resignSystemDiskPending } from './resign-system-disk.ts';
 import {
   createPersonVmResignSwitchover,
   finalizePersonVmResignSystemDisk,
+  inspectStoppedIndustryResignCatalog,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 
@@ -746,6 +747,116 @@ it('recovers after the catalog commits and the seal rename is interrupted', asyn
     config: f.config,
     overrides: f.overrides,
   });
+});
+
+it('reconciles the catalog ahead of its industry seal when policy returns to the sealed launch', async () => {
+  const second = randomUUID();
+  const f = await setup(false, second, 'industry-enable');
+  const inspectCatalog = async () =>
+    inspectStoppedIndustryResignCatalog({
+      mount: dirname(dirname(f.path)),
+      scope: f.request.scope,
+      nativeName: f.nativeName,
+      backing: f.backing,
+      seal: await readFile(f.path),
+      controlsHost: '',
+      signal: f.request.signal,
+    });
+  const initial = await inspectCatalog();
+  expect(initial.interrupted).toBeUndefined();
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      async assertStopped() {
+        if (f.readCatalog()?.config !== f.config)
+          throw Error('catalog committed before interruption');
+      },
+    }),
+  ).rejects.toThrow('catalog committed before interruption');
+  expect(await readFile(f.path)).toEqual(f.raw);
+  const { interrupted, mountDigest } = await inspectCatalog();
+  expect(mountDigest).toBe(initial.mountDigest);
+  expect(interrupted).toEqual({
+    operationId: f.request.operationId,
+    transition: 'industry-enable',
+  });
+  await expect(
+    f.runner.rollback({ ...f.request, ...interrupted! }),
+  ).resolves.toMatchObject({
+    status: 'original',
+  });
+  expect(await inspectCatalog()).toEqual(initial);
+  expect(f.readCatalog()?.config).toBe(f.config);
+  expect(await readFile(f.workPath)).toEqual(f.bytes);
+
+  await f.runner.apply(f.request);
+  const upgraded = await readFile(f.path);
+  expect(JSON.parse(upgraded.toString()).version).toBe(4);
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      operationId: second,
+      transition: 'industry-disable',
+      originalDigest: 'sha256:' + digest(upgraded),
+      original: { controlsHost: '', verify: f.request.candidate!.verify },
+      candidate: {
+        controlsHost: '',
+        prepare: async () => f.original,
+        verify: f.request.original.verify,
+      },
+    }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  expect(JSON.parse(await readFile(f.path, 'utf8'))).toEqual(f.original);
+  expect(await readFile(f.workPath)).toEqual(f.bytes);
+  expect(JSON.parse(String(f.readCatalog()?.config)).network).toEqual(
+    JSON.parse(f.config).network,
+  );
+});
+
+it('collects a verified system rollback disk after an earlier metadata-only transition', async () => {
+  const f = await setup(true);
+  await f.runner.apply(f.request);
+  const upgrade = JSON.parse(await readFile(f.backup, 'utf8'));
+  const previous = Buffer.from(
+    JSON.stringify({
+      ...f.original,
+      descriptorPath: '/previous/descriptor.json',
+    }),
+  );
+  const operationId = randomUUID();
+  const metadata = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + operationId + '.json',
+  );
+  await writeFile(
+    metadata,
+    JSON.stringify({
+      ...upgrade,
+      operationId,
+      transition: 'restore-rebind',
+      systemDisk: undefined,
+      original: {
+        ...upgrade.original,
+        reference: previous.toString('base64'),
+        digest: 'sha256:' + digest(previous),
+      },
+      candidate: upgrade.original,
+    }),
+    { mode: 0o600 },
+  );
+  await finalizePersonVmResignSystemDisk(
+    dirname(f.path),
+    f.nativeName,
+    f.request.scope,
+    f.systemPath,
+    2,
+    f.request.signal,
+    { backing: f.backing, seal: await readFile(f.path) },
+  );
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  expect(await readFile(metadata)).toBeDefined();
 });
 
 it('rejects an unauthorized write and refuses to restore over changed retained storage', async () => {

@@ -185,6 +185,7 @@ export {
 } from './account-work-disk.ts';
 export {
   createPersonVmResignSwitchover,
+  inspectStoppedIndustryResignCatalog,
   type PersonVmResignRequest,
 } from './resign-switchover.ts';
 export { readPublicImageFlatRoot } from './image-cache.ts';

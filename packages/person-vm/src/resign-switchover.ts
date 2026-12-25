@@ -9,6 +9,7 @@ import type { PersonVmDiskMaintenancePort } from './storage-provider.ts';
 import { syncDiskPoolDirectory } from './disk-pool-ledger.ts';
 import {
   READONLY_ARTIFACT_REFERENCE,
+  assertResignTransition,
   type ResignTransition,
 } from './readonly-artifact.ts';
 import {
@@ -314,6 +315,15 @@ export async function finalizePersonVmResignSystemDisk(
   // backup still awaiting cleanup. Both unlinks are safe to repeat.
   for (const links of chain) {
     if (
+      links.every(
+        ({ receipt }) =>
+          receipt.transition &&
+          !receipt.systemDisk &&
+          receipt.rollbackJournalContract === undefined,
+      )
+    )
+      continue; // a metadata-only transition holds no rollback disk
+    if (
       links.some(({ receipt }) => {
         const previous =
           receipt.systemDisk?.rollbackJournalContract ??
@@ -351,6 +361,116 @@ export async function finalizePersonVmResignSystemDisk(
       await syncDiskPoolDirectory(home);
     }
   }
+}
+
+type IndustryTransition = Extract<
+  ResignTransition,
+  'industry-enable' | 'industry-disable'
+>;
+
+/** A catalog ahead of its seal may be repaired only from the exact durable
+ * industry receipt. The normal rollback path rechecks custody and work bytes
+ * before replacing the catalog. */
+export async function inspectStoppedIndustryResignCatalog(input: {
+  mount: string;
+  nativeName: string;
+  scope: Scope;
+  backing: Backing;
+  seal: Buffer;
+  controlsHost: string;
+  signal: AbortSignal;
+}): Promise<{
+  mountDigest: string;
+  interrupted?: { operationId: string; transition: IndustryTransition };
+}> {
+  const { mount, nativeName, scope, backing, seal, controlsHost, signal } =
+    input;
+  const current = await withResignCatalog(mount, nativeName, false, (catalog) =>
+    catalog.read(),
+  );
+  const original = JSON.parse(seal.toString('utf8'));
+  try {
+    replaceResignMounts(
+      current,
+      original,
+      original,
+      controlsHost,
+      controlsHost,
+    );
+    return { mountDigest: makeRevision(seal, current).mountDigest };
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      error.message !== 'vm_resign_native_mounts'
+    )
+      throw error;
+  }
+  const device = (await lstat(mount, { bigint: true })).dev;
+  const home = join(mount, 'microsandbox');
+  requireResign((await realpath(home)) === home, 'native_home');
+  let matching:
+    | {
+        operationId: string;
+        transition: IndustryTransition;
+        mountDigest: string;
+      }
+    | undefined;
+  for (const name of (await readdir(home)).sort()) {
+    const id = /^\.allrice-dsh-resign-(.+)\.json$/.exec(name)?.[1];
+    if (!id || !resignOperationId.test(id)) continue;
+    const bytes = await privateBytes(
+      join(home, name),
+      maxReceipt,
+      device,
+      signal,
+    );
+    const receipt = JSON.parse(bytes!.toString('utf8')) as Receipt;
+    const transition = receipt.transition;
+    if (
+      (transition !== 'industry-enable' && transition !== 'industry-disable') ||
+      receipt.original.digest !== sha(seal) ||
+      !isDeepStrictEqual(receipt.candidate.mounts, current)
+    )
+      continue;
+    requireResign(
+      receipt.version === 1 &&
+        receipt.state === 'prepared' &&
+        receipt.operationId === id &&
+        receipt.nativeName === nativeName &&
+        !receipt.systemDisk &&
+        isDeepStrictEqual(receipt.scope, scope) &&
+        isDeepStrictEqual(receipt.backing, backing) &&
+        referenceBytes(receipt.original).equals(seal),
+      'receipt_identity',
+    );
+    const next = JSON.parse(referenceBytes(receipt.candidate).toString('utf8'));
+    assertResignTransition(transition, original, next);
+    const before = resumableMountRecord(receipt.original.mounts);
+    const mountDigest = makeRevision(seal, before).mountDigest;
+    requireResign(
+      mountDigest === receipt.original.mountDigest &&
+        makeRevision(referenceBytes(receipt.candidate), current).mountDigest ===
+          receipt.candidate.mountDigest &&
+        isDeepStrictEqual(
+          replaceResignMounts(
+            before,
+            original,
+            next,
+            controlsHost,
+            controlsHost,
+            false,
+            transition,
+          ),
+          current,
+        ) &&
+        (!matching || matching.mountDigest === mountDigest),
+      'unknown_revision',
+    );
+    matching ??= { operationId: id, transition, mountDigest };
+  }
+  requireResign(matching, 'unknown_revision');
+  const { mountDigest, ...interrupted } = matching;
+  return { mountDigest, interrupted };
 }
 
 export function createPersonVmResignSwitchover(

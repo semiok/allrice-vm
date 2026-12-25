@@ -376,6 +376,50 @@ it('opens the exact retained image readonly and joins cleanup when inspection fa
   await f.disk.detach(f.ref, signal());
 });
 
+it('opens a retained disk after recovering only its private resign mount', async () => {
+  const f = await rebootFixture(2);
+  const operation = randomUUID();
+  const mount = join(
+    f.root,
+    'volume',
+    '.resign-' + operation + '-' + f.ref.vmId,
+  );
+  await mkdir(mount, { mode: 0o700 });
+  f.setMounted(mount);
+  const opened: string[] = [];
+  await expect(
+    f.disk.withReleaseReadOnlyMount(f.ref, signal(), async () => 'read'),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  await expect(
+    f.disk.withReleaseReadOnlyMount(
+      f.ref,
+      signal(),
+      async (point) => {
+        opened.push(point);
+        expect(f.lastAttach()).toContain('-readonly');
+        await expect(lstat(mount)).rejects.toMatchObject({ code: 'ENOENT' });
+        return 'read';
+      },
+      {
+        assertResignStopped: async () => {
+          expect(opened).toEqual([]);
+          expect((await lstat(mount)).isDirectory()).toBe(true);
+        },
+      },
+    ),
+  ).resolves.toBe('read');
+  expect(opened).toHaveLength(1);
+
+  const official = await f.disk.attach(f.ref, signal());
+  await expect(
+    f.disk.withReleaseReadOnlyMount(f.ref, signal(), async () => 'read', {
+      assertResignStopped: async () => {},
+    }),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(official);
+  await f.disk.detach(f.ref, signal());
+});
+
 it.each([1, 2] as const)(
   'opens a v%i formal disk after st_dev changes and preserves its erase identity',
   async (version) => {

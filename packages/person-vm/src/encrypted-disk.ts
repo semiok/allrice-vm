@@ -852,8 +852,9 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
+    options?: { assertResignStopped: () => Promise<void> },
   ) {
-    return this.withReleaseMount(disk, signal, inspect);
+    return this.withReleaseMount(disk, signal, inspect, options);
   }
 
   async inspectWorkDiskObject(
@@ -937,7 +938,9 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     inspect: ReleaseMountOperation<T>,
   ) {
     const mount = this.resignMount(disk, operationId);
-    return this.withReleaseMount(disk, signal, inspect, { mount, writable });
+    return this.withReleaseMount(disk, signal, inspect, {
+      managed: { mount, writable },
+    });
   }
 
   private resignMount(disk: PersonDisk, operationId: string) {
@@ -964,16 +967,87 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     await this.verifyOffline(disk, signal);
   }
 
+  private async recoverStoppedResignMount(
+    disk: PersonDisk,
+    imageIdentity: PersonVmDiskIdentity,
+    signal: AbortSignal,
+    assertStopped: () => Promise<void>,
+  ) {
+    const canonical = systemPathNormalizer();
+    const image = await canonical(this.image(disk));
+    const root = await canonical(this.options.root);
+    const { images } = await this.info(signal, canonical);
+    const attached =
+      Array.isArray(images) &&
+      images.filter((entry) => entry?.['image-path'] === image);
+    if (
+      !attached ||
+      attached.length !== 1 ||
+      !Array.isArray(attached[0]?.['system-entities'])
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const points = attached[0]['system-entities'].flatMap((entry) =>
+      entry?.['mount-point'] ? [entry['mount-point']] : [],
+    );
+    const suffix = '-' + checkedId(disk.vmId);
+    const operation = (name: string) =>
+      name.startsWith('.resign-') &&
+      name.endsWith(suffix) &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
+        name.slice('.resign-'.length, -suffix.length),
+      );
+    // With no mounted filesystem, a unique private point must still identify
+    // the interrupted attachment. An ordinary VM mount is never recoverable here.
+    const mounts = points.length
+      ? points.filter(
+          (point) => dirname(point) === root && operation(basename(point)),
+        )
+      : (await readdir(root)).filter(operation).map((name) => join(root, name));
+    const [mount] = mounts;
+    if (
+      points.length > 1 ||
+      mounts.length !== 1 ||
+      !mount ||
+      (!points.length && (await privatePersonVmDirectory(mount)) !== mount)
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+
+    await assertStopped();
+    signal.throwIfAborted();
+    if (
+      !isDeepStrictEqual(
+        imageIdentity,
+        await this.imageIdentity(disk, imageIdentity.device),
+      )
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    await this.recoverReleaseMount(disk, mount, signal);
+    if (
+      (await privatePersonVmDirectory(mount)) !== mount ||
+      (await lstat(mount, { bigint: true })).dev.toString() !==
+        imageIdentity.device
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    await rmdir(mount);
+  }
+
   private async withReleaseMount<T>(
     disk: PersonDisk,
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
-    managed?: { mount: string; writable: boolean },
-    restore?: {
-      disk: PersonDisk;
-      image: PersonVmDiskIdentity;
-      imageReceipt: VerifiedDiskImage;
-    },
+    {
+      managed,
+      restore,
+      assertResignStopped,
+    }: {
+      managed?: { mount: string; writable: boolean };
+      restore?: {
+        disk: PersonDisk;
+        image: PersonVmDiskIdentity;
+        imageReceipt: VerifiedDiskImage;
+      };
+      assertResignStopped?: () => Promise<void>;
+    } = {},
   ) {
     const observed = restore
       ? { state: 'ready' as const, ...restore }
@@ -994,7 +1068,22 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
       )
         throw new PersonVmError('CLEANUP_INCOMPLETE');
     } else {
-      await this.verifyOffline(disk, signal);
+      try {
+        await this.verifyOffline(disk, signal);
+      } catch (error) {
+        if (
+          !assertResignStopped ||
+          !(error instanceof PersonVmError) ||
+          error.code !== 'CLEANUP_INCOMPLETE'
+        )
+          throw error;
+        await this.recoverStoppedResignMount(
+          disk,
+          observed.image,
+          signal,
+          assertResignStopped,
+        );
+      }
       mount = await realpath(
         await mkdtemp(
           join(
@@ -1184,17 +1273,10 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
       keyReceipt,
       rebound,
       withOriginalMount: <T>(inspect: ReleaseMountOperation<T>) =>
-        this.withReleaseMount(
-          disk,
-          signal,
-          inspect,
-          { mount, writable: false },
-          {
-            disk,
-            image: identity,
-            imageReceipt,
-          },
-        ),
+        this.withReleaseMount(disk, signal, inspect, {
+          managed: { mount, writable: false },
+          restore: { disk, image: identity, imageReceipt },
+        }),
       apply: async () => {
         if (rebound) {
           await check();

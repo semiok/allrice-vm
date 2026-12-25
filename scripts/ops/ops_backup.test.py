@@ -11,7 +11,7 @@ from unittest.mock import Mock, patch
 from urllib.parse import urlsplit, urlunsplit
 from uuid import uuid4
 
-from ops_backup import copy_component, pg_environment, restore_database
+from ops_backup import copy_component, pg_environment, restore_copy, restore_database
 from ops_host import OpsError
 
 ops = SourceFileLoader('allrice_ops_test', str(Path(__file__).with_name('allrice-ops'))).load_module()
@@ -143,6 +143,115 @@ class RestoreTest(unittest.TestCase):
         self.assertFalse(install.transaction_path.exists())
         self.assertEqual(ops.load(self.root / (pending['operationId'] + '.json'))['phase'], 'complete')
 
+    def test_same_release_start_failure_can_drain_the_exact_successor_on_rollback(self):
+        for action in ('backup', 'deploy'):
+            with self.subTest(action=action), tempfile.TemporaryDirectory(dir=self.root) as temp:
+                install, host = Mock(), Mock()
+                install.state = Path(temp)
+                install.transaction_path = install.state / 'operation.json'
+                install.admission = install.state / 'admission.json'
+                install.release_dir.return_value = self.root / 'bundle'
+                active = {'current': 'sealed', 'previous': 'earlier'}
+                release = {'manifestDigest': 'sealed', 'manifest': {'sourceSha': 'same'}}
+                install.verify_installed.return_value = release, {}
+                ops.Installation.gate(install, 'closed', release)
+                wake = {'count': 1, 'digest': 'exact-wake-roster'}
+                pending = {'action': action, 'operationId': str(uuid4()), 'prior': 'sealed',
+                           'candidate': 'sealed', 'handoff': {'wake': wake},
+                           'phase': 'starting-candidate', 'successor': active}
+                ops.atomic_json(install.transaction_path, pending)
+                host.proof.return_value = 'candidate-worker'
+
+                def drain(_bundle, _env, drained_release, _token, record_claim):
+                    self.assertEqual(drained_release, release)
+                    self.assertEqual(ops.load(install.admission)['state'], 'closed')
+                    record_claim({'wake': wake, 'expiresAt': 'receipt-expiry'})
+
+                host.drain.side_effect = drain
+                with patch.object(ops, 'db_command', return_value={'wake': wake}), \
+                     patch.object(ops, 'maintenance_token', return_value=b'fixture'), \
+                     patch.object(ops, 'start') as start, patch('builtins.print'):
+                    self.assertEqual(ops.recover_rollback(install, host, pending, active, None), 0)
+                    start.assert_called_once_with(install, host, release, {}, 'earlier', wake)
+                host.drain.assert_called_once()
+                host.verify_runtime_gone.assert_called_once()
+                self.assertFalse(install.transaction_path.exists())
+                receipt = ops.load(install.state / (pending['operationId'] + '.json'))
+                self.assertEqual(receipt['phase'], 'rolled-back')
+                self.assertEqual(receipt['recoveryShutdownClaim']['wake'], wake)
+
+    def test_stage_publishes_only_verified_inputs_and_rejects_retry_drift(self):
+        digest = 'sha256:' + '1' * 64
+        guest = '2' * 64
+        inputs = {'profile': 'onprem', 'capabilities': [], 'administratorEmails': [],
+                  'portal': {'mode': 'single', 'origin': 'https://fixture.example.test'}}
+        environment = self.root / 'service-env.json'
+        config = self.root / 'host.json'
+        site = {'installation': inputs, 'runtimeGid': os.getegid(),
+                'releasePublicKey': '/fixture/release.pub',
+                'instancePublicKey': '/fixture/instance.pub',
+                'instancePrivateKey': '/fixture/instance.key', 'environmentFile': str(environment)}
+        ops.atomic_json(self.root / 'site.json', site)
+        ops.atomic_json(environment, {'DATABASE_URL': 'fixture'})
+        ops.atomic_json(config, {'disk': {'root': '/stale'}})
+        install = ops.Installation(self.root)
+        self.addCleanup(os.close, install.lock)
+        source = self.root / 'source'
+        source.mkdir()
+        (install.release_dir(digest)).mkdir()
+        (install.guest_artifacts / guest).mkdir()
+        target = install.instances / ('1' * 64)
+        manifest = {'guestManifestDigest': 'sha256:' + guest,
+                    'sourceSha': 'source', 'dshNativeArtifactId': 'artifact'}
+
+        def control(args, *, env=None):
+            if args[0] == 'verify':
+                return {'manifestDigest': digest, 'manifest': manifest}
+            if args[0] == 'seal-installation':
+                ops.atomic_json(args[3] / 'installation.json', {})
+                ops.atomic_json(args[3] / 'installation.sig', {})
+                return {}
+            self.assertEqual(args[0], 'verify-installation')
+            directory = Path(env['ALLRICE_INSTALLATION_DIRECTORY'])
+            return {'manifestDigest': digest, 'manifest': manifest, 'installation': inputs,
+                    'diskRoot': ops.load(directory / 'person-vm-host.json')['disk']['root']}
+
+        def preflight(release, env):
+            self.assertFalse(target.exists())
+            self.assertTrue(Path(env['ALLRICE_INSTALLATION_DIRECTORY']).exists())
+            if release['diskRoot'] != '/correct':
+                raise OpsError('OPS_STORAGE_PLATFORM_POLICY_INVALID')
+
+        with patch.object(install, 'control', side_effect=control):
+            with self.assertRaisesRegex(OpsError, 'OPS_STORAGE_PLATFORM_POLICY_INVALID'):
+                install.stage(source, config, check=preflight)
+            self.assertEqual(list(install.instances.iterdir()), [])
+            ops.atomic_json(config, {'disk': {'root': '/correct'}})
+            release, env = install.stage(source, config, check=preflight)
+            self.assertEqual(release['diskRoot'], '/correct')
+            self.assertEqual(env['ALLRICE_INSTALLATION_DIRECTORY'], str(target))
+            self.assertEqual(install.stage(source, config, expected_digest=digest), (release, env))
+            ops.atomic_json(config, {'disk': {'root': '/different'}})
+            with self.assertRaisesRegex(OpsError, 'OPS_RELEASE_RETRY_INPUT_CHANGED'):
+                install.stage(source, config, expected_digest=digest)
+            ops.atomic_json(config, {'disk': {'root': '/correct'}})
+            ops.atomic_json(environment, {'DATABASE_URL': 'different'})
+            with self.assertRaisesRegex(OpsError, 'OPS_RELEASE_RETRY_INPUT_CHANGED'):
+                install.stage(source, config)
+            self.assertEqual(ops.load(target / 'person-vm-host.json'), {'disk': {'root': '/correct'}})
+            self.assertEqual(ops.load(target / 'environment.json'), {'DATABASE_URL': 'fixture'})
+
+    def test_restore_rejects_a_non_private_backup_identity_before_claiming(self):
+        install = Mock()
+        identity = self.root / 'identity'
+        ops.atomic_json(identity, {}, 0o644)
+        install.site = {'backupIdentityFile': str(identity), 'backupKeyIdentityFile': str(identity)}
+        with patch('ops_backup.claim_restore') as claim:
+            with self.assertRaisesRegex(OpsError, 'OPS_CONFIGURATION_FILE_INVALID'):
+                restore_copy(install, self.root / 'source', {}, {}, {}, str(uuid4()), self.root)
+        claim.assert_not_called()
+        install.run.assert_not_called()
+
     def test_stale_wake_proof_keeps_the_gate_closed_before_atomic_publication(self):
         release = {'manifestDigest': 'candidate', 'manifest': {'sourceSha': 'same'}}
         admission = self.root / 'admission.json'
@@ -177,7 +286,12 @@ class RestoreTest(unittest.TestCase):
         env = {'DATABASE_URL': 'postgres://fixture@127.0.0.1/allrice_test_ops_pr1'}
         release = {'manifestDigest': 'candidate', 'installation': {'installationId': 'target'},
                    'manifest': {'sourceSha': 'locked'}, 'layout': {}}
-        install.stage.return_value = release, env
+        def stage(_source, _config, *, check, expected_digest):
+            self.assertEqual(expected_digest, release['manifestDigest'])
+            check(release, env)
+            return release, env
+
+        install.stage.side_effect = stage
         install.release_dir.return_value = self.root / 'bundle'
         active = {'current': 'candidate', 'previous': None}
         install.active.return_value = active

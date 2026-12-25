@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { readFile, realpath } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { homedir } from 'node:os';
-import { basename, join } from 'node:path';
+import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { PersonVmError, readLinuxProcesses } from '@allrice/person-vm';
 
@@ -64,55 +64,48 @@ async function assertNoLinuxWorker(
   offlineVm?: OfflineVm,
 ) {
   const expectedRoot = await realpath(diskRoot);
-  try {
-    for (const row of await readLinuxProcesses(signal, { environment: true })) {
-      if (!row.live || row.pid === process.pid) continue;
-      const binary = basename(row.executable ?? '');
+  for (const row of await readLinuxProcesses(signal, { environment: true })) {
+    if (!row.live || row.pid === process.pid) continue;
+    const binary = basename(
+      (row.executable ?? '').replace(/ \(deleted\)$/, ''),
+    );
+    if (
+      offlineVm &&
+      ['msb', basename(offlineVm.nativeBinary)].includes(binary)
+    ) {
+      const index = row.argv.indexOf('--name');
+      const name = index >= 0 ? row.argv[index + 1] : undefined;
       if (
-        offlineVm &&
-        ['msb', basename(offlineVm.nativeBinary)].includes(binary)
-      ) {
-        const index = row.argv.indexOf('--name');
-        const name = index >= 0 ? row.argv[index + 1] : undefined;
-        if (
-          !row.argv.includes('machine') ||
-          !name ||
-          !/^allrice-[a-f0-9-]{36}(-web)?$/.test(name) ||
-          [
-            `allrice-${offlineVm.vmId}`,
-            `allrice-${offlineVm.vmId}-web`,
-          ].includes(name)
+        !row.argv.includes('machine') ||
+        !name ||
+        !/^allrice-[a-f0-9-]{36}(-web)?$/.test(name) ||
+        [`allrice-${offlineVm.vmId}`, `allrice-${offlineVm.vmId}-web`].includes(
+          name,
         )
-          throw new PersonVmError('ACTIVITY_UNKNOWN');
-      }
-      if (!/^node(?:js)?$/.test(binary)) continue;
-      const worker = row.argv.find((arg) =>
-        arg.endsWith('/apps/worker/dist/index.js'),
-      );
-      if (!worker) continue;
-      // The managed Linux service UID is dedicated. Its other Worker, if
-      // present, cannot be treated as a disjoint release at the same root.
-      const config = row.environment?.find((arg) =>
-        arg.startsWith('ALLRICE_INSTALLATION_DIRECTORY='),
-      );
-      if (!config) throw new PersonVmError('ACTIVITY_UNKNOWN');
-      const data = JSON.parse(
-        await readFile(
-          join(config.slice(config.indexOf('=') + 1), 'person-vm-host.json'),
-          { signal, encoding: 'utf8' },
-        ),
-      );
-      if (typeof data?.disk?.root !== 'string')
+      )
         throw new PersonVmError('ACTIVITY_UNKNOWN');
-      if ((await realpath(data.disk.root)) === expectedRoot)
-        throw new PersonVmError('LEASE_CONFLICT');
     }
-  } catch (cause) {
-    signal.throwIfAborted();
-    if (cause instanceof PersonVmError) throw cause;
-    throw new PersonVmError('ACTIVITY_UNKNOWN', { cause });
+    if (!/^node(?:js)?$/.test(binary)) continue;
+    const worker = row.argv.find((arg) =>
+      arg.endsWith('/apps/worker/dist/index.js'),
+    );
+    if (!worker) continue;
+    // The managed Linux service UID is dedicated. Its other Worker, if
+    // present, cannot be treated as a disjoint release at the same root.
+    const config = row.environment?.find((arg) =>
+      arg.startsWith('ALLRICE_INSTALLATION_DIRECTORY='),
+    );
+    if (!config) throw new PersonVmError('ACTIVITY_UNKNOWN');
+    const instance = config.slice(config.indexOf('=') + 1);
+    if (!isAbsolute(instance)) throw new PersonVmError('ACTIVITY_UNKNOWN');
+    const current = await readWorkerDiskRoot(
+      join(instance, 'person-vm-host.json'),
+      signal,
+    );
+    if (current === expectedRoot) throw new PersonVmError('LEASE_CONFLICT');
   }
 }
+
 /** Supported M1 launches use an absolute Worker entrypoint. Another such
  * process may still own the old runtime even when its gateway is already gone. */
 async function assertNoDarwinWorker(
@@ -173,65 +166,78 @@ async function assertNoDarwinWorker(
       command,
     )?.[1];
     if (!release || release.startsWith(legacy)) continue;
-    const other = await (async () => {
-      try {
-        const config: unknown = JSON.parse(
-          await readFile(join(release, '.local/person-vm-host.json'), {
-            signal,
-            encoding: 'utf8',
-          }),
-        );
-        if (
-          !config ||
-          typeof config !== 'object' ||
-          !('disk' in config) ||
-          !config.disk ||
-          typeof config.disk !== 'object' ||
-          !('root' in config.disk) ||
-          typeof config.disk.root !== 'string'
-        )
-          throw new PersonVmError('ACTIVITY_UNKNOWN');
-        return await realpath(config.disk.root);
-      } catch (error) {
-        if (
-          !error ||
-          typeof error !== 'object' ||
-          !('code' in error) ||
-          error.code !== 'ENOENT'
-        )
-          throw error;
-        const manifest: unknown = JSON.parse(
-          await readFile(join(release, '.local/dev-build-identity.json'), {
-            signal,
-            encoding: 'utf8',
-          }),
-        );
-        if (
-          !manifest ||
-          typeof manifest !== 'object' ||
-          !('files' in manifest) ||
-          !Array.isArray(manifest.files) ||
-          manifest.files.some(
-            (file: unknown) =>
-              !file ||
-              typeof file !== 'object' ||
-              ('path' in file && file.path === '.local/person-vm-host.json'),
-          )
-        )
-          throw new PersonVmError('ACTIVITY_UNKNOWN');
-        return undefined; // a sealed legacy Worker with no VM Host
-      }
-    })();
+    const other = await darwinWorkerDiskRoot(release, signal);
     if (other === current) throw new PersonVmError('LEASE_CONFLICT');
   }
   signal.throwIfAborted();
 }
 
+async function readWorkerDiskRoot(configPath: string, signal: AbortSignal) {
+  return parseWorkerDiskRoot(
+    await readFile(configPath, { signal, encoding: 'utf8' }),
+  );
+}
+
+async function parseWorkerDiskRoot(contents: string) {
+  const config = JSON.parse(contents);
+  if (typeof config?.disk?.root !== 'string' || !isAbsolute(config.disk.root))
+    throw new PersonVmError('ACTIVITY_UNKNOWN');
+  return await realpath(config.disk.root);
+}
+
+async function darwinWorkerDiskRoot(release: string, signal: AbortSignal) {
+  if (!isAbsolute(release)) throw new PersonVmError('ACTIVITY_UNKNOWN');
+  const releases = dirname(release);
+  const digest = basename(release);
+  if (basename(releases) === 'releases' && /^[a-f0-9]{64}$/.test(digest))
+    return readWorkerDiskRoot(
+      join(dirname(releases), 'instances', digest, 'person-vm-host.json'),
+      signal,
+    );
+
+  const path = join(release, '.local/person-vm-host.json');
+  let contents: string;
+  try {
+    // Only a missing config file permits the fallback. A missing disk root
+    // in an existing configuration leaves the other Worker unclassified.
+    contents = await readFile(path, { signal, encoding: 'utf8' });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException)?.code !== 'ENOENT') throw error;
+    const manifest = JSON.parse(
+      await readFile(join(release, '.local/dev-build-identity.json'), {
+        signal,
+        encoding: 'utf8',
+      }),
+    );
+    if (
+      !Array.isArray(manifest?.files) ||
+      manifest.files.some(
+        (file: unknown) =>
+          !file ||
+          typeof file !== 'object' ||
+          !('path' in file) ||
+          typeof file.path !== 'string' ||
+          file.path === '.local/person-vm-host.json',
+      )
+    )
+      throw new PersonVmError('ACTIVITY_UNKNOWN');
+    return undefined; // a sealed legacy Worker with no VM Host
+  }
+  return parseWorkerDiskRoot(contents);
+}
+
 const upgradeFence: UpgradeFence = {
-  assertPreviousOwnerGone: (diskRoot, signal, offlineVm) => {
-    if (process.platform === 'linux')
-      return assertNoLinuxWorker(diskRoot, signal, offlineVm);
-    return assertNoDarwinWorker(diskRoot, signal, offlineVm);
+  async assertPreviousOwnerGone(diskRoot, signal, offlineVm) {
+    try {
+      if (process.platform === 'linux')
+        await assertNoLinuxWorker(diskRoot, signal, offlineVm);
+      else await assertNoDarwinWorker(diskRoot, signal, offlineVm);
+      signal.throwIfAborted();
+    } catch (cause) {
+      signal.throwIfAborted();
+      if (cause instanceof PersonVmError) throw cause;
+      throw new PersonVmError('ACTIVITY_UNKNOWN', { cause });
+    }
   },
   listenerCount,
 };

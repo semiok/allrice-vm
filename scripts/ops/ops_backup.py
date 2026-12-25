@@ -479,12 +479,14 @@ def copy_component(install, archive, destination, journal, operation_id, name):
 
 
 def restore_copy(install, source, env, release, authority, operation_id, journal):
-    claim_restore(install, authority, operation_id)
-    data = components(install, env, release)
     complete = journal / 'copy-complete.json'
     if complete.exists():
         verify_restored_copy(install, env, release, authority, operation_id, journal)
         return
+    identities = {name: operator_file(sealed_path(install.site[key]), secret=True)
+                  for name, key in [('data', 'backupIdentityFile'), ('keys', 'backupKeyIdentityFile')]}
+    claim_restore(install, authority, operation_id)
+    data = components(install, env, release)
     scratch = journal / 'copy'
     if scratch.exists():
         # The installation lock is inherited by copy subprocesses. These
@@ -492,13 +494,13 @@ def restore_copy(install, source, env, release, authority, operation_id, journal
         shutil.rmtree(scratch)
     scratch.mkdir(mode=0o700)
     try:
-        for name, identity in [('data', 'backupIdentityFile'), ('keys', 'backupKeyIdentityFile')]:
+        for name, identity in identities.items():
             envelope = scratch / (name + '.age')
             shutil.copyfile(sealed_path(source) / envelope.name, envelope)
             require(checksum(envelope) == authority['receipt']['payload' if name == 'data' else 'keys'],
                     'OPS_RESTORE_BACKUP_CHANGED')
             archive = scratch / (name + '.tar')
-            install.run([install.site['age'], '-d', '-i', sealed_path(install.site[identity]),
+            install.run([install.site['age'], '-d', '-i', identity,
                          '-o', archive, envelope], limit=86400)
             envelope.unlink()
             extract_archive(install, archive, scratch / name)

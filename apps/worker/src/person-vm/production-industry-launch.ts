@@ -14,10 +14,12 @@ import {
   createPersonVmResignSwitchover,
   createRetainedGuestArtifactVerifier,
   industryVolumeGuestMount,
+  inspectStoppedIndustryResignCatalog,
   PersonVmError,
   readPersonVmWorkDiskFile,
   type PersonVmDiskMaintenancePort,
   type PersonVmLaunchProfile,
+  type PersonVmResignRequest,
   type ReadOnlyVolume,
   type SavedWorkDisk,
   type VmRecord,
@@ -189,18 +191,33 @@ export function createProductionIndustryLaunch(input: {
         });
       };
       const desired = scope.profile.readOnlyVolumes.length ? 4 : 3;
+      const controlsHost = native.readonlyCommandMemoryDirectory.hostDirectory;
+      const vmScope = {
+        vmId: row.vmId,
+        organizationId: row.organizationId,
+        personId: row.personId,
+      };
       const proof = await maintenance.withReleaseReadOnlyMount(
         disk,
         signal,
         async (mount, image, backing) => {
           const bytes = await readStoppedVmSeal(mount);
           const original = JSON.parse(bytes.toString());
-          if (
-            original.version === desired &&
-            original.launch?.memoryMiB === scope.profile.memoryMiB
-          )
-            return;
           if (![3, 4].includes(original.version)) throw retryable();
+          const change =
+            original.version !== desired ||
+            original.launch?.memoryMiB !== scope.profile.memoryMiB;
+          const { volumeUuid, inode } = backing;
+          const catalog = await inspectStoppedIndustryResignCatalog({
+            mount,
+            nativeName: await readStoppedNativeName(mount, row.vmId),
+            scope: vmScope,
+            backing: { volumeUuid, inode },
+            seal: bytes,
+            controlsHost,
+            signal,
+          });
+          if (!change && !catalog.interrupted) return;
           await prove();
           const workFile = await readPersonVmWorkDiskFile(mount, signal);
           const reference = {
@@ -218,6 +235,8 @@ export function createProductionIndustryLaunch(input: {
           } satisfies SavedWorkDisk;
           return {
             image,
+            catalog,
+            change,
             work: { reference, legacyDevice: backing.legacyDevice },
             version: original.version,
             memoryMiB: original.launch?.memoryMiB,
@@ -225,6 +244,7 @@ export function createProductionIndustryLaunch(input: {
             workDigest: await hashStoppedWorkDisk(mount, signal),
           };
         },
+        { assertResignStopped: prove },
       );
       if (!proof) return;
       const transition = desired === 4 ? 'industry-enable' : 'industry-disable';
@@ -244,23 +264,9 @@ export function createProductionIndustryLaunch(input: {
             ? { ...platform, memoryMiB: proof.memoryMiB }
             : scienceProfile(proof.memoryMiB),
       );
-      const candidate = verifier(scope.profile);
-      const controlsHost = native.readonlyCommandMemoryDirectory.hostDirectory;
-      const result = await resign.apply({
+      const request = {
         phase: 'stopped',
-        transition,
-        operationId: operationId([
-          row.vmId,
-          proof.digest,
-          proof.workDigest,
-          transition,
-          scope.profile.memoryMiB,
-        ]),
-        scope: {
-          vmId: row.vmId,
-          organizationId: row.organizationId,
-          personId: row.personId,
-        },
+        scope: vmScope,
         tier: row.diskTier,
         originalDigest: proof.digest,
         imageInode: proof.image.inode,
@@ -288,6 +294,27 @@ export function createProductionIndustryLaunch(input: {
             else await original(reference, row, signal, proof.work);
           },
         },
+      } satisfies Omit<PersonVmResignRequest, 'operationId' | 'transition'>;
+      if (proof.catalog.interrupted) {
+        const restored = await resign.rollback({
+          ...request,
+          ...proof.catalog.interrupted,
+        });
+        if (restored.status !== 'original') throw retryable();
+      }
+      if (!proof.change) return;
+      const candidate = verifier(scope.profile);
+      const result = await resign.apply({
+        ...request,
+        transition,
+        operationId: operationId([
+          row.vmId,
+          proof.digest,
+          proof.workDigest,
+          proof.catalog.mountDigest,
+          transition,
+          scope.profile.memoryMiB,
+        ]),
         candidate: {
           controlsHost,
           prepare: (reference) =>

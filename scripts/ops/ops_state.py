@@ -144,8 +144,9 @@ class Installation:
         require(MANIFEST.fullmatch(digest), 'OPS_RELEASE_DIGEST_INVALID')
         return self.releases / digest.removeprefix('sha256:')
 
-    def environment(self, digest):
-        directory = self.instances / digest.removeprefix('sha256:')
+    def environment(self, digest, *, directory=None):
+        if directory is None:
+            directory = self.instances / digest.removeprefix('sha256:')
         installation = load(operator_file(directory / 'configuration.json'))
         portal = installation['portal']
         env = self.read_environment(directory / 'environment.json')
@@ -177,15 +178,15 @@ class Installation:
                 'OPS_SERVICE_ENVIRONMENT_INVALID')
         return env
 
-    def verify_installed(self, digest):
+    def verify_installed(self, digest, *, directory=None):
         bundle = self.release_dir(digest)
-        env = self.environment(digest)
+        env = self.environment(digest, directory=directory)
         verified = self.control(['verify-installation', bundle], env=env)
         require(verified['manifestDigest'] == digest, 'OPS_RELEASE_DIGEST_CHANGED')
         return verified, {**env, 'ALLRICE_RELEASE_SHA': verified['manifest']['sourceSha'],
                           'ALLRICE_DSH_NATIVE_ARTIFACT_ID': verified['manifest']['dshNativeArtifactId']}
 
-    def stage(self, source, host_config, *, expected_digest=None):
+    def stage(self, source, host_config, *, check=None, expected_digest=None):
         origin = sealed_path(source)
         verified = self.control(['verify', origin, self.site['releasePublicKey']])
         digest = verified['manifestDigest']
@@ -219,14 +220,36 @@ class Installation:
             os.rename(temporary, guest)
             sync_directory(self.guest_artifacts)
         instance = self.instances / digest.removeprefix('sha256:')
-        if not instance.exists():
-            staging = self.instances / ('.incoming-' + uuid.uuid4().hex)
-            staging.mkdir(mode=0o750)
-            atomic_json(staging / 'configuration.json', self.site['installation'])
-            atomic_json(staging / 'environment.json',
-                        self.read_environment(sealed_path(self.site['environmentFile'])))
-            source_config = operator_file(sealed_path(host_config))
-            atomic_json(staging / 'person-vm-host.json', load(source_config), 0o640)
+        inputs = {
+            'configuration.json': self.site['installation'],
+            'environment.json': self.read_environment(sealed_path(self.site['environmentFile'])),
+            'person-vm-host.json': load(operator_file(sealed_path(host_config))),
+        }
+
+        def verify(directory):
+            release, env = self.verify_installed(digest, directory=directory)
+            if 'materialsScience' in release['installation']['capabilities']:
+                self.control(['verify-media', env['ALLRICE_MATERIALS_MEDIA_ROOT'],
+                              self.site['releasePublicKey'],
+                              verified['manifest']['materialsScienceMediaDigest']])
+            if check is not None:
+                check(release, env)
+            return release, env
+
+        if instance.exists():
+            require(instance == instance.resolve(), 'OPS_CONFIGURATION_PATH_INVALID')
+            for name, value in inputs.items():
+                saved = load(operator_file(instance / name, secret=name == 'environment.json'))
+                require(json.dumps(saved, sort_keys=True) == json.dumps(value, sort_keys=True),
+                        'OPS_RELEASE_RETRY_INPUT_CHANGED')
+            return verify(instance)
+
+        require(expected_digest is None, 'OPS_RELEASE_RETRY_INPUT_CHANGED')
+        staging = self.instances / ('.incoming-' + uuid.uuid4().hex)
+        staging.mkdir(mode=0o750)
+        try:
+            for name, value in inputs.items():
+                atomic_json(staging / name, value, 0o640 if name == 'person-vm-host.json' else 0o600)
             self.control(['seal-installation', bundle, self.site['releasePublicKey'],
                           staging, staging / 'configuration.json', self.site['instancePrivateKey']])
             for name in ('installation.json', 'installation.sig', 'person-vm-host.json'):
@@ -234,14 +257,14 @@ class Installation:
                 (staging / name).chmod(0o640)
             os.chown(staging, -1, self.site['runtimeGid'])
             staging.chmod(0o750)
+            release, env = verify(staging)
+            sync_directory(staging)
             os.rename(staging, instance)
             sync_directory(self.instances)
-        staged = self.verify_installed(digest)
-        media = verified['manifest'].get('materialsScienceMediaDigest')
-        if 'materialsScience' in self.site['installation']['capabilities']:
-            self.control(['verify-media', staged[1]['ALLRICE_MATERIALS_MEDIA_ROOT'],
-                          self.site['releasePublicKey'], media])
-        return staged
+            return release, {**env, 'ALLRICE_INSTALLATION_DIRECTORY': str(instance)}
+        finally:
+            if staging.exists():
+                shutil.rmtree(staging)
 
     def active(self):
         return load(self.active_path) if self.active_path.exists() else None
