@@ -237,7 +237,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
 
   beforeAll(async () => {
     vi.stubEnv('ALLRICE_DSH_NATIVE_ARTIFACT_ID', 'sha256:' + 'a'.repeat(64));
-    isolated = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    isolated = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      // Release policy advisory locks are shared by all schemas in a database.
+      ownDatabase: true,
+    });
+    if (!isolated.databaseUrl)
+      throw Error('A5 needs its own advisory lock namespace');
+    vi.stubEnv('DATABASE_URL', isolated.databaseUrl);
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
   }, 120_000);
 
@@ -624,7 +631,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         outcome === 'sidebar_login' || renameFirst || revokeHandoff;
       const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
-        DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
         ALLRICE_BROWSER_CONTROL_ENABLED: '1',
         ALLRICE_CLOUD_RUNNER_ENABLED: '1',
         ALLRICE_RUNTIME_POLICY_ENABLED: '1',
