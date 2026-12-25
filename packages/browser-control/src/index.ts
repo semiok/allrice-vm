@@ -1,4 +1,11 @@
 import { createHash, randomUUID } from 'node:crypto';
+import { snapshotControls } from './observation.ts';
+import {
+  delegatedLoginOrigin,
+  inspectLoginPage,
+  spaLoginEndpoint,
+  type LoginGesture,
+} from './login-page.ts';
 export { verifyStaticBrowser } from './static-verification.ts';
 import type {
   Browser,
@@ -34,6 +41,24 @@ export const browserObservationUrl = (value: string) => {
   }
 };
 const safeUrl = browserObservationUrl;
+const controlSelector = 'a,button,input,textarea,select';
+const actionRequestLimit = 1200;
+const workspaceRequestLimit = 10000;
+const loginSubmissionMs = 4000;
+const loginWorld = 'allrice-login-input';
+const loginBinding = 'allriceLoginGesture';
+type ControlHandle = ElementHandle<Node>;
+type LoginSubmission = {
+  contextId: number;
+  gestureId: string;
+  triggered: boolean;
+  pageUrl: string;
+  formUrl: string | null;
+  allowSpa: boolean;
+  expiresAt: number;
+  reserved: boolean;
+  expiry: ReturnType<typeof setTimeout>;
+};
 export type BrowserRequestEffect = {
   url: string;
   urlDigest: string;
@@ -145,15 +170,20 @@ export async function createControlledBrowserRenderer(
   page.setDefaultNavigationTimeout(15000);
   let closed = false,
     revision = 0,
-    requestCount = 0,
     observedDomDigest = '';
+  let actionRequests = 0;
+  let workspaceRequests = 0;
+  let staticRequests = 0;
   let closing: Promise<void> | undefined;
   let stream: symbol | undefined;
   let streamTransition = Promise.resolve();
   let cdp: CDPSession | undefined;
   let imeActive = false;
-  let loginSubmission: { url: string; expires: number } | undefined;
+  let loginCdp: Promise<CDPSession> | undefined;
+  let loginResponseGuard: CDPSession | undefined;
+  let loginSubmission: LoginSubmission | undefined;
   let submissionRequest: Request | undefined;
+  let loginRedirectNetworkId: string | undefined;
   const transientRedactions: string[] = [];
   let privateDraft = '';
   let privateDraftLongest = '';
@@ -201,7 +231,7 @@ export async function createControlledBrowserRenderer(
       );
     }
   }
-  const elements = new Map<string, ElementHandle<HTMLElement | SVGElement>>();
+  const elements = new Map<string, ControlHandle>();
   let currentObservation: BrowserObservation | null = null;
   const networkSettlers = new WeakMap<
     Request,
@@ -209,13 +239,15 @@ export async function createControlledBrowserRenderer(
   >();
   const completedRequests = new WeakSet<Request>();
   context.on('requestfinished', (request) => {
-    if (submissionRequest === request) submissionRequest = undefined;
+    if (submissionRequest === request && !loginRedirectNetworkId)
+      finishLoginRequest();
     completedRequests.add(request);
     void networkSettlers.get(request)?.(true);
     networkSettlers.delete(request);
   });
   context.on('requestfailed', (request) => {
-    if (submissionRequest === request) submissionRequest = undefined;
+    if (submissionRequest === request && !loginRedirectNetworkId)
+      finishLoginRequest();
     completedRequests.add(request);
     void networkSettlers.get(request)?.(false);
     networkSettlers.delete(request);
@@ -226,9 +258,106 @@ export async function createControlledBrowserRenderer(
   await context.routeWebSocket(/.*/, (ws) =>
     ws.close({ code: 1008, reason: 'Browser control websocket denied' }),
   );
+  function assertWorkspaceBudget() {
+    if (workspaceRequests > workspaceRequestLimit)
+      throw Error('BROWSER_WORKSPACE_REQUEST_BUDGET_EXCEEDED');
+  }
+  function assertRequestBudget() {
+    assertWorkspaceBudget();
+    if (actionRequests > actionRequestLimit)
+      throw Error('BROWSER_ACTION_REQUEST_BUDGET_EXCEEDED');
+  }
+  function reserveRequest() {
+    // Background traffic remains charged to the last action until the next
+    // actual input/navigation. Count even denied attempts before doing I/O.
+    assertWorkspaceBudget();
+    workspaceRequests++;
+    if (actionRequests <= actionRequestLimit) actionRequests++;
+    assertRequestBudget();
+  }
+  async function networkAction<T>(run: () => Promise<T>) {
+    assertWorkspaceBudget();
+    actionRequests = 0;
+    try {
+      return await run();
+    } finally {
+      assertRequestBudget();
+    }
+  }
   const authorized = new WeakSet<Request>();
+  function currentLoginSubmission(grant: LoginSubmission) {
+    return (
+      loginSubmission === grant &&
+      !closed &&
+      grant.expiresAt > performance.now() &&
+      grant.pageUrl === page.url()
+    );
+  }
+  function clearLoginSubmission() {
+    const grant = loginSubmission;
+    loginSubmission = undefined;
+    if (grant) clearTimeout(grant.expiry);
+    stopLoginResponseGuard();
+  }
+  function stopLoginResponseGuard() {
+    if (loginSubmission || submissionRequest || !loginResponseGuard) return;
+    const session = loginResponseGuard;
+    loginResponseGuard = undefined;
+    void session.send('Fetch.disable').catch(() => undefined);
+    void session.send('Network.disable').catch(() => undefined);
+  }
+  function finishLoginRequest() {
+    submissionRequest = undefined;
+    loginRedirectNetworkId = undefined;
+    stopLoginResponseGuard();
+  }
+  async function loginRequestPermit(request: Request, grant: LoginSubmission) {
+    const assertHuman = options.assertHuman;
+    if (
+      !assertHuman ||
+      !options.profile.allowHumanCredentials ||
+      grant.reserved ||
+      submissionRequest ||
+      !currentLoginSubmission(grant) ||
+      request.method() !== 'POST' ||
+      request.frame() !== page.mainFrame()
+    )
+      return false;
+
+    const url = new URL(request.url());
+    const isForm =
+      request.resourceType() === 'document' && url.href === grant.formUrl;
+    const isSpa =
+      grant.allowSpa &&
+      ['fetch', 'xhr'].includes(request.resourceType()) &&
+      spaLoginEndpoint(new URL(grant.pageUrl).origin, url);
+    const headers = request.headers();
+    const declared = headers['content-length'];
+    const body =
+      request.postDataBuffer() ?? (declared === '0' ? Buffer.alloc(0) : null);
+    if (
+      (!isForm && !isSpa) ||
+      // Binary form parts and uncaptured streams cannot prove a byte ceiling.
+      /^multipart\//i.test(headers['content-type'] ?? '') ||
+      !body ||
+      (declared !== undefined &&
+        (!/^\d+$/.test(declared) || Number(declared) !== body.byteLength)) ||
+      body.byteLength > 65536
+    )
+      return false;
+
+    grant.reserved = true;
+    await assertHuman();
+    if (!currentLoginSubmission(grant) || completedRequests.has(request))
+      throw Error('BROWSER_LOGIN_SUBMISSION_REVOKED');
+    return { grant, body };
+  }
   await context.route('**/*', async (route) => {
     const request = route.request();
+    // A suspended request cannot acquire authority from a later human gesture.
+    const observedGrant = loginSubmission?.triggered
+      ? loginSubmission
+      : undefined;
     const release = !['GET', 'HEAD', 'OPTIONS'].includes(request.method())
       ? options.requestStarted()
       : () => {};
@@ -238,7 +367,7 @@ export async function createControlledBrowserRenderer(
       if (staticDocument) {
         if (
           closed ||
-          ++requestCount > 200 ||
+          ++staticRequests > 200 ||
           request.url() !== staticUrl ||
           request.method() !== 'GET' ||
           request.resourceType() !== 'document' ||
@@ -261,12 +390,9 @@ export async function createControlledBrowserRenderer(
       }
       if (reservedStaticBrowserUrl(request.url()))
         throw Error('STATIC_BROWSER_TARGET_REQUIRED');
-      if (
-        closed ||
-        ++requestCount > 200 ||
-        !(await options.authorizeUrl(request.url()))
-      )
-        throw Error();
+      if (closed) throw Error();
+      reserveRequest();
+      if (!(await options.authorizeUrl(request.url()))) throw Error();
       // A redirect never inherits a previous body's approval, even if origins match.
       if (
         request.redirectedFrom() &&
@@ -281,23 +407,25 @@ export async function createControlledBrowserRenderer(
           authorized.has(request)
         )
           throw Error();
-        if (
-          options.assertHuman &&
-          options.profile.allowHumanCredentials &&
-          loginSubmission &&
-          loginSubmission.url === request.url() &&
-          loginSubmission.expires > Date.now() &&
-          request.method() === 'POST' &&
-          (request.postDataBuffer()?.byteLength ?? 0) <= 65536 &&
-          request.frame() === page.mainFrame()
-        ) {
-          // Only the exact HTTPS destination selected by the user's form
-          // submission is eligible. No credential body enters this adapter.
-          loginSubmission = undefined;
+        const loginPermit =
+          observedGrant && (await loginRequestPermit(request, observedGrant));
+        if (loginPermit) {
+          if (
+            !currentLoginSubmission(loginPermit.grant) ||
+            completedRequests.has(request)
+          )
+            throw Error('BROWSER_LOGIN_SUBMISSION_REVOKED');
           submissionRequest = request;
-          await options.assertHuman();
-          if (closed || completedRequests.has(request)) throw Error();
-          await route.fallback();
+          clearLoginSubmission();
+          // Send the measured bytes even when Chromium has a separate body
+          // source. Playwright owns the cached buffer, so leave it intact.
+          try {
+            await route.fallback({ postData: loginPermit.body });
+          } catch (error) {
+            if (submissionRequest === request && !loginRedirectNetworkId)
+              finishLoginRequest();
+            throw error;
+          }
           return;
         }
         const declared = request.headers()['content-length'];
@@ -332,6 +460,8 @@ export async function createControlledBrowserRenderer(
           bytes.fill(0);
         }
         await options.assertCurrent();
+        if (closed || completedRequests.has(request))
+          throw Error('BROWSER_REQUEST_ALREADY_STOPPED');
         authorized.add(request);
         options.requestSent();
       }
@@ -362,207 +492,125 @@ export async function createControlledBrowserRenderer(
       release();
     }
   });
-  async function pageSummary() {
-    return page.evaluate((padding) => {
-      const body = document.body;
-      let text = '';
-      if (body) {
-        const walker = document.createTreeWalker(body, NodeFilter.SHOW_TEXT);
-        let node: Node | null;
-        let visited = 0;
-        while (
-          (node = walker.nextNode()) &&
-          visited++ < 10000 &&
-          text.length < 12000 + padding
-        ) {
-          if (
-            node.parentElement?.closest(
-              'script,style,textarea,input,[hidden],[aria-hidden="true"],[data-private]',
-            )
-          )
-            continue;
-          text += (node.nodeValue ?? '').slice(
-            0,
-            12000 + padding - text.length,
-          );
-        }
-      }
-      return { title: document.title.slice(0, 200 + padding), text };
-    }, transientRedactions[0]?.length ?? 0);
-  }
-  async function describe(
-    handle: ElementHandle<HTMLElement | SVGElement>,
-    id: string,
-  ) {
-    const description = await handle.evaluate(
-      (el, { id, padding }) => {
-        const tag = el.tagName.toLowerCase() as
-          'a' | 'button' | 'input' | 'textarea' | 'select';
-        const inputType = (el.getAttribute('type') ?? '')
-          .toLowerCase()
-          .slice(0, 40);
-        const hint = [
-          el.getAttribute('name'),
-          el.getAttribute('autocomplete'),
-          el.getAttribute('aria-label'),
-        ].join(' ');
-        const sensitive =
-          inputType === 'password' ||
-          /password|passwd|secret|token|otp|one.time|verification|credential/i.test(
-            hint,
-          );
-        // Use the document's accessible control names, including ordinary HTML
-        // labels. Do not make models rewrite correct forms with extra aria-labels.
-        // A label/reference can contain private descendants or input initial text.
-        // Apply the page summary's exclusions before exposing it as a control name.
-        const safeText = (element: Element | null) => {
-          if (!element) return '';
-          const walker = element.ownerDocument.createTreeWalker(
-            element,
-            NodeFilter.SHOW_TEXT,
-          );
-          let text = '',
-            visited = 0,
-            node: Node | null;
-          while (
-            (node = walker.nextNode()) &&
-            visited++ < 10000 &&
-            text.length < 200 + padding
-          ) {
-            if (
-              node.parentElement?.closest(
-                'script,style,textarea,input,[hidden],[aria-hidden="true"],[data-private]',
-              )
-            )
-              continue;
-            let visible = true;
-            for (let p = node.parentElement; p; p = p.parentElement) {
-              const style = getComputedStyle(p);
-              if (style.display === 'none' || style.visibility === 'hidden') {
-                visible = false;
-                break;
-              }
-            }
-            if (visible)
-              text += (node.nodeValue ?? '').slice(
-                0,
-                200 + padding - text.length,
-              );
-          }
-          return text.trim();
-        };
-        const labelledBy = (el.getAttribute('aria-labelledby') ?? '')
-          .split(/\s+/)
-          .filter(Boolean)
-          .map((id) => safeText(el.ownerDocument.getElementById(id)))
-          .filter(Boolean)
-          .join(' ');
-        const labels =
-          'labels' in el
-            ? Array.from((el as HTMLInputElement).labels ?? [])
-                .map((label) => safeText(label))
-                .filter(Boolean)
-                .join(' ')
-            : '';
-        return {
-          id,
-          tag,
-          inputType,
-          sensitive,
-          label: (
-            labelledBy ||
-            el.getAttribute('aria-label') ||
-            labels ||
-            el.getAttribute('placeholder') ||
-            (tag === 'input' ? '' : safeText(el)) ||
-            tag
-          ).slice(0, 200 + padding),
-        };
-      },
-      { id, padding: transientRedactions[0]?.length ?? 0 },
-    );
-    return { ...description, label: redact(description.label).slice(0, 200) };
-  }
-  async function domDigest() {
+  async function domState(handles: ControlHandle[] = []) {
     // Values/URLs are hashed only in the owned process, never in page observations.
-    const state = await page.evaluate(() =>
-      Array.from(document.querySelectorAll('a,button,input,textarea,select'))
-        .slice(0, 1001)
-        .map((el) => ({
-          tag: el.tagName,
-          attrs: [
-            'href',
-            'type',
-            'name',
-            'formaction',
-            'formmethod',
-            'disabled',
-          ].map((key) => el.getAttribute(key)),
-          value: ('value' in el ? String(el.value) : '').slice(0, 8192),
-          form: el.closest('form')?.getAttribute('action'),
-          method: el.closest('form')?.getAttribute('method'),
-        })),
+    return page.evaluate(
+      ({ selector, controls }) => {
+        if (controls.some((el) => !el.isConnected)) return null;
+        return Array.from(document.querySelectorAll(selector))
+          .slice(0, 1001)
+          .map((el) => ({
+            tag: el.tagName,
+            attrs: [
+              'href',
+              'type',
+              'name',
+              'formaction',
+              'formmethod',
+              'disabled',
+            ].map((key) => el.getAttribute(key)),
+            value: ('value' in el ? String(el.value) : '').slice(0, 8192),
+            form: el.closest('form')?.getAttribute('action'),
+            method: el.closest('form')?.getAttribute('method'),
+          }));
+      },
+      { selector: controlSelector, controls: handles },
     );
-    return hash(JSON.stringify(state));
+  }
+  async function readPageSample(handles: ControlHandle[]) {
+    const sample = await page.evaluate(snapshotControls, {
+      controls: handles,
+      limit: 200,
+      padding: transientRedactions[0]?.length ?? 0,
+    });
+    if (!sample) return null;
+    return {
+      controls: sample.controls.map(({ index, ...description }) => ({
+        index,
+        description: {
+          ...description,
+          label: redact(description.label).slice(0, 200),
+        },
+      })),
+      summary: {
+        title: redact(sample.summary.title).slice(0, 200),
+        text: redact(sample.summary.text).slice(0, 12000),
+      },
+    };
+  }
+  async function disposeHandles(handles: Iterable<ControlHandle>) {
+    await Promise.allSettled(Array.from(handles, (handle) => handle.dispose()));
   }
   async function observeOnce<T>(fence: number, capture: () => Promise<T>) {
     await options.assertCurrent();
-    const beforeUrl = page.url(),
-      beforeDom = await domDigest();
-    for (const h of elements.values()) await h.dispose();
+    assertRequestBudget();
+    currentObservation = null;
+    const beforeUrl = page.url();
+    const beforeDom = await domState();
+    if (!beforeDom) throw Error('BROWSER_OBSERVATION_CHANGED');
+    if (beforeDom.length > 1000) throw Error('BROWSER_PAGE_TOO_COMPLEX');
+    const beforeDigest = hash(JSON.stringify(beforeDom));
+    const previous = [...elements.values()];
     elements.clear();
-    const locator = page.locator('a,button,input,textarea,select');
-    const handles: ElementHandle<HTMLElement | SVGElement>[] = [];
-    const count = await locator.count();
-    if (count > 1000) throw Error('BROWSER_PAGE_TOO_COMPLEX');
-    for (let i = 0; i < count; i++) {
-      const h = await locator.nth(i).elementHandle();
-      if (h) handles.push(h as ElementHandle<HTMLElement | SVGElement>);
-    }
-    const descriptions = [];
-    for (let i = 0; i < handles.length; i++) {
-      const handle = handles[i]!;
-      if (descriptions.length >= 200 || !(await handle.isVisible())) {
-        await handle.dispose();
-        continue;
-      }
-      const id: string = `e${descriptions.length + 1}`;
-      elements.set(id, handle);
-      descriptions.push(await describe(handle, id));
-    }
-    const rawSummary = await pageSummary(),
-      summary = {
-        title: redact(rawSummary.title).slice(0, 200),
-        text: redact(rawSummary.text).slice(0, 12000),
-      },
-      url = address().slice(0, 2048);
-    observedDomDigest = await domDigest();
-    const capturedAt = new Date(),
-      expiresAt = new Date(capturedAt.getTime() + browserObservationLifetimeMs);
-    const observation = BrowserObservationSchema.parse({
-      version: 1,
-      id: randomUUID(),
-      profileId: options.profileId,
-      fence,
-      revision: ++revision,
-      capturedAt: capturedAt.toISOString(),
-      expiresAt: expiresAt.toISOString(),
-      url,
-      ...summary,
-      pageDigest: hash(
-        JSON.stringify({ url, ...summary, elements: descriptions }),
-      ),
-      elements: descriptions,
-      screenshotObjectId: null,
-    });
-    const snapshot = await capture();
-    if (page.url() !== beforeUrl || (await domDigest()) !== beforeDom)
-      throw Error('BROWSER_OBSERVATION_CHANGED');
-    for (const handle of elements.values())
-      if (!(await handle.evaluate((el) => el.isConnected)))
+    await disposeHandles(previous);
+
+    // Unlike nth().elementHandle(), this never waits for an index that has
+    // disappeared during a SPA redraw.
+    const handles = await page.locator(controlSelector).elementHandles();
+    const selected = new Map<string, ControlHandle>();
+    let published = false;
+    try {
+      if (handles.length > 1000) throw Error('BROWSER_PAGE_TOO_COMPLEX');
+      const sample = await readPageSample(handles);
+      if (!sample) throw Error('BROWSER_OBSERVATION_CHANGED');
+      const { controls, summary } = sample;
+      const descriptions = controls.map(({ index, description }, i) => {
+        const id = `e${i + 1}`;
+        selected.set(id, handles[index]!);
+        return { id, ...description };
+      });
+      const url = address().slice(0, 2048);
+      const snapshot = await capture();
+      const afterDom = await domState(handles);
+      if (
+        page.url() !== beforeUrl ||
+        !afterDom ||
+        hash(JSON.stringify(afterDom)) !== beforeDigest
+      )
         throw Error('BROWSER_OBSERVATION_CHANGED');
-    currentObservation = observation;
-    return { observation, snapshot };
+      assertRequestBudget();
+
+      const capturedAt = new Date();
+      const expiresAt = new Date(
+        capturedAt.getTime() + browserObservationLifetimeMs,
+      );
+      const observation = BrowserObservationSchema.parse({
+        version: 1,
+        id: randomUUID(),
+        profileId: options.profileId,
+        fence,
+        revision: ++revision,
+        capturedAt: capturedAt.toISOString(),
+        expiresAt: expiresAt.toISOString(),
+        url,
+        ...summary,
+        pageDigest: hash(
+          JSON.stringify({ url, ...summary, elements: descriptions }),
+        ),
+        elements: descriptions,
+        screenshotObjectId: null,
+      });
+      for (const [id, handle] of selected) elements.set(id, handle);
+      currentObservation = observation;
+      observedDomDigest = beforeDigest;
+      published = true;
+      return { observation, snapshot };
+    } finally {
+      const retained = new Set(selected.values());
+      await disposeHandles(
+        handles.filter((handle) => !published || !retained.has(handle)),
+      );
+    }
   }
   async function captureScreenshot() {
     const screenshot = await page.screenshot({
@@ -590,13 +638,15 @@ export async function createControlledBrowserRenderer(
       try {
         return await observeOnce(fence, capture);
       } catch (error) {
-        const navigationChanged =
+        const changed =
           error instanceof Error &&
           (error.message === 'BROWSER_OBSERVATION_CHANGED' ||
-            error.message.startsWith(
-              'page.evaluate: Execution context was destroyed',
+            /* r1-exempt(external-text): 归类 Playwright 固定错误文案并仅重试只读观察 */
+            /Execution context was destroyed|Cannot find (?:context with specified id|object with given id)|JSHandles can be evaluated only in the context they were created/.test(
+              error.message,
             ));
-        if (!navigationChanged || retry === 2) throw error;
+        if (!changed) throw error;
+        if (retry === 2) throw Error('BROWSER_OBSERVATION_CHANGED');
         // Read-only capture retry after a concurrent navigation, never replays input.
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
@@ -616,27 +666,29 @@ export async function createControlledBrowserRenderer(
       throw Error('BROWSER_OBSERVATION_STALE');
     const h = elements.get(action.elementId),
       expected = observation.elements.find((e) => e.id === action.elementId);
+    if (!h || !expected || !(await h.isVisible()))
+      throw Error('BROWSER_ELEMENT_CHANGED');
+    const retained = [...elements.entries()];
+    const handles = retained.map(([, handle]) => handle);
+    const dom = await domState(handles);
+    if (!dom || hash(JSON.stringify(dom)) !== observedDomDigest)
+      throw Error('BROWSER_PAGE_CHANGED');
+    const sample = await readPageSample(handles);
+    if (!sample) throw Error('BROWSER_PAGE_CHANGED');
+    const { controls, summary } = sample;
+    const descriptions = controls.map(({ index, description }) => ({
+      id: retained[index]![0],
+      ...description,
+    }));
     if (
-      !h ||
-      !expected ||
-      !(await h.isVisible()) ||
-      !(await h.evaluate((el) => el.isConnected)) ||
-      !runtimeContractEqual(await describe(h, action.elementId), expected)
+      !runtimeContractEqual(
+        descriptions?.find(
+          (description) => description.id === action.elementId,
+        ),
+        expected,
+      )
     )
       throw Error('BROWSER_ELEMENT_CHANGED');
-    if ((await domDigest()) !== observedDomDigest)
-      throw Error('BROWSER_PAGE_CHANGED');
-    const rawSummary = await pageSummary(),
-      summary = {
-        title: redact(rawSummary.title).slice(0, 200),
-        text: redact(rawSummary.text).slice(0, 12000),
-      };
-    const descriptions = [];
-    for (const [id, handle] of elements) {
-      if (!(await handle.evaluate((el) => el.isConnected)))
-        throw Error('BROWSER_PAGE_CHANGED');
-      descriptions.push(await describe(handle, id));
-    }
     if (
       hash(
         JSON.stringify({
@@ -649,14 +701,11 @@ export async function createControlledBrowserRenderer(
       throw Error('BROWSER_PAGE_CHANGED');
     return { h, expected };
   }
-  async function perform(
-    action: BrowserAction,
+  async function performAction(
+    action: Exclude<BrowserAction, { type: 'observe' | 'request' }>,
     observation: BrowserObservation | null,
     input?: Buffer,
   ) {
-    await options.assertCurrent();
-    if (action.type === 'observe') return {};
-    if (action.type === 'request') throw Error('BROWSER_REQUEST_SOURCE_DENIED');
     if (action.type === 'navigate') {
       if (!(await options.authorizeUrl(action.url)))
         throw Error('BROWSER_ORIGIN_DENIED');
@@ -760,22 +809,8 @@ export async function createControlledBrowserRenderer(
     await h.click({ noWaitAfter: false, timeout: 120000 });
     return {};
   }
-  const secretFields =
-    'input[type="password"],input[autocomplete="one-time-code"]';
   async function needsLogin() {
-    return page.evaluate(
-      (selector) =>
-        Array.from(
-          document.querySelectorAll(
-            `${selector},img[alt*="扫码"],img[alt*="QR code" i],[role="img"][aria-label*="扫码"]`,
-          ),
-        ).some(
-          (el) =>
-            el.getClientRects().length > 0 &&
-            getComputedStyle(el).visibility === 'visible',
-        ),
-      secretFields,
-    );
+    return (await page.evaluate(inspectLoginPage, null)).required;
   }
   async function rememberPrivateInput() {
     const value = await page.evaluate(() => {
@@ -810,58 +845,172 @@ export async function createControlledBrowserRenderer(
     recordPrivateValues([privateDraftLongest, privateDraft]);
     privateDraftLongest = privateDraft = '';
   }
-  async function armLoginSubmission(point?: { x: number; y: number }) {
-    if (!options.profile.allowHumanCredentials) return;
-    const target = await page.evaluate(
-      ({ point, selector }) => {
-        const active = point
-          ? document.elementFromPoint(point.x, point.y)
-          : document.activeElement;
-        const submit = active?.closest('button,input');
-        if (
-          point &&
-          (!(
-            submit instanceof HTMLButtonElement ||
-            submit instanceof HTMLInputElement
-          ) ||
-            submit.type !== 'submit')
-        )
-          return null;
-        const form = active?.closest('form');
-        if (
-          !form ||
-          !Array.from(form.querySelectorAll(selector)).some(
-            (el) => el.getClientRects().length > 0,
-          )
-        )
-          return null;
-        const override = submit?.getAttribute('formaction');
-        const url = new URL(override ?? form.action, location.href);
-        if (url.protocol !== 'https:' || url.origin !== location.origin)
-          return null;
-        const fields = Array.from(form.elements).filter(
-          (el): el is HTMLInputElement | HTMLTextAreaElement =>
-            (el instanceof HTMLInputElement && el.type !== 'hidden') ||
-            el instanceof HTMLTextAreaElement,
+  function loginSession() {
+    return (loginCdp ??= context
+      .newCDPSession(page)
+      .then(async (session) => {
+        session.on('Runtime.bindingCalled', (event) => {
+          const grant = loginSubmission;
+          if (
+            event.name === loginBinding &&
+            grant?.contextId === event.executionContextId &&
+            grant.gestureId === event.payload &&
+            !grant.triggered &&
+            currentLoginSubmission(grant)
+          ) {
+            clearTimeout(grant.expiry);
+            grant.triggered = true;
+            grant.expiresAt = performance.now() + loginSubmissionMs;
+            grant.expiry = setTimeout(
+              clearLoginSubmission,
+              loginSubmissionMs,
+            ).unref();
+          }
+        });
+        session.on(
+          'Runtime.executionContextDestroyed',
+          ({ executionContextId }) => {
+            if (loginSubmission?.contextId === executionContextId)
+              clearLoginSubmission();
+          },
         );
-        return {
-          url: url.href,
-          values: fields
-            .slice(0, 128)
-            .map((field) => field.value.slice(0, 4097)),
-          overflow: fields.length > 128,
-        };
+        session.on('Runtime.executionContextsCleared', clearLoginSubmission);
+        try {
+          await session.send('Runtime.enable');
+          await session.send('Runtime.addBinding', {
+            name: loginBinding,
+            executionContextName: loginWorld,
+          });
+        } catch (error) {
+          await session.detach().catch(() => undefined);
+          throw error;
+        }
+        function settleRedirectChain(event: { requestId: string }) {
+          if (event.requestId === loginRedirectNetworkId) finishLoginRequest();
+        }
+        session.on('Network.loadingFinished', settleRedirectChain);
+        session.on('Network.loadingFailed', settleRedirectChain);
+        session.on('Fetch.requestPaused', async (event) => {
+          const {
+            requestId,
+            networkId,
+            responseStatusCode: status,
+            request,
+          } = event;
+          try {
+            const sent = submissionRequest;
+            const original =
+              request.method === 'POST' && sent?.url() === request.url;
+            if (
+              original ||
+              (networkId && networkId === loginRedirectNetworkId)
+            ) {
+              if (original && (status === 307 || status === 308))
+                throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+              const location = event.responseHeaders?.find(
+                ({ name }) => name.toLowerCase() === 'location',
+              )?.value;
+              if (
+                location &&
+                status !== undefined &&
+                status >= 300 &&
+                status < 400
+              ) {
+                const target = new URL(location, request.url);
+                target.hash = '';
+                reserveRequest();
+                if (
+                  !networkId ||
+                  ![301, 302, 303, 307, 308].includes(status) ||
+                  target.origin !== new URL(request.url).origin ||
+                  !(await options.authorizeUrl(target.href))
+                )
+                  throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+                await options.assertCurrent();
+                if (closed || submissionRequest !== sent)
+                  throw Error('BROWSER_LOGIN_REDIRECT_DENIED');
+                // Playwright finishes the original request before reporting the
+                // next hop. Chromium keeps the network ID until the whole chain ends.
+                loginRedirectNetworkId = networkId;
+              }
+            }
+            await session.send('Fetch.continueResponse', { requestId });
+          } catch {
+            await session
+              .send('Fetch.failRequest', {
+                requestId,
+                errorReason: 'BlockedByClient',
+              })
+              .catch(() => undefined);
+          }
+        });
+        return session;
+      })
+      .catch((error) => {
+        loginCdp = undefined;
+        throw error;
+      }));
+  }
+  async function armLoginSubmission(gesture: LoginGesture) {
+    clearLoginSubmission();
+    if (
+      !options.assertHuman ||
+      !options.profile.allowHumanCredentials ||
+      !siteOrigin() ||
+      submissionRequest
+    )
+      return;
+    const session = await loginSession();
+    const { frameTree } = await session.send('Page.getFrameTree');
+    const { executionContextId } = await session.send(
+      'Page.createIsolatedWorld',
+      {
+        frameId: frameTree.frame.id,
+        worldName: loginWorld,
       },
-      { point, selector: secretFields },
     );
-    if (target) {
-      privateInputOverflow ||= target.overflow;
-      recordPrivateValues(target.values);
-      loginSubmission = { url: target.url, expires: Date.now() + 2000 };
-    }
+    const gestureId = randomUUID();
+    const evaluated = await session.send('Runtime.evaluate', {
+      contextId: executionContextId,
+      expression: `(${inspectLoginPage.toString()})(${JSON.stringify(gesture)}, () => globalThis[${JSON.stringify(loginBinding)}](${JSON.stringify(gestureId)}))`,
+      returnByValue: true,
+    });
+    if (evaluated.exceptionDetails)
+      throw Error('BROWSER_LOGIN_INSPECTION_FAILED');
+    const { target } = evaluated.result.value as ReturnType<
+      typeof inspectLoginPage
+    >;
+    if (!target || target.pageUrl !== page.url()) return;
+    // Playwright bypasses routes on redirects. Arm Chromium's response
+    // interception before dispatch so a 307/308 cannot replay credentials.
+    const origin = new URL(target.pageUrl).origin;
+    await session.send('Network.enable', { maxPostDataSize: 0 });
+    loginResponseGuard = session;
+    const patterns = [origin];
+    const delegated = delegatedLoginOrigin(origin);
+    if (delegated) patterns.push(delegated);
+    await session.send('Fetch.enable', {
+      patterns: patterns.map((targetOrigin) => ({
+        urlPattern: targetOrigin + '/*',
+        requestStage: 'Response' as const,
+      })),
+    });
+    privateInputOverflow ||= target.overflow;
+    recordPrivateValues(target.values);
+    loginSubmission = {
+      contextId: executionContextId,
+      gestureId,
+      triggered: false,
+      pageUrl: target.pageUrl,
+      formUrl: target.formUrl,
+      allowSpa: target.allowSpa,
+      expiresAt: performance.now() + loginSubmissionMs,
+      reserved: false,
+      expiry: setTimeout(clearLoginSubmission, loginSubmissionMs).unref(),
+    };
   }
   async function clearInput() {
-    loginSubmission = undefined;
+    clearLoginSubmission();
     retainPrivateDraft();
     if (imeActive) {
       imeActive = false;
@@ -875,6 +1024,7 @@ export async function createControlledBrowserRenderer(
   async function prepareForReturn() {
     await clearInput();
     if (privateInputOverflow) throw Error('BROWSER_PRIVATE_INPUT_LIMIT');
+    assertRequestBudget();
     if (submissionRequest || (await needsLogin()))
       throw Error('BROWSER_LOGIN_REQUIRED');
   }
@@ -897,9 +1047,14 @@ export async function createControlledBrowserRenderer(
       if (event.type === 'click') {
         if (imeActive) await rememberPrivateInput();
         retainPrivateDraft();
-        await armLoginSubmission(point);
-        await options.assertHuman();
-        await page.mouse.click(point.x, point.y);
+        try {
+          await armLoginSubmission({ type: 'click', ...point });
+          await options.assertHuman();
+          await page.mouse.click(point.x, point.y);
+        } catch (error) {
+          clearLoginSubmission();
+          throw error;
+        }
       } else {
         await page.mouse.move(point.x, point.y);
         if (event.type === 'wheel') {
@@ -917,9 +1072,15 @@ export async function createControlledBrowserRenderer(
         event.key === 'ControlOrMeta+a'
       )
         retainPrivateDraft();
-      if (event.key === 'Enter') await armLoginSubmission();
-      await options.assertHuman();
-      await page.keyboard.press(event.key);
+      try {
+        if (event.key === 'Enter') await armLoginSubmission({ type: 'enter' });
+        else clearLoginSubmission();
+        await options.assertHuman();
+        await page.keyboard.press(event.key);
+      } catch (error) {
+        clearLoginSubmission();
+        throw error;
+      }
       if (event.key === 'Backspace' || event.key === 'Delete')
         await rememberPrivateInput();
       return;
@@ -954,6 +1115,7 @@ export async function createControlledBrowserRenderer(
       });
       return;
     }
+    clearLoginSubmission();
     imeActive = false;
     if (event.text) await cdp.send('Input.insertText', { text: event.text });
     else
@@ -981,6 +1143,7 @@ export async function createControlledBrowserRenderer(
     // A Playwright browser shutdown also disposes its contexts and streams.
     // Stop delivery synchronously and close the context before killing Chromium.
     stream = undefined;
+    clearLoginSubmission();
     currentObservation = null;
     transientRedactions.length = 0;
     privateDraftLongest = privateDraft = '';
@@ -1049,7 +1212,10 @@ export async function createControlledBrowserRenderer(
     },
     stopScreencast,
     needsLogin,
-    input,
+    input: (event) =>
+      event.type === 'move' || event.type === 'blur'
+        ? input(event)
+        : networkAction(() => input(event)),
     clearInput,
     prepareForReturn,
     address,
@@ -1070,7 +1236,17 @@ export async function createControlledBrowserRenderer(
           !cookie.partitionKey,
       );
     },
-    perform,
+    async perform(action, observation, bytes) {
+      await options.assertCurrent();
+      if (action.type === 'observe') {
+        assertRequestBudget();
+        return {};
+      }
+      if (action.type === 'request')
+        throw Error('BROWSER_REQUEST_SOURCE_DENIED');
+      clearLoginSubmission();
+      return networkAction(() => performAction(action, observation, bytes));
+    },
     close: () => {
       closed = true;
       return (closing ??= closeOwnedResources());
