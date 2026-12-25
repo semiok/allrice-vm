@@ -880,26 +880,23 @@ export class DshRuntimePool {
         ),
       nativeIdentity?.args[0],
     );
+    const mcpToolCatalog = nativeTools.includes('cloud.mcp.call')
+      ? input.input.kernel.mcpToolCatalog
+      : undefined;
     const deferredMcpSchemas =
-      !!input.input.kernel.mcpToolCatalog?.length &&
-      nativeTools.includes('cloud.mcp.call') &&
+      !!mcpToolCatalog?.length &&
       (await supportsMcpSchemaLookup(nativeIdentity?.args[0]));
-    const systemInstructions = [
-      input.systemInstructions,
-      mcpCatalogInstructions(
-        input.input.kernel.mcpToolCatalog,
-        deferredMcpSchemas,
-      ),
-    ]
+    const mcpInstructions = mcpCatalogInstructions(
+      mcpToolCatalog,
+      deferredMcpSchemas,
+    );
+    const systemInstructions = [input.systemInstructions, mcpInstructions]
       .filter(Boolean)
       .join('\n\n');
     const rootSystemInstructions = input.input.kernel.rootSystemInstructions
       ? [
           input.input.kernel.rootSystemInstructions,
-          mcpCatalogInstructions(
-            input.input.kernel.mcpToolCatalog,
-            deferredMcpSchemas,
-          ),
+          mcpInstructions,
           dshHostCapabilityInstructions(input.input.tools),
         ]
           .filter(Boolean)

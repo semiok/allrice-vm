@@ -3,7 +3,11 @@ import { randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { RequestContext, McpDiscoveredTool } from '@allrice/contracts';
+import {
+  MCP_APPS,
+  type RequestContext,
+  type McpDiscoveredTool,
+} from '@allrice/contracts';
 
 import { createMcpStore } from './mcp-connections.ts';
 import {
@@ -184,6 +188,104 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
       vi.unstubAllEnvs();
     }
   });
+  it('uses the same installed provider identity for new and retained endpoints', async () => {
+    const f = await fixture();
+    const store = createMcpStore({
+      database: db,
+      credentialKey: key,
+      memberManaged: true,
+    });
+    const preset = new URL(MCP_APPS.github.endpoint);
+    const legacyEndpoint = `HTTPS://${preset.hostname.toUpperCase()}:443${preset.pathname}`;
+    const input = {
+      workspaceId: f.scope.workspaceId,
+      name: 'Installed service',
+      endpoint: legacyEndpoint,
+      bearerToken: token,
+    };
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+    vi.stubEnv('ALLRICE_MCP_CREDENTIAL_KEY', key);
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,github');
+    try {
+      const connection = await store.create(f.context, input);
+      expect(connection.endpoint).toBe(preset.href);
+      await db`update allrice_mcp_binding_config set endpoint=${legacyEndpoint}
+        where binding_id=${connection.id}`;
+      expect((await store.create(f.context, input)).id).toBe(connection.id);
+      expect(
+        (
+          await store.memberConnection(
+            f.context,
+            f.scope.workspaceId,
+            connection.id,
+          )
+        ).id,
+      ).toBe(connection.id);
+
+      const workerId = randomUUID();
+      const lease = await store.claimDiscovery(workerId);
+      expect(lease?.connectionId).toBe(connection.id);
+      await expect(store.discoveryCredential(lease!)).resolves.toBe(token);
+      await store.completeDiscovery(lease!, { tools: [tool] });
+      const ready = await store.memberConnection(
+        f.context,
+        f.scope.workspaceId,
+        connection.id,
+      );
+      await store.grant(f.context, {
+        workspaceId: f.scope.workspaceId,
+        connectionId: connection.id,
+        revisionId: ready.tools[0]!.revisionId,
+        allowed: true,
+        risk: 'read_only',
+      });
+      const frozen = await store.freeze(f.scope);
+      expect(frozen.map(({ connectionId }) => connectionId)).toEqual([
+        connection.id,
+      ]);
+      await store.queueDiscovery(f.context, {
+        workspaceId: f.scope.workspaceId,
+        connectionId: connection.id,
+      });
+      const inFlight = await store.claimDiscovery(workerId);
+      expect(inFlight?.connectionId).toBe(connection.id);
+
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+      await expect(store.create(f.context, input)).rejects.toMatchObject({
+        code: 'MCP_UNAVAILABLE',
+      });
+      await expect(
+        store.memberConnection(f.context, f.scope.workspaceId, connection.id),
+      ).rejects.toMatchObject({ code: 'MCP_DENIED' });
+      await expect(store.discoveryCredential(inFlight!)).rejects.toMatchObject({
+        code: 'MCP_DISCOVERY_STALE',
+      });
+      await expect(
+        store.assertAuthorized(f.scope, frozen[0]!),
+      ).rejects.toMatchObject({
+        code: 'MCP_DENIED',
+      });
+      expect(await store.freeze(f.scope)).toEqual([]);
+      expect(
+        (await store.list(f.context, f.scope.workspaceId)).map(({ id }) => id),
+      ).toEqual([f.connection.id]);
+
+      await db`update allrice_mcp_binding_config
+        set discovery_lease_expires_at=clock_timestamp()-interval '1 second'
+        where binding_id=${connection.id}`;
+      await f.discover();
+      await store.setMemberConnected(f.context, {
+        workspaceId: f.scope.workspaceId,
+        connectionId: connection.id,
+        connected: false,
+        remove: true,
+      });
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('encrypts platform OAuth secrets, isolates member callbacks, and relays only live GitHub state to its saved tenant', async () => {
     const f = await fixture();
     const clientSecret = 'synthetic-platform-client-secret';

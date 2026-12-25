@@ -39,7 +39,10 @@ import {
 import { resolveTaskRuntimePolicy } from './task-runtime-policy.ts';
 import { refreshTaskClock } from './task-clock.ts';
 import { updateEmployeeStatus } from './employees/employeehub.ts';
-import { PlatformEmployeeDefinitionSchema } from '@allrice/contracts';
+import { MCP_APPS, PlatformEmployeeDefinitionSchema } from '@allrice/contracts';
+import { resolveEmployeeExecution } from './employees/employeehub.ts';
+import { assembleEmployeeKernel } from '../../../apps/worker/src/employee-kernel.js';
+import { employeeRunModelInput } from '../../../apps/worker/src/jobs/employee-run.js';
 import {
   compilePlatformEmployee,
   queuePlatformEmployeeTestRun,
@@ -110,6 +113,175 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     await admin?.end({ timeout: 5 });
     vi.unstubAllEnvs();
   });
+  it('projects the current catalog for a resumed frozen run in one read, preserving the stored snapshot', async () => {
+    const providerTools = Array.from({ length: 50 }, (_, index) => ({
+      name: `installed_records_${index}`,
+      description: 'Synthetic installed service record',
+      inputSchema: { type: 'object' },
+      outputSchema: null,
+    }));
+    let installedConnectionId = '';
+    const f = await fixture({
+      async authorize({
+        context,
+        workspace,
+        employee,
+        version,
+        worker,
+        store,
+        employeeBindings,
+      }) {
+        const connection = await store.create(context, {
+          workspaceId: workspace,
+          name: 'Installed service',
+          endpoint: MCP_APPS.github.endpoint,
+        });
+        installedConnectionId = connection.id;
+        await store.queueDiscovery(context, {
+          workspaceId: workspace,
+          connectionId: connection.id,
+        });
+        const lease = await store.claimDiscovery(worker);
+        expect(lease?.connectionId).toBe(connection.id);
+        await store.completeDiscovery(lease!, { tools: providerTools });
+        await db`update allrice_mcp_tool_grants set allowed=true,risk='read_only'
+          where binding_id=${connection.id} and workspace_id=${workspace}`;
+        await employeeBindings.bind(context, {
+          workspaceId: workspace,
+          connectionId: connection.id,
+          employeeId: employee,
+          employeeVersionId: version,
+          expectedRevision: 0,
+          enabled: true,
+        });
+      },
+    });
+    const frozenTools = f.mcpTools;
+    const ordinaryTools = frozenTools.filter(
+      ({ connectionId }) => connectionId === f.connection.id,
+    );
+    expect(ordinaryTools.length).toBeGreaterThan(0);
+    expect(frozenTools.length).toBe(
+      ordinaryTools.length + providerTools.length,
+    );
+    const [messages] = await db<
+      { user_message_id: string; assistant_message_id: string }[]
+    >`select user_message_id,assistant_message_id from allrice_employee_runs where run_id=${f.run}`;
+    const resolved = await resolveEmployeeExecution({
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      ownerId: f.user,
+      runId: f.run,
+    });
+    const modelInput = (authorizedMcpTools: typeof frozenTools) =>
+      employeeRunModelInput(
+        assembleEmployeeKernel({
+          employeeAssignmentId: f.assignment,
+          employeeVersionId: f.version,
+          sessionId: f.session,
+          userMessageId: messages!.user_message_id,
+          assistantMessageId: messages!.assistant_message_id,
+          resolved,
+          authorizedMcpTools,
+        }),
+      );
+    const readInput = {
+      scope: {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+        actorId: f.user,
+      },
+      employeeAssignmentId: f.assignment,
+      employeeVersionId: f.version,
+      frozenTools,
+    };
+
+    const probeUrl = new URL(process.env.ALLRICE_TEST_DATABASE_URL!);
+    probeUrl.searchParams.set('options', `-csearch_path=${schema},public`);
+    const queries: { connection: number; sql: string }[] = [];
+    const reader = postgres(probeUrl.toString(), {
+      max: 1,
+      onnotice: () => {},
+      debug: (connection, sql) => queries.push({ connection, sql }),
+    });
+    const profile = process.env.ALLRICE_DEPLOYMENT_PROFILE;
+    const capabilities = process.env.ALLRICE_INSTALLATION_CAPABILITIES;
+    const enabled = process.env.ALLRICE_CLOUD_MCP_ENABLED;
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,github');
+    try {
+      // Exclude the driver's one-time type discovery from the Run read budget.
+      await reader`select 1`;
+      const connections = new Set<number>();
+      for (const size of [0, 1, 8, 50]) {
+        queries.length = 0;
+        const sample = frozenTools.slice(0, size);
+        expect(
+          await McpConnections.readAuthorizedMcpToolCatalog(
+            { ...readInput, frozenTools: sample },
+            reader,
+          ),
+        ).toEqual(sample);
+        expect(queries).toHaveLength(size === 0 ? 0 : 1);
+        expect(queries[0]?.sql ?? '').not.toMatch(/\bfor (?:share|update)\b/i);
+        for (const { connection } of queries) connections.add(connection);
+      }
+      expect(connections.size).toBe(1);
+      const before = await McpConnections.readAuthorizedMcpToolCatalog(
+        readInput,
+        db,
+      );
+      expect(modelInput(before)).toContain(
+        'Synthetic installed service record',
+      );
+
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+      const after = await McpConnections.readAuthorizedMcpToolCatalog(
+        readInput,
+        db,
+      );
+      expect(after).toEqual(ordinaryTools);
+      expect(modelInput(after)).not.toContain(
+        'Synthetic installed service record',
+      );
+      expect(modelInput(after)).toContain(ordinaryTools[0]!.name);
+      await expect(
+        f.store.memberConnection(f.context, f.workspace, installedConnectionId),
+      ).rejects.toMatchObject({ code: 'MCP_DENIED' });
+
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
+      queries.length = 0;
+      expect(
+        await McpConnections.readAuthorizedMcpToolCatalog(readInput, reader),
+      ).toEqual([]);
+      expect(queries).toHaveLength(0);
+      expect(modelInput([])).not.toContain(
+        'Frozen, explicitly granted MCP tool catalog',
+      );
+
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+      await f.employeeBindings.bind(f.context, {
+        workspaceId: f.workspace,
+        connectionId: f.connection.id,
+        employeeId: f.employee,
+        employeeVersionId: f.version,
+        expectedRevision: f.employeeGrant.revision,
+        enabled: false,
+      });
+      expect(
+        await McpConnections.readAuthorizedMcpToolCatalog(readInput, db),
+      ).toEqual([]);
+      const [stored] =
+        await db`select execution_snapshot from allrice_employee_runs where run_id=${f.run}`;
+      expect(stored!.execution_snapshot).toEqual(f.snapshot);
+    } finally {
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', profile);
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', capabilities);
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', enabled);
+      await reader.end({ timeout: 5 });
+    }
+  });
+
   it('describes exactly one frozen tool without creating an operation or calling the remote service', async () => {
     const f = await fixture();
     const before = JSON.stringify(f.service.state);

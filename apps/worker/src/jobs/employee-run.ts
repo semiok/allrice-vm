@@ -46,6 +46,8 @@ import {
   recordConversationNativeContext,
   releaseConversationRuntime,
   resolveEmployeeExecution,
+  mcpExecutionEnabled,
+  readAuthorizedMcpToolCatalog,
   prepareEmployeeContentContext,
   readBrandMediaConversationHistory,
   prepareRunMemoryContext,
@@ -653,6 +655,25 @@ export async function executeEmployeeRun({
       ...resolved.promptSnapshot.employeeDocuments,
       memory: '',
     };
+  const authorizedMcpTools =
+    !changesetRun &&
+    !repairTask &&
+    !repositoryReviewTask &&
+    modelExecutionSnapshot?.capabilitySnapshot.bindings.toolNames.includes(
+      'cloud.mcp.call',
+    ) &&
+    mcpExecutionEnabled()
+      ? await readAuthorizedMcpToolCatalog({
+          scope: {
+            organizationId: contentScope.organizationId,
+            workspaceId: contentScope.workspaceId,
+            actorId: contentScope.ownerId,
+          },
+          employeeAssignmentId: input.employeeAssignmentId,
+          employeeVersionId: input.employeeVersionId,
+          frozenTools: modelExecutionSnapshot.mcpTools ?? [],
+        })
+      : [];
   const kernelInput = {
     employeeAssignmentId: input.employeeAssignmentId,
     employeeVersionId: input.employeeVersionId,
@@ -662,6 +683,7 @@ export async function executeEmployeeRun({
     resolved,
     commonContent: contentRuntime?.sources,
     hasContentScenes: !!contentRuntime?.scenes.length,
+    authorizedMcpTools,
     companyMaterials: companyInputBindings,
     workAutomation: workAutomation.settings,
   };
@@ -888,7 +910,7 @@ export async function executeEmployeeRun({
         : riceToolDefinitionsForCapabilities(
             resolved.grantedCapabilities,
             allowedToolNames,
-            executionSnapshot.mcpTools,
+            authorizedMcpTools,
             executionSnapshot.localMcp,
           );
     const routePlan = decideCapabilityRoute({
@@ -1256,7 +1278,7 @@ export async function executeEmployeeRun({
             resolved.grantedCapabilities,
             allowedToolNames,
             selectedToolNames,
-            executionSnapshot.mcpTools,
+            authorizedMcpTools,
             executionSnapshot.localMcp,
           );
     const turnToolCapabilities = tools.flatMap((tool) => {
@@ -1754,7 +1776,7 @@ export async function executeEmployeeRun({
                             }
                           : {}),
                         localMcp: executionSnapshot.localMcp,
-                        frozenMcpTools: executionSnapshot.mcpTools,
+                        frozenMcpTools: authorizedMcpTools,
                         context: execution.context,
                         employeeDocuments: routedKernel.employeeDocuments,
                         memoryReadAuthority: {

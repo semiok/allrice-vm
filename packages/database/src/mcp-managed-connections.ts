@@ -6,6 +6,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { mcpEmployeeEligibility } from './mcp-employee-bindings.ts';
+import { installedMcpEndpoint } from './mcp-installation.ts';
 
 /** Resolve the human owner from the live Run. Neither model arguments nor a
  * claimed admin role can create a connection for someone else. */
@@ -68,7 +69,7 @@ export async function requestManagedMcpLogin(
     select ${owner.organizationId},${owner.workspaceId!},${context.runId},c.binding_id,${owner.actor.id}
     from allrice_mcp_binding_config c where c.binding_id=${connectionId} and c.managed_by=${owner.actor.id}
       and c.organization_id=${owner.organizationId} and c.workspace_id=${owner.workspaceId!}
-      and c.discovery_code='MCP_AUTH_REQUIRED'
+      and c.discovery_code='MCP_AUTH_REQUIRED' and ${installedMcpEndpoint(db, db`c.endpoint`)}
     on conflict(run_id,binding_id) do update set answered_at=null returning id`;
   if (!request) throw new McpError('MCP_DENIED');
   return request.id;

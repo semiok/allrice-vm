@@ -1,3 +1,4 @@
+import type postgres from 'postgres';
 import { MCP_APPS, runtimeFeatureEnabled } from '@allrice/contracts';
 import {
   deploymentProfile,
@@ -20,14 +21,45 @@ export function mcpDeploymentConfigured() {
   );
 }
 
-export function disabledMcpAppEndpoints(): string[] {
+// Keep one authority grammar for PostgreSQL and the Worker. A stored URL
+// with an ambiguous authority cannot bypass a partial installation policy.
+// New connections store the WHATWG serialization used by the transport.
+const httpsAuthority = String.raw`^[Hh][Tt][Tt][Pp][Ss]:/*([A-Za-z0-9._-]+|\[[A-Fa-f0-9:.]+\])(?::(?:0*443)?)?(?:/|$)`;
+const httpsAuthorityPattern = new RegExp(httpsAuthority);
+
+function disabledMcpAppHosts() {
   return (['github', 'linear'] as const)
     .filter((app) => !installationAllows(app))
-    .map((app) => MCP_APPS[app].endpoint);
+    .map((app) => new URL(MCP_APPS[app].endpoint).hostname);
 }
 
 export function mcpDeploymentAllows(endpoint: string) {
+  if (!mcpDeploymentConfigured()) return false;
+  const disabled = disabledMcpAppHosts();
+  if (!disabled.length) return true;
+  const authority = endpoint
+    .replace(/[\t\r\n]/g, '')
+    .replaceAll('\\', '/')
+    .replace(/^ +| +$/g, '')
+    .match(httpsAuthorityPattern)?.[1];
   return (
-    mcpDeploymentConfigured() && !disabledMcpAppEndpoints().includes(endpoint)
+    authority !== undefined &&
+    !disabled.includes(authority.toLowerCase().replace(/\.+$/, ''))
   );
+}
+
+export function installedMcpEndpoint(
+  sql: postgres.Sql | postgres.TransactionSql,
+  endpoint: postgres.Fragment,
+) {
+  if (!mcpDeploymentConfigured()) return sql`false`;
+  const disabled = disabledMcpAppHosts();
+  if (!disabled.length) return sql`true`;
+  return sql`coalesce(
+    rtrim(lower(substring(
+      btrim(replace(translate(${endpoint}, ${'\t\r\n'}, ''), ${'\\'}, '/')) collate "C"
+      from ${httpsAuthority}
+    )), '.') <> all(${disabled}::text[]),
+    false
+  )`;
 }
