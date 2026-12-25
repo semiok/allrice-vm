@@ -67,6 +67,10 @@ async function assertAcceptedHttp(response: Response) {
 
 async function json(response: Response) {
   await assertAcceptedHttp(response);
+  return responseJson(response);
+}
+
+async function responseJson(response: Response) {
   return JSON.parse(
     (await boundedBytes(response, mcpJsonMaxBytes)).toString('utf8'),
   ) as unknown;
@@ -85,8 +89,30 @@ const wikiNode = z.object({
 const hostedReply = z.object({
   successful: z.boolean(),
   data: z.unknown().optional(),
+  error: z.unknown().optional(),
   log_id: z.unknown().optional(),
 });
+const hostedRejection = z.strictObject({
+  error: z.strictObject({
+    code: z.int(),
+    slug: z.string().min(1),
+    status: z.int(),
+    message: z.string(),
+    request_id: z.string().optional(),
+    suggested_fix: z.string().optional(),
+    errors: z.array(z.string()).optional(),
+  }),
+});
+// Composio documents 3702 as tool request validation and 1800 as a failed
+// action tool lookup. The strict API error envelope excludes execution data.
+// https://github.com/ComposioHQ/helm-charts/wiki/Composio-Error-Codes-Documentation
+const hostedRejectionReasons = new Map<
+  string,
+  McpProviderNotAccepted['reason']
+>([
+  ['400:3702', 'parameters'],
+  ['404:1800', 'resource'],
+]);
 const safeReference = /^[A-Za-z0-9_-]{1,256}$/;
 
 function providerReference(data: unknown): string | null {
@@ -310,8 +336,22 @@ export async function executeHostedTool(input: {
       }),
     },
   );
-  const result = hostedReply.parse(await json(response));
-  if (!result.successful) throw new McpProviderNotAccepted('parameters');
+  if (!response.ok) {
+    if (response.status === 400 || response.status === 404) {
+      const rejection = hostedRejection.safeParse(await responseJson(response));
+      const error = rejection.data?.error;
+      const reason =
+        error && hostedRejectionReasons.get(`${error.status}:${error.code}`);
+      if (reason && error?.status === response.status)
+        throw new McpProviderNotAccepted(reason);
+    } else {
+      await response.body?.cancel().catch(() => {});
+    }
+    throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
+  }
+  const result = hostedReply.parse(await responseJson(response));
+  if (!result.successful || result.error != null)
+    throw new McpServiceError('MCP_PROVIDER_UNAVAILABLE');
   return {
     kind: 'data',
     value: result.data,

@@ -154,14 +154,14 @@ async function settleGoalEvidence(
     workspaceId: row.workspace_id,
     threadId: row.thread_id,
   };
-  const [{ hasUnsettledDEntryRootEffects }, { hasUnfinishedDEntryA2Writes }] =
+  const [{ hasUnsettledDEntryRootEffects }, { hasUnfinishedDEntryGoalWrites }] =
     await Promise.all([
       import('../d-entry-business-authority.ts'),
       import('../d-entry-a2-write-revocation.ts'),
     ]);
   const release =
     !(await hasUnsettledDEntryRootEffects(tx, root)) &&
-    !(await hasUnfinishedDEntryA2Writes(scope.host, tx));
+    !(await hasUnfinishedDEntryGoalWrites(tx, scope.host));
   const receiptId = first?.receiptId ?? row.native_receipt_id;
   const messageId = first?.messageId ?? row.native_message_id;
   const cursor = first?.cursor ?? row.native_cursor;

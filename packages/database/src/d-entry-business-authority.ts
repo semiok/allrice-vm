@@ -462,7 +462,8 @@ export async function hasUnsettledDEntryRootEffects(
     select q.id from allrice_d_entry_task_queue q
     join allrice_user_mcp_operation_receipts receipt on receipt.task_id=q.id
       and receipt.organization_id=q.organization_id and receipt.workspace_id=q.workspace_id
-      and receipt.person_id=q.person_id and receipt.outcome in ('dispatching','unknown')
+      and receipt.person_id=q.person_id and receipt.outcome='dispatching'
+      and receipt.created_at > clock_timestamp() - interval '60 seconds'
     where q.organization_id=${root.organizationId} and q.workspace_id=${root.workspaceId}
       and q.person_id=${root.personId} and q.vm_id=${root.vmId}
       and q.thread_id=${root.threadId} and q.native_session_id=${root.nativeSessionId}

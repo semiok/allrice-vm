@@ -46,6 +46,9 @@ export async function installVocationalMcpFixture(
   const deletes: { app: McpServiceAppKey; generation: number }[] = [];
   let directoryReads = 0;
   let feishuConfigured = true;
+  let feishuNeedsGrant = false;
+  const needsGrant = (app: McpServiceAppKey) =>
+    app === 'feishu' && feishuNeedsGrant;
   let authorizationBehavior: OAuthBehavior = 'completed';
   let afterWrite: (() => void) | undefined;
   let loseWriteReceipt = false;
@@ -85,6 +88,7 @@ location.replace(${JSON.stringify(target.href)});
       const result = params.get('result');
       if (result === 'completed') {
         active.add(app);
+        if (app === 'feishu') feishuNeedsGrant = false;
         generations.set(app, (generations.get(app) ?? 0) + 1);
       }
       return route.fulfill({
@@ -131,7 +135,9 @@ document.getElementById('complete').onclick = () => {
                 return {
                   ...metadata,
                   status: active.has(appKey)
-                    ? 'active'
+                    ? needsGrant(appKey)
+                      ? 'expired'
+                      : 'active'
                     : generation > 0
                       ? 'revoked'
                       : 'not_connected',
@@ -254,7 +260,11 @@ document.getElementById('complete').onclick = () => {
       return route.fulfill({
         json: McpServiceEmployeesResponseSchema.parse({
           appKey: app,
-          status: active.has(app) ? 'active' : 'revoked',
+          status: active.has(app)
+            ? needsGrant(app)
+              ? 'expired'
+              : 'active'
+            : 'revoked',
           employees: roster
             .filter(({ employeeInstanceId }) =>
               eligible.has(employeeInstanceId),
@@ -263,6 +273,7 @@ document.getElementById('complete').onclick = () => {
               ...employee,
               enabled:
                 active.has(app) &&
+                !needsGrant(app) &&
                 !exclusions.get(app)?.has(employee.employeeInstanceId),
             })),
         }),
@@ -283,6 +294,10 @@ document.getElementById('complete').onclick = () => {
     },
     restoreFeishuConfiguration() {
       feishuConfigured = true;
+    },
+    requireFeishuReauthorization() {
+      active.add('feishu');
+      feishuNeedsGrant = true;
     },
     revokeConnection(app: McpServiceAppKey) {
       active.delete(app);
@@ -341,7 +356,11 @@ export async function exerciseVocationalMcp(
   shelf: Locator,
   fixture: Awaited<ReturnType<typeof installVocationalMcpFixture>>,
   peer: string,
-  screenshots: { directory: string; employee: string },
+  screenshots: {
+    directory: string;
+    employee: string;
+    feishuReauthorization(dialog: Locator): Promise<void>;
+  },
 ) {
   const tabs = shelf.getByRole('tablist', { name: '职业技能类型' });
   const mcp = tabs.getByRole('tab', { name: 'MCP 服务', exact: true });
@@ -867,10 +886,23 @@ export async function exerciseVocationalMcp(
   await feishuCard.waitFor({ state: 'detached' });
   await feedback('此服务的授权配置已变化。').waitFor();
   fixture.restoreFeishuConfiguration();
+  fixture.requireFeishuReauthorization();
   await refreshConnection.click();
-  await connectFeishu.waitFor();
+  const renewFeishu = feishuCard.getByRole('button', {
+    name: '重新授权',
+    exact: true,
+  });
+  await renewFeishu.waitFor();
   expect(await feishu.count()).toBe(0);
-  await connectFeishu.click();
+  expect(await linkedFeishu.count()).toBe(0);
+  await renewFeishu.click();
+  await feishu
+    .getByText('请重新授权飞书业务权限，员工才能使用飞书工具。', {
+      exact: true,
+    })
+    .waitFor();
+  expect(await feishu.getByRole('switch').count()).toBe(0);
+  await screenshots.feishuReauthorization(feishu);
   await authorize(reconnectFeishu);
   await feishu.getByRole('switch', { name: '小 A', exact: true }).waitFor();
 

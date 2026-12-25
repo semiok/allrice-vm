@@ -252,6 +252,31 @@ export async function hasUnfinishedDEntryA2Writes(
   return Boolean(open);
 }
 
+// In task settlement, an exact MCP receipt replaces the physical A2 close
+// as evidence of whether the provider call is still in flight.
+function noMcpReceiptPastDispatch(tx: TransactionSql) {
+  return tx`not exists (
+    select 1 from allrice_user_mcp_operation_receipts receipt
+    where receipt.id=w.operation_id and receipt.organization_id=w.organization_id
+      and receipt.workspace_id=w.workspace_id and receipt.person_id=w.person_id
+      and receipt.employee_instance_id=w.employee_instance_id
+      and receipt.native_session_id=w.native_session_id
+      and (receipt.outcome <> 'dispatching'
+        or receipt.created_at <= clock_timestamp() - interval '60 seconds')
+  )`;
+}
+
+/** Goal settlement retains the physical VM scope for other A2 writes. */
+export async function hasUnfinishedDEntryGoalWrites(
+  tx: TransactionSql,
+  host: DEntryAccountVm,
+): Promise<boolean> {
+  const [open] = await tx`select 1 from allrice_d_entry_a2_write_operations w
+    where ${physicalScope(tx, host)} and w.finished_at is null
+      and ${noMcpReceiptPastDispatch(tx)} limit 1`;
+  return Boolean(open);
+}
+
 /** Read alongside A4 release under the same Host writer as A2 registration.
  * The immutable thread pin includes every delegated Session in the root. */
 export async function hasUnfinishedDEntryTaskWrites(
@@ -277,6 +302,7 @@ export async function hasUnfinishedDEntryTaskWrites(
       ))
       and not (${allowCurrentPageTerminals} and w.page_terminal and w.generation=${host.generation}
         and w.instance_id=${host.instanceId} and w.lease_epoch=${host.leaseEpoch})
+      and ${noMcpReceiptPastDispatch(tx)}
     limit 1`;
   return Boolean(pending);
 }

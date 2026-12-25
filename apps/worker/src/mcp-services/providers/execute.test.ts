@@ -1,7 +1,69 @@
 import { expect, it, vi } from 'vitest';
 import { feishuTools } from './feishu-tools.js';
 import { feishuAllowsTool } from './feishu-scopes.js';
-import { executeFeishuTool, providerModelText } from './execute.js';
+import {
+  executeFeishuTool,
+  executeHostedTool,
+  McpProviderNotAccepted,
+  providerModelText,
+} from './execute.js';
+
+it.each([
+  [200, { successful: false, error: 'Validation failed', log_id: null }],
+  [
+    400,
+    {
+      error: {
+        message: 'Validation failed',
+        code: 999999,
+        slug: 'unknown',
+        status: 400,
+      },
+    },
+  ],
+  [
+    404,
+    {
+      error: {
+        message: 'Execution lookup failed',
+        code: 1803,
+        slug: 'ConnectedAccountError',
+        status: 404,
+      },
+    },
+  ],
+  [
+    400,
+    { successful: false, error: { code: 1000, slug: 'invalid', status: 400 } },
+  ],
+  [400, { error: { code: 1000, slug: 'invalid', status: 422 } }],
+  [422, { error: 'Validation failed' }],
+  [429, { error: { code: 7800, slug: 'limit', status: 429 } }],
+  [502, { error: { code: 1000, slug: 'upstream', status: 502 } }],
+] as const)(
+  'keeps ambiguous Composio HTTP %s outcomes out of the rejection class',
+  async (status, body) => {
+    const call = executeHostedTool({
+      fetchProvider: async () => Response.json(body, { status }),
+      tool: { slug: 'GMAIL_SEND_EMAIL', version: 'fixture', arguments: {} },
+      config: {
+        apiKey: 'fixture-key',
+        entitySecret: 'fixture-secret',
+        authConfigId: 'fixture',
+      },
+      accountId: 'ca_fixture',
+      scope: {
+        organizationId: 'org',
+        workspaceId: 'work',
+        personId: 'person',
+        loginSessionId: 'login',
+      },
+      signal: new AbortController().signal,
+    });
+    await expect(call).rejects.toThrow('MCP_PROVIDER_UNAVAILABLE');
+    await expect(call).rejects.not.toBeInstanceOf(McpProviderNotAccepted);
+  },
+);
 
 it('resolves a knowledge-base file, rechecks authority and downloads only from the official fixed Feishu path', async () => {
   const tool = feishuTools.find(

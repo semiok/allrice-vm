@@ -30,6 +30,7 @@ export type PublicConnection = {
   oauth_app_revision: number | null;
   refresh_unconfirmed: boolean;
   refresh_lease_live: boolean | null;
+  feishu_tool_grants: string[] | null;
 };
 
 export type McpConnectionRow = PublicConnection & {
@@ -39,6 +40,7 @@ export type McpConnectionRow = PublicConnection & {
   composio_connected_account_id: string | null;
   composio_cleanup_account_ids: string[];
   encrypted_credentials: Envelope | null;
+  feishu_tool_grants: string[];
   refresh_lease_id: string | null;
   refresh_lease_until: Date | null;
 };
@@ -54,6 +56,7 @@ export function connectionStatus(
     app === 'feishu' &&
     (connection.oauth_app_id !== feishu?.appId ||
       connection.oauth_app_revision !== feishu?.revision ||
+      !connection.feishu_tool_grants?.length ||
       (connection.refresh_unconfirmed && !connection.refresh_lease_live))
   )
     return 'expired';
@@ -118,13 +121,14 @@ export async function readMcpServiceDirectory(
         f.enabled and f.app_id is not null and f.encrypted_app_secret is not null
       end as feishu_configured, f.app_id as feishu_app_id, f.revision as feishu_revision,
       c.app_key, c.status, c.external_account_label, c.oauth_app_id, c.oauth_app_revision,
-      c.refresh_unconfirmed, c.refresh_lease_live, c.connection_generation, c.remote_cleanup_pending
+      c.refresh_unconfirmed, c.refresh_lease_live, c.connection_generation,
+      c.feishu_tool_grants, c.remote_cleanup_pending
     from allrice_organizations o
     left join allrice_organization_oauth_apps f on f.organization_id=o.id and f.provider='feishu'
     left join (
       select app_key, status, external_account_label, oauth_app_id, oauth_app_revision,
         refresh_unconfirmed, refresh_lease_until > clock_timestamp() as refresh_lease_live,
-        connection_generation, cardinality(c.composio_cleanup_account_ids) > 0 or exists (
+        connection_generation, feishu_tool_grants, cardinality(c.composio_cleanup_account_ids) > 0 or exists (
           select 1 from allrice_user_mcp_oauth_attempts a
           where a.organization_id=c.organization_id and a.workspace_id=c.workspace_id
             and a.person_id=c.person_id and a.app_key=c.app_key
