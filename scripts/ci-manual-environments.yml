@@ -172,6 +172,7 @@ files:
     - apps/worker/src/person-vm/native-model-turn/managed-stream.integration.test.ts
     - apps/worker/src/person-vm/production-account-idle.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
+    - apps/worker/src/thread-diagnostics/storage.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts
     - apps/web/lib/d-entry/history-authority.integration.test.ts
     - apps/worker/src/person-vm/production-delete.integration.test.ts
