@@ -20,6 +20,7 @@ export * from './d-entry.ts';
 export * from './d-entry-release-policy.ts';
 export * from './d-entry-admission.ts';
 export { nativePromptAccepted } from './d-entry-first-prompt.ts';
+export { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 export {
   assertDEntryA2WriteOpen,
   DEntryA2WriteFrozenError,
@@ -138,6 +139,7 @@ export * from './skill-bundles.ts';
 export * from './capabilities/builtin-skill-sources.ts';
 export * from './message-feedback.ts';
 export * from './mcp-connections.ts';
+export { mcpDeploymentAllows } from './mcp-installation.ts';
 export * from './mcp-managed-connections.ts';
 export * from './local-mcp-connections.ts';
 export * from './local-mcp-execution.ts';
@@ -146,6 +148,8 @@ export * from './mcp-employee-bindings.ts';
 export {
   createMcpRuntimeOperation,
   describeMcpRuntimeTool,
+  readMcpModelConnectionTools,
+  readMcpModelOperationIds,
   createMcpOperationLedger,
 } from './mcp-execution.ts';
 export {
@@ -333,6 +337,7 @@ export { repositoryMergeRequestGate } from './platform-repository-merge-authorit
 export {
   MAX_SERVICE_BUILD_MANIFEST_BYTES,
   readServiceBuildIdentity,
+  installedServiceFile,
   readSealedPersonVmHostConfiguration,
   readServicePersonVmEmployeePortSlots,
   verifyServiceBuildIdentity,
@@ -577,6 +582,9 @@ export * from './capabilities/native-schedule-observation-ledger.ts';
 export {
   createPostgresPersonVmScheduledWakeStore,
   PERSON_VM_WAKE_CLAIM_MS,
+  PERSON_VM_RELEASE_WAKE_RESERVE_MS,
+  accountScheduleWakeRef,
+  readAccountScheduleWakeRoster,
   readCompletePersonVmWakeRoster,
   readPersonVmEmployeeInstructions,
   readLockedPersonVmEmployeeInstructions,
@@ -628,3 +636,6 @@ export {
   readEmployeeMarketReceipt,
   hireFromEmployeeMarket,
 } from './employees/employee-market.ts';
+
+export * from './release-bundle.ts';
+export { productionAdmissionOpen } from './production-admission.ts';

@@ -46,6 +46,7 @@ import {
   readLockedDEntryGoalModelAdmission,
   readLockedDEntryTaskModelAdmission,
   recordDEntryA2Write,
+  activeDEntryA2Write,
   withDatabaseShortRead,
   withDEntryAccountReadPublication,
   withDEntryBusinessAuthority,
@@ -1458,10 +1459,10 @@ export function createAccountHostCapabilityHandler(
             JSON.stringify([value.vmId, value.nativeSessionId, 'schedule']),
           );
           const [pendingWrite] = await tx`
-            select 1 from allrice_d_entry_a2_write_operations
+            select 1 from allrice_d_entry_a2_write_operations w
             where organization_id=${value.organizationId} and person_id=${value.personId}
               and vm_id=${value.vmId} and native_session_id=${id}
-              and finished_at is null and not page_terminal
+              and ${activeDEntryA2Write(tx, 'w')} and not page_terminal
             limit 1`;
           if (isDiscarded() || pendingWrite) throw denied();
           await writer.recordScheduleWrite(

@@ -173,6 +173,10 @@
   display: none;
 }
 
+.automationToolbar.automationToolbar {
+  display: none;
+}
+
 .workbenchShell :global(button[data-ar-tail-proxied]) {
   display: none;
 }
@@ -203,6 +207,49 @@
 }
 
 @media (width < 768px) {
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global(
+      [data-sidebar-drawer]
+        [data-global-panel]:has(
+          [data-allrice-vocational-catalog],
+          [data-allrice-employee-market],
+          [data-allrice-automation-manager]
+        )
+    ) {
+    padding-block-start: 0;
+  }
+
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global(
+      [data-sidebar-drawer]:has(
+          [data-global-panel]
+            :is(
+              [data-allrice-vocational-catalog],
+              [data-allrice-employee-market],
+              [data-allrice-automation-manager]
+            )
+        )
+        > [data-shell-leading]
+    ) {
+    display: none;
+  }
+
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global([data-sidebar-drawer])
+    .automationToolbar.automationToolbar {
+    display: flex;
+    flex: none;
+  }
+
+  .workbenchShell:global(
+      html:not([data-platform], [data-windows-titlebar]):has(
+          [data-sidebar-drawer] [data-allrice-automation-manager]
+        )
+    )
+    .panelMenuBar {
+    display: none;
+  }
+
   /* Lock the native host only while the mobile sidebar covers the page. */
   .workbenchShell:global(
     body:has(div:not([data-sidebar-collapsed]) > [data-shell-bottom])
@@ -226,6 +273,49 @@
 
   .workbenchShell :global([data-sidebar-right-mode]) {
     display: none;
+  }
+
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global(
+      [data-sidebar-right-panel]
+        [data-dockkit-tab][aria-selected='true']:has([data-dockkit-tab-close])
+    ) {
+    flex-shrink: 0;
+    gap: var(--ar-space-1);
+    padding-inline-end: var(--ar-space-1);
+  }
+
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global(
+      [data-sidebar-right-panel]
+        [data-dockkit-tab][aria-selected='true']
+        > [data-dockkit-tab-title]
+    ) {
+    mask-image: linear-gradient(to right, black calc(100% - 8px), transparent);
+  }
+
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global(
+      [data-sidebar-right-panel]
+        [data-dockkit-tab][aria-selected='true']
+        > [data-dockkit-tab-title]:is(
+          :has([data-allrice-browser-tab-title]),
+          :not(:has(> [data-sidebar-right-tab] > *))
+        )
+    ) {
+    display: block;
+    mask-image: none;
+    text-overflow: ellipsis;
+  }
+
+  .workbenchShell:global(html:not([data-platform], [data-windows-titlebar]))
+    :global(
+      [data-sidebar-right-panel]
+        [data-dockkit-tab][aria-selected='true']
+        > [data-dockkit-tab-close]
+    ) {
+    position: static;
+    flex: none;
   }
 
   /* Keep DockKit's command mounted while removing its hit area, keyboard
@@ -326,14 +416,27 @@
     pointer-events: none;
   }
 
-  /* View B (expanded): allow the fullscreen fixed page to cover the viewport cleanly. */
+  /* The mobile directory takes the entire drawer seat before its first paint.
+   * An interpolated transform would contain and clip its fixed page. */
   .workbenchShell
     :global(
-      div:not([data-sidebar-collapsed]):has(> [data-shell-bottom])
-        > div:has(#chat-sidebar)
+      [data-sidebar-drawer]:not([data-sidebar-collapsed])
+        > div:has(#chat-sidebar[data-mobile-page])
     ) {
+    width: 100% !important;
+    max-width: 100%;
     border-right: none;
     overflow: visible;
+    transform: none;
+    transition: none;
+  }
+
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:has(> div #chat-sidebar[data-mobile-page])
+        > [data-sidebar-mask]
+    ) {
+    display: none;
   }
 
   /* Compact mobile header spacing so the back arrow, title, catalog, 4 entries and [|] fit cleanly at 390px. */
@@ -342,6 +445,12 @@
       header[data-window-drag]:has(> [data-conversation-header-leading])
     ) {
     padding-inline: var(--ar-space-1);
+    padding-block-start: max(10px, env(safe-area-inset-top));
+  }
+
+  .workbenchShell
+    :global(header[data-window-drag] > [data-conversation-header-leading]) {
+    align-self: start;
   }
 
   .workbenchShell
@@ -406,6 +515,15 @@
 
   .menuButton.menuButton:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:not([data-sidebar-collapsed])
+        [data-conversation-header-leading]
+    )
+    .menuButton {
+    visibility: hidden;
   }
 
   .panelMenuBar {

@@ -1,3 +1,4 @@
+import { platformAdminEmails } from '@allrice/contracts/deployment';
 import type postgres from 'postgres';
 import { UuidSchema, type RequestContext } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
@@ -7,12 +8,7 @@ type Sql = ReturnType<typeof getDatabase> | postgres.TransactionSql;
 type Principal = Pick<RequestContext, 'actor'>;
 
 function platformAdminEmail(email: string) {
-  return new Set(
-    (process.env.ALLRICE_PLATFORM_ADMIN_EMAILS ?? 'semiokshen@gmail.com')
-      .split(',')
-      .map((value) => value.trim().toLowerCase())
-      .filter(Boolean),
-  ).has(email.toLowerCase());
+  return platformAdminEmails().has(email.toLowerCase());
 }
 
 /** Platform administration is independent of a tenant's historical role. */

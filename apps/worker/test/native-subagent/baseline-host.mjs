@@ -2,6 +2,7 @@
 // Same scripted conversation, two hosts. Native packages resolve exclusively
 // from the supplied isolated, same-generation installation; Worker resolves its
 // own graph. No reference bundle is added to the production dependency closure.
+import { linkDshMcpProjection } from '../dsh-profile.fixture.ts';
 import assert from 'node:assert/strict';
 import { createRequire } from 'node:module';
 import {
@@ -103,6 +104,7 @@ try {
       },
     });
   } else {
+    await linkDshMcpProjection(directory);
     await writeFile(
       profile,
       (await readFile(

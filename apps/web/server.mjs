@@ -1,6 +1,13 @@
+import { platformAdminLoginPath } from '@allrice/contracts/deployment';
 import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
-import { portalEntries } from './server/portal-hosts.mjs';
+import {
+  deploymentPortal,
+  portalEntries,
+  previewPortalOrigins,
+  productionPortalOrigin,
+  readBrowserSessionCookie,
+} from './server/portal-hosts.mjs';
 import {
   accountAttachmentRequestIdHeader,
   accountDocumentRoutingHeader,
@@ -38,6 +45,7 @@ import {
   installDevProducerLifecycle,
   pingDatabase,
   readServiceBuildIdentity,
+  productionAdmissionOpen,
   publishDEntryAccountOutput,
   withDEntryAccountHttpPublication,
 } from '@allrice/database';
@@ -158,13 +166,7 @@ function accountHttpPath(request) {
 }
 
 function browserSession(request) {
-  const matches = String(request.headers.cookie ?? '')
-    .split(';')
-    .map((cookie) => cookie.trim())
-    .filter((cookie) => cookie.startsWith('allrice_session='));
-  if (matches.length !== 1) return;
-  const token = matches[0].slice('allrice_session='.length);
-  if (/^[A-Za-z0-9_-]{16,4096}$/.test(token)) return token;
+  return readBrowserSessionCookie(request.headers.cookie);
 }
 
 /** Bind the actual document request to the login that finished local cleanup.
@@ -185,7 +187,13 @@ export async function handleLoginLanding(
   )
     return handle();
   const origin = 'http://allrice.invalid';
-  const target = new URL(request.url, origin);
+  let target;
+  try {
+    target = new URL(request.url, origin);
+  } catch {
+    response.writeHead(400, { 'cache-control': 'no-store' }).end();
+    return;
+  }
   const expected = target.searchParams.getAll(loginLandingSessionParam);
   if (!expected.length || target.origin !== origin) return handle();
   target.searchParams.delete(loginLandingSessionParam);
@@ -204,10 +212,17 @@ export async function handleLoginLanding(
   response.setHeader('cache-control', 'private, no-store');
   response.setHeader('referrer-policy', 'no-referrer');
   if (!context?.sessionId || context.sessionId !== expected[0]?.toLowerCase()) {
-    const query = new URLSearchParams({
-      next: target.pathname + target.search,
-    });
-    response.writeHead(303, { location: '/login?' + query }).end();
+    const next = target.pathname + target.search;
+    const admin =
+      target.pathname === '/runtime-console' ||
+      target.pathname.startsWith('/runtime-console/');
+    response
+      .writeHead(303, {
+        location: admin
+          ? platformAdminLoginPath(next)
+          : '/login?' + new URLSearchParams({ next }),
+      })
+      .end();
     return;
   }
   request.url = target.pathname + target.search;
@@ -597,6 +612,7 @@ export class AllRiceHttpServer extends Server {
   nativeFollowGateway = null;
   dEntryNativeGateway = null;
   sidebarBrowserGateway = null;
+  formalPortal = null;
   #upgradeSockets = new Set();
   closeUpgrades() {
     for (const socket of this.#upgradeSockets) socket.destroy();
@@ -606,12 +622,45 @@ export class AllRiceHttpServer extends Server {
       const socket = args[1];
       this.#upgradeSockets.add(socket);
       socket.once('close', () => this.#upgradeSockets.delete(socket));
+      if (this.formalPortal && !productionAdmissionOpen()) {
+        rejectHttpOnlyUpgrade(...args);
+        return true;
+      }
+      if (this.formalPortal && !this.previewGateway?.matches(args[0])) {
+        const { host, origin } = args[0].headers;
+        const expectedOrigin = productionPortalOrigin(host);
+        const device = this.bridgeGateway && args[0].url === bridgeSocketPath;
+        if (
+          !expectedOrigin ||
+          (device ? origin !== undefined : origin !== expectedOrigin)
+        ) {
+          rejectHttpOnlyUpgrade(...args);
+          return true;
+        }
+      }
     }
     if (
       event === 'upgrade' &&
       this.listenerCount('upgrade', rejectHttpOnlyUpgrade)
     ) {
       rejectHttpOnlyUpgrade(...args);
+      return true;
+    }
+    if (
+      (event === 'request' || event === 'upgrade') &&
+      this.previewGateway?.matches(args[0])
+    ) {
+      if (
+        event === 'request' &&
+        this.formalPortal &&
+        !productionAdmissionOpen()
+      ) {
+        args[1].writeHead(503, { 'cache-control': 'no-store' }).end();
+        return true;
+      }
+      void this.previewGateway[event === 'request' ? 'request' : 'upgrade'](
+        ...args,
+      );
       return true;
     }
     if (event === 'upgrade' && this.dEntryNativeGateway?.matches(args[0])) {
@@ -624,15 +673,6 @@ export class AllRiceHttpServer extends Server {
     }
     if (event === 'upgrade' && this.terminalGateway?.matches(args[0])) {
       void this.terminalGateway.upgrade(...args);
-      return true;
-    }
-    if (
-      (event === 'request' || event === 'upgrade') &&
-      this.previewGateway?.matches(args[0])
-    ) {
-      void this.previewGateway[event === 'request' ? 'request' : 'upgrade'](
-        ...args,
-      );
       return true;
     }
     if (event === 'upgrade' && this.nativeFollowGateway?.matches(args[0])) {
@@ -676,7 +716,8 @@ export async function startAllRiceWeb({
   await app.prepare();
   // After prepare, so Next's .env files count: a malformed or conflicting portal
   // host list stops startup here (requests refuse it too, in any start mode).
-  portalEntries();
+  server.formalPortal = deploymentPortal();
+  if (!server.formalPortal) portalEntries();
   if (verifyManagedResignStartup) {
     try {
       await pingDatabase();
@@ -712,6 +753,15 @@ export async function startAllRiceWeb({
     });
   }
   server.on('request', (req, res) => {
+    if (server.formalPortal && !productionPortalOrigin(req.headers.host)) {
+      res.writeHead(421).end('Unknown AllRice portal host');
+      return;
+    }
+    const health = ['/api/health/live', '/api/health/ready'].includes(req.url);
+    if (server.formalPortal && !health && !productionAdmissionOpen()) {
+      res.writeHead(503, { 'cache-control': 'no-store' }).end();
+      return;
+    }
     const run = () =>
       handleLoginLanding(req, res, () =>
         handleMcpServicesHttpPublication(req, res, () =>
@@ -749,15 +799,11 @@ export async function startAllRiceWeb({
     process.env.ALLRICE_PROJECT_PREVIEW_SUFFIX &&
     (transportServer.bridgeGateway || cloudPreview)
   ) {
+    const { employeeOrigin, adminOrigin } = previewPortalOrigins();
     transportServer.previewGateway = createProjectPreviewGateway({
       suffix: process.env.ALLRICE_PROJECT_PREVIEW_SUFFIX,
-      mainOrigin: new URL(
-        process.env.ALLRICE_PUBLIC_URL ?? 'https://allrice.bplabs.xyz',
-      ).origin,
-      adminOrigin: new URL(
-        process.env.ALLRICE_ADMIN_PUBLIC_URL ??
-          'https://allrice-admin.bplabs.xyz',
-      ).origin,
+      mainOrigin: employeeOrigin,
+      adminOrigin,
       resolveAccess: resolveProjectPreviewAccess,
       transport: {
         openPreview: (input) => {

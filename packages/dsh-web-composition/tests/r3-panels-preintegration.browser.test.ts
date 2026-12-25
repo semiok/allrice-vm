@@ -567,6 +567,37 @@ suite('R3 preintegration through the installed workbench', () => {
             exact: true,
           })
           .waitFor();
+        if (mobile) {
+          const automation = page.locator('[data-allrice-automation-manager]');
+          const opener = automation.getByRole('button', {
+            name: '展开侧边栏',
+            exact: true,
+          });
+          expect(
+            await page
+              .getByRole('button', { name: '展开侧边栏', exact: true })
+              .count(),
+          ).toBe(1);
+          expect(
+            await opener.evaluate((node) => {
+              const panel = node.closest('[data-global-panel]')!;
+              const bar = node.parentElement!;
+              return {
+                panelPadding: getComputedStyle(panel).paddingBlockStart,
+                top: bar.getBoundingClientRect().top,
+                height: bar.getBoundingClientRect().height,
+                x: node.getBoundingClientRect().x,
+                buttonVariant: node.getAttribute('data-variant'),
+              };
+            }),
+          ).toEqual({
+            panelPadding: '0px',
+            top: 0,
+            height: 56,
+            x: 16,
+            buttonVariant: 'outline',
+          });
+        }
         await shot('schedule');
         if (!(await settingsTrigger.isVisible()))
           await page
@@ -574,6 +605,53 @@ suite('R3 preintegration through the installed workbench', () => {
             .click();
         await settingsTrigger.click();
         await settings.waitFor();
+        if (mobile) {
+          const timing = settings.getByText('工作步骤收起时机', {
+            exact: true,
+          });
+          const preference = timing.locator('../..').getByRole('button');
+          const initial = (await preference.innerText()).trim();
+          await preference.click();
+          await page
+            .getByRole('menu')
+            .getByText('下次有新消息时', { exact: true })
+            .click();
+          await settings
+            .getByRole('button', { name: '下次有新消息时', exact: true })
+            .waitFor();
+          expect(
+            await timing.evaluate((title) => {
+              const copy = title.parentElement!;
+              const row = copy.parentElement!;
+              const control = row.querySelector(
+                'button[aria-haspopup="menu"]',
+              )!;
+              const box = control.getBoundingClientRect();
+              const text = document.createRange();
+              text.selectNodeContents(copy.lastElementChild!);
+              return {
+                copyVisible:
+                  text.getBoundingClientRect().right <= box.left - 12,
+                gap: getComputedStyle(row).columnGap,
+                controlInsideRow:
+                  box.right <= row.getBoundingClientRect().right + 0.5,
+                overflow: row.scrollWidth - row.clientWidth,
+              };
+            }),
+          ).toEqual({
+            copyVisible: true,
+            gap: '12px',
+            controlInsideRow: true,
+            overflow: 0,
+          });
+          if (initial !== '下次有新消息时') {
+            await preference.click();
+            await page
+              .getByRole('menu')
+              .getByText(initial, { exact: true })
+              .click();
+          }
+        }
         expect(
           await settings.locator('nav').getByRole('button').allTextContents(),
         ).toEqual(['通用设置', '账号管理']);

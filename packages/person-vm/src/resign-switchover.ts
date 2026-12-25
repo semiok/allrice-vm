@@ -4,9 +4,14 @@ import { lstat, open, readdir, realpath, rename, rm } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { isDeepStrictEqual } from 'node:util';
 import type { PersonVmBinding } from './contract.ts';
-import type { ApfsPersonVmDisk, PersonDisk } from './encrypted-disk.ts';
+import type { PersonDisk } from './encrypted-disk.ts';
+import type { PersonVmDiskMaintenancePort } from './storage-provider.ts';
 import { syncDiskPoolDirectory } from './disk-pool-ledger.ts';
-import { READONLY_ARTIFACT_REFERENCE } from './readonly-artifact.ts';
+import {
+  READONLY_ARTIFACT_REFERENCE,
+  assertResignTransition,
+  type ResignTransition,
+} from './readonly-artifact.ts';
 import {
   replaceResignMounts,
   resumableMountRecord,
@@ -39,6 +44,7 @@ type Receipt = Readonly<{
   version: 1;
   state: 'prepared';
   operationId: string;
+  transition?: ResignTransition;
   scope: Scope;
   backing: Backing;
   nativeName: string;
@@ -56,6 +62,7 @@ type Receipt = Readonly<{
 
 export type PersonVmResignRequest = Readonly<{
   phase: 'stopped';
+  transition?: ResignTransition;
   operationId: string;
   scope: Scope;
   tier: PersonDisk['tier'];
@@ -190,6 +197,18 @@ async function hasStaging(...paths: string[]) {
   return found.some(Boolean);
 }
 
+function metadataOnlyResign(
+  receipt: Receipt,
+): receipt is Receipt & { transition: ResignTransition } {
+  return (
+    (receipt.transition === 'restore-rebind' ||
+      receipt.transition === 'industry-enable' ||
+      receipt.transition === 'industry-disable') &&
+    !receipt.systemDisk &&
+    receipt.rollbackJournalContract === undefined
+  );
+}
+
 /** Reclaim only operations on the verified seal's ancestry whose rollback
  * target is excluded by the committed journal fence. Keep the current
  * same-contract window, even if there are newer receipts on the disk. */
@@ -237,7 +256,8 @@ export async function finalizePersonVmResignSystemDisk(
     );
   if (!(await stillActive())) return;
 
-  const receipts: { path: string; receipt: Receipt; bytes: Buffer }[] = [];
+  type Journal = { path: string; receipt: Receipt; bytes: Buffer };
+  const byCandidateSeal = new Map<string, Journal[]>();
   function verifyScope(bytes: Buffer) {
     const saved = JSON.parse(bytes.toString('utf8'));
     requireResign(
@@ -259,11 +279,13 @@ export async function finalizePersonVmResignSystemDisk(
       receipt.version === 1 &&
         receipt.state === 'prepared' &&
         receipt.operationId === operation &&
-        receipt.nativeName === nativeName &&
-        isDeepStrictEqual(receipt.scope, { vmId, personId, organizationId }) &&
-        isDeepStrictEqual(receipt.backing, active.backing),
+        isDeepStrictEqual(receipt.scope, { vmId, personId, organizationId }),
       'receipt_identity',
     );
+    // A restored directory can contain source-host journals. Their rollback
+    // disks need their own custody proof, and they cannot prove this ancestry.
+    if (!isDeepStrictEqual(receipt.backing, active.backing)) continue;
+    requireResign(receipt.nativeName === nativeName, 'receipt_identity');
     for (const revision of [receipt.original, receipt.candidate]) {
       verifyScope(referenceBytes(revision));
       const mounts = resumableMountRecord(revision.mounts);
@@ -272,36 +294,67 @@ export async function finalizePersonVmResignSystemDisk(
         'receipt_digest',
       );
     }
-    receipts.push({ path, receipt, bytes });
+    const digest = receipt.candidate.digest;
+    const journals = byCandidateSeal.get(digest);
+    if (journals) journals.push({ path, receipt, bytes });
+    else byCandidateSeal.set(digest, [{ path, receipt, bytes }]);
   }
 
-  // A cold VM can skip several boots. Anchor the chain at the actual sealed
-  // bytes and join only matching original/candidate revisions. Equivalent
-  // attempts that were rolled back can share an edge.
-  const chain: (typeof receipts)[] = [];
-  const visited = new Set<string>();
-  for (let seal = active.seal, mounts: string | undefined; ;) {
-    const digest = sha(seal);
-    if (visited.has(digest)) return;
-    visited.add(digest);
-    const links = receipts.filter(
-      ({ receipt }) => receipt.candidate.digest === digest,
-    );
-    if (!links.length) break;
-    const edge = links[0]!.receipt;
+  // Industry and restore metadata can connect several seal revisions to the
+  // same system disk. Walk those links to locate one unambiguous preceding
+  // rollback revision, without treating repeated enable/disable as a new disk.
+  const chain: Journal[][] = [];
+  const visitedRollbacks = new Set<string>();
+  let start: { seal: Buffer; mountDigest?: string } = { seal: active.seal };
+  for (;;) {
+    const frontier = [start];
+    const visitedMetadata = new Set<string>();
+    const rollbacks = new Set<Journal>();
+    for (const { seal, mountDigest } of frontier) {
+      const digest = sha(seal);
+      const key = digest + '/' + (mountDigest ?? '');
+      if (visitedMetadata.has(key)) continue;
+      visitedMetadata.add(key);
+      for (const journal of byCandidateSeal.get(digest) ?? []) {
+        const { receipt } = journal;
+        if (
+          mountDigest !== undefined &&
+          receipt.candidate.mountDigest !== mountDigest
+        )
+          continue;
+        if (!seal.equals(referenceBytes(receipt.candidate))) return;
+        if (metadataOnlyResign(receipt)) {
+          const prior = referenceBytes(receipt.original);
+          assertResignTransition(
+            receipt.transition,
+            JSON.parse(prior.toString()),
+            JSON.parse(seal.toString()),
+          );
+          frontier.push({
+            seal: prior,
+            mountDigest: receipt.original.mountDigest,
+          });
+        } else rollbacks.add(journal);
+      }
+    }
+    const links = [...rollbacks];
+    const edge = links[0]?.receipt;
+    if (!edge) break;
     if (
       links.some(
         ({ receipt }) =>
-          !seal.equals(referenceBytes(receipt.candidate)) ||
-          (mounts !== undefined && receipt.candidate.mountDigest !== mounts) ||
+          visitedRollbacks.has(receipt.operationId) ||
           !isDeepStrictEqual(receipt.original, edge.original) ||
           !isDeepStrictEqual(receipt.candidate, edge.candidate),
       )
     )
       return;
+    for (const { receipt } of links) visitedRollbacks.add(receipt.operationId);
     chain.unshift(links);
-    seal = referenceBytes(edge.original);
-    mounts = edge.original.mountDigest;
+    start = {
+      seal: referenceBytes(edge.original),
+      mountDigest: edge.original.mountDigest,
+    };
   }
 
   // Delete ancestors first so a crash cannot remove the only link to a
@@ -347,8 +400,127 @@ export async function finalizePersonVmResignSystemDisk(
   }
 }
 
+type IndustryTransition = Extract<
+  ResignTransition,
+  'industry-enable' | 'industry-disable'
+>;
+
+/** A catalog ahead of its seal may be repaired only from the exact durable
+ * industry receipt. The normal rollback path rechecks custody and work bytes
+ * before replacing the catalog. */
+export async function inspectStoppedIndustryResignCatalog(input: {
+  mount: string;
+  nativeName: string;
+  scope: Scope;
+  backing: Backing;
+  seal: Buffer;
+  controlsHost: string;
+  signal: AbortSignal;
+  readWorkDigest(): Promise<string>;
+}): Promise<{
+  mountDigest: string;
+  interrupted?: { operationId: string; transition: IndustryTransition };
+}> {
+  const { mount, nativeName, scope, backing, seal, controlsHost, signal } =
+    input;
+  const current = await withResignCatalog(mount, nativeName, false, (catalog) =>
+    catalog.read(),
+  );
+  const original = JSON.parse(seal.toString('utf8'));
+  try {
+    replaceResignMounts(
+      current,
+      original,
+      original,
+      controlsHost,
+      controlsHost,
+    );
+    return { mountDigest: makeRevision(seal, current).mountDigest };
+  } catch (error) {
+    if (
+      !(error instanceof Error) ||
+      error.message !== 'vm_resign_native_mounts'
+    )
+      throw error;
+  }
+  const device = (await lstat(mount, { bigint: true })).dev;
+  const home = join(mount, 'microsandbox');
+  requireResign((await realpath(home)) === home, 'native_home');
+  const sealDigest = sha(seal);
+  let workDigest: string | undefined;
+  let matching:
+    | {
+        operationId: string;
+        transition: IndustryTransition;
+        mountDigest: string;
+      }
+    | undefined;
+  for (const name of (await readdir(home)).sort()) {
+    const id = /^\.allrice-dsh-resign-(.+)\.json$/.exec(name)?.[1];
+    if (!id || !resignOperationId.test(id)) continue;
+    const bytes = await privateBytes(
+      join(home, name),
+      maxReceipt,
+      device,
+      signal,
+    );
+    const receipt = JSON.parse(bytes!.toString('utf8')) as Receipt;
+    const transition = receipt.transition;
+    if (
+      (transition !== 'industry-enable' && transition !== 'industry-disable') ||
+      receipt.original.digest !== sealDigest ||
+      !isDeepStrictEqual(receipt.candidate.mounts, current)
+    )
+      continue;
+    workDigest ??= await input.readWorkDigest();
+    if (
+      receipt.storageDigest !== workDigest ||
+      receipt.workDigest !== workDigest
+    )
+      continue;
+    requireResign(
+      receipt.version === 1 &&
+        receipt.state === 'prepared' &&
+        receipt.operationId === id &&
+        receipt.nativeName === nativeName &&
+        !receipt.systemDisk &&
+        isDeepStrictEqual(receipt.scope, scope) &&
+        isDeepStrictEqual(receipt.backing, backing) &&
+        referenceBytes(receipt.original).equals(seal),
+      'receipt_identity',
+    );
+    const next = JSON.parse(referenceBytes(receipt.candidate).toString('utf8'));
+    assertResignTransition(transition, original, next);
+    const before = resumableMountRecord(receipt.original.mounts);
+    const mountDigest = makeRevision(seal, before).mountDigest;
+    requireResign(
+      mountDigest === receipt.original.mountDigest &&
+        makeRevision(referenceBytes(receipt.candidate), current).mountDigest ===
+          receipt.candidate.mountDigest &&
+        isDeepStrictEqual(
+          replaceResignMounts(
+            before,
+            original,
+            next,
+            controlsHost,
+            controlsHost,
+            false,
+            transition,
+          ),
+          current,
+        ) &&
+        (!matching || matching.mountDigest === mountDigest),
+      'unknown_revision',
+    );
+    matching ??= { operationId: id, transition, mountDigest };
+  }
+  requireResign(matching, 'unknown_revision');
+  const { mountDigest, ...interrupted } = matching;
+  return { mountDigest, interrupted };
+}
+
 export function createPersonVmResignSwitchover(
-  disks: Pick<ApfsPersonVmDisk, 'withResignMount'>,
+  disks: Pick<PersonVmDiskMaintenancePort, 'withResignMount'>,
 ) {
   async function run(
     action: 'prepare' | 'apply' | 'rollback' | 'inspect' | 'inspectOriginal',
@@ -433,6 +605,7 @@ export function createPersonVmResignSwitchover(
             durable?.version === 1 &&
               durable.state === 'prepared' &&
               durable.operationId === operationId &&
+              durable.transition === input.transition &&
               isDeepStrictEqual(durable.scope, scope) &&
               isDeepStrictEqual(durable.backing, backing) &&
               durable.original.digest === input.originalDigest,
@@ -528,6 +701,7 @@ export function createPersonVmResignSwitchover(
               input.original.controlsHost,
               candidate.controlsHost,
               Boolean(newSystemDisk),
+              input.transition,
             ),
           );
           referenceBytes(next);
@@ -536,6 +710,7 @@ export function createPersonVmResignSwitchover(
             state: 'prepared',
             scope,
             operationId,
+            ...(input.transition && { transition: input.transition }),
             backing,
             nativeName,
             storageDigest,
@@ -589,7 +764,8 @@ export function createPersonVmResignSwitchover(
         }
         requireResign(
           intent.nativeName === nativeName &&
-            intent.storageDigest === storageDigest,
+            intent.storageDigest === storageDigest &&
+            (!input.transition || intent.workDigest === workDigest),
           'storage_changed',
         );
         const isOldSeal = current.digest === intent.original.digest;

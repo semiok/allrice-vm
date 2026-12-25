@@ -1331,6 +1331,33 @@ suite('4.2.5 L1 science citation gate PostgreSQL integration (0281)', () => {
           occurrence!,
           db,
         );
+      const priorProfile = process.env.ALLRICE_DEPLOYMENT_PROFILE;
+      const priorCaps = process.env.ALLRICE_INSTALLATION_CAPABILITIES;
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+      try {
+        const blocked = { code: 'pack_not_enabled' };
+        await expect(
+          listScienceDeliveryReceiptsForThread(env.context, selection, db),
+        ).rejects.toMatchObject(blocked);
+        await expect(
+          getScienceDeliveryReceipt(
+            env.context,
+            {
+              ...selection,
+              receiptId: original.id,
+            },
+            db,
+          ),
+        ).rejects.toMatchObject(blocked);
+        await expect(restore()).rejects.toMatchObject(blocked);
+        const [retained] =
+          await db`select deliverable_version_id from allrice_science_delivery_receipts where id=${original.id}`;
+        expect(retained?.deliverable_version_id).toBeNull();
+      } finally {
+        vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', priorCaps);
+        vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', priorProfile);
+      }
       const newer = vi.fn(async () => makeEvaluation('pass'));
       expect(await publish(newer)).toMatchObject({
         outcome: 'warn_draft',

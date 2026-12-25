@@ -15,6 +15,7 @@ import {
 } from '@allrice/database';
 import { readSubagentPluginGrant } from '@allrice/database/subagent-plugin';
 import {
+  connectionStatus,
   lockMcpRuntimeConnections,
   mcpDisclosureKey,
   pinMcpGoalModelAttempt,
@@ -103,9 +104,7 @@ export function createMcpRuntimeAdmission(
         if (
           !app ||
           !connection.encrypted_credentials ||
-          connection.oauth_app_id !== app.appId ||
-          connection.oauth_app_revision !== app.revision ||
-          (connection.refresh_unconfirmed && !connection.refresh_lease_live)
+          connectionStatus(connection, 'feishu', app) !== 'active'
         )
           return [];
         let tools: string[];
@@ -120,7 +119,9 @@ export function createMcpRuntimeAdmission(
               binding: app,
             },
           );
-          tools = feishuToolGrants(credential.scope);
+          tools = feishuToolGrants(credential.scope).filter((name) =>
+            connection.feishu_tool_grants.includes(name),
+          );
         } catch {
           return [];
         }

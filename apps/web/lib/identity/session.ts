@@ -14,6 +14,8 @@ import {
 
 import {
   isUnifiedPortalHost,
+  isPlatformAdminPortalPath,
+  isSinglePortalHost,
   portalAuthEnabled,
   resolvePortal,
   portalAccountKind,
@@ -23,29 +25,51 @@ import {
   verifyPortalSession,
 } from '../portal/session';
 
-export const sessionCookieName = 'allrice_session';
+import {
+  browserSessionCookieName,
+  deploymentPortal,
+  productionPortalOrigin,
+} from '../../server/portal-hosts.mjs';
 
-export const sessionCookieOptions = {
+export { browserSessionCookieName as sessionCookieName };
+
+export const sessionCookieOptions = () => ({
   httpOnly: true,
   // OAuth uses a top-level GET callback with single-use state bound to this user.
   sameSite: 'lax' as const,
   secure:
-    process.env.NODE_ENV === 'production' &&
-    process.env.ALLRICE_PORTAL_SECURE_COOKIE !== '0',
+    !!deploymentPortal() ||
+    (process.env.NODE_ENV === 'production' &&
+      process.env.ALLRICE_PORTAL_SECURE_COOKIE !== '0'),
   path: '/',
-};
+});
 
 type RequestTarget = Pick<RequestContext, 'organizationId' | 'workspaceId'>;
+const sharedPortalPaths = new Set([
+  '/api/v1/auth/session',
+  '/api/v1/auth/password',
+  '/api/v1/auth/logout',
+  '/api/v1/references',
+  '/api/v1/bridge/client/macos-arm64',
+  '/api/v1/model-pool',
+  '/api/v1/saas/capabilities',
+]);
 
 /** Capture only credentials from the original request. The returned function
  * always checks current authority, including after a response starts streaming. */
 export function bindRequestContext(request: Request) {
   const headers = new Headers(request.headers);
   const cookieStore = new NextRequest(request.url, { headers }).cookies;
-  const token = cookieStore.get(sessionCookieName)?.value;
+  const token = cookieStore.get(browserSessionCookieName())?.value;
   const portalToken = cookieStore.get(portalSessionCookieName)?.value;
   return (target?: RequestTarget) =>
-    authenticateRequest(headers, token, portalToken, target);
+    authenticateRequest(
+      headers,
+      new URL(request.url).pathname,
+      token,
+      portalToken,
+      target,
+    );
 }
 
 /** target is an authoritative server-side resource scope, never request input. */
@@ -61,7 +85,8 @@ export async function getRequestContext(
   try {
     const context = await authenticateRequest(
       request.headers,
-      cookieStore.get(sessionCookieName)?.value,
+      new URL(request.url).pathname,
+      cookieStore.get(browserSessionCookieName())?.value,
       cookieStore.get(portalSessionCookieName)?.value,
       target,
       signal,
@@ -93,6 +118,7 @@ export async function getRequestContext(
 
 async function authenticateRequest(
   headers: Headers,
+  pathname: string,
   token: string | undefined,
   portalToken: string | undefined,
   target?: RequestTarget,
@@ -104,6 +130,7 @@ async function authenticateRequest(
   const read = <T>(authenticate: () => Promise<T>) =>
     signal ? withQueuedDatabaseRead(signal, authenticate) : authenticate();
   const host = headers.get('host');
+  if (deploymentPortal() && !productionPortalOrigin(host)) return null;
   if (portalAuthEnabled() && !isUnifiedPortalHost(host)) {
     const portal = resolvePortal(host);
     if (!portal) return null;
@@ -137,8 +164,21 @@ async function authenticateRequest(
       return admin === (portal.kind === 'platform_admin') ? context : null;
     });
   }
-  const kind = portalAccountKind(host);
+  const single = isSinglePortalHost(host);
+  const kind = portalAccountKind(
+    host,
+    single && isPlatformAdminPortalPath(pathname),
+  );
   return read(async () => {
+    if (
+      single &&
+      !target &&
+      (sharedPortalPaths.has(pathname) ||
+        pathname.startsWith('/api/v1/references/'))
+    ) {
+      const platform = await authenticatePlatformSession(token, undefined, db);
+      if (platform) return platform;
+    }
     const context =
       kind === 'platform_admin'
         ? await authenticatePlatformSession(token, undefined, db)

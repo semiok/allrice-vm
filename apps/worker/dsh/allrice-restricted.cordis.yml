@@ -38,8 +38,8 @@
   config:
     providers:
       openai-codex:
-        # BrandMedia checks each POST, including retries, at the scoped fetch seam.
-        transport: !!js "process.env.ALLRICE_BRAND_MEDIA_AUTHORITY === '1' ? 'sse' : undefined"
+        # Protected model payloads use the scoped HTTP send fence on every dispatch.
+        transport: !!js "process.env.ALLRICE_BRAND_MEDIA_AUTHORITY === '1' || process.env.ALLRICE_MCP_MODEL_HTTP === '1' ? 'sse' : undefined"
         reasoning: !!js process.env.DSH_CODEX_REASONING_EFFORT ?? 'high'
         retryPolicy:
           mode: normal
@@ -86,7 +86,7 @@
   name: '@deepseek-ai/cordis-plugin-timer'
 
 - id: llm
-  name: '@deepseek-ai/dsh-llm'
+  name: './allrice-mcp-model-projection.mjs'
 
 - id: session
   name: '@deepseek-ai/dsh-session-store'

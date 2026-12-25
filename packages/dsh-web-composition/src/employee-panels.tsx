@@ -108,6 +108,7 @@ import {
 import { sidebarBrowserStatus } from './sidebar-browser-connection';
 
 const sidebarBrowserTab = 'allrice-cloud-sidebar-browser';
+const sidebarBrowserTitle = '云端浏览器';
 type SidebarScope = ReturnType<typeof createSidebarScope>;
 const browserScopes = new WeakMap<
   EmployeePanelsBinding,
@@ -2054,8 +2055,16 @@ export function apply(ctx: Context) {
           scope.sidebarRightTabs.register({
             id: sidebarBrowserTab,
             kind: sidebarBrowserTab,
-            title: () => '云端浏览器',
+            title: () => sidebarBrowserTitle,
           }),
+        );
+        scope.slots.inject('sidebar.right.pane.tab.title', () =>
+          scope.slots.register(
+            { name: 'sidebar.right.pane.tab.title', key: sidebarBrowserTab },
+            () => (
+              <span data-allrice-browser-tab-title>{sidebarBrowserTitle}</span>
+            ),
+          ),
         );
         scope.slots.inject('sidebar.right.pane.tab', () =>
           scope.slots.register(

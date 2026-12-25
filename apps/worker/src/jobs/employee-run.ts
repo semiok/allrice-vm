@@ -46,6 +46,11 @@ import {
   recordConversationNativeContext,
   releaseConversationRuntime,
   resolveEmployeeExecution,
+  mcpExecutionEnabled,
+  readAuthorizedMcpToolCatalog,
+  readManagedMcpModelTools,
+  readMcpModelConnections,
+  readMcpModelOperationIds,
   prepareEmployeeContentContext,
   readBrandMediaConversationHistory,
   prepareRunMemoryContext,
@@ -653,6 +658,33 @@ export async function executeEmployeeRun({
       ...resolved.promptSnapshot.employeeDocuments,
       memory: '',
     };
+  const frozenMcpTools = modelExecutionSnapshot?.mcpTools ?? [];
+  const mcpCatalogInput = {
+    scope: {
+      organizationId: contentScope.organizationId,
+      workspaceId: contentScope.workspaceId,
+      actorId: contentScope.ownerId,
+    },
+    employeeAssignmentId: input.employeeAssignmentId,
+    employeeVersionId: input.employeeVersionId,
+    sessionId: input.sessionId,
+    frozenTools: frozenMcpTools,
+  };
+  const hasMcpAdapter =
+    !changesetRun &&
+    !repairTask &&
+    !repositoryReviewTask &&
+    modelExecutionSnapshot?.capabilitySnapshot.bindings.toolNames.includes(
+      'cloud.mcp.call',
+    );
+  const readMcpTools =
+    hasMcpAdapter && frozenMcpTools.length
+      ? () =>
+          mcpExecutionEnabled()
+            ? readAuthorizedMcpToolCatalog(mcpCatalogInput)
+            : Promise.resolve([])
+      : undefined;
+  const authorizedMcpTools = (await readMcpTools?.()) ?? [];
   const kernelInput = {
     employeeAssignmentId: input.employeeAssignmentId,
     employeeVersionId: input.employeeVersionId,
@@ -662,6 +694,7 @@ export async function executeEmployeeRun({
     resolved,
     commonContent: contentRuntime?.sources,
     hasContentScenes: !!contentRuntime?.scenes.length,
+    authorizedMcpTools,
     companyMaterials: companyInputBindings,
     workAutomation: workAutomation.settings,
   };
@@ -888,7 +921,7 @@ export async function executeEmployeeRun({
         : riceToolDefinitionsForCapabilities(
             resolved.grantedCapabilities,
             allowedToolNames,
-            executionSnapshot.mcpTools,
+            authorizedMcpTools,
             executionSnapshot.localMcp,
           );
     const routePlan = decideCapabilityRoute({
@@ -1256,7 +1289,7 @@ export async function executeEmployeeRun({
             resolved.grantedCapabilities,
             allowedToolNames,
             selectedToolNames,
-            executionSnapshot.mcpTools,
+            authorizedMcpTools,
             executionSnapshot.localMcp,
           );
     const turnToolCapabilities = tools.flatMap((tool) => {
@@ -1596,6 +1629,32 @@ export async function executeEmployeeRun({
           : {}),
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
+        ...(readMcpTools ? { readMcpModelCatalog: readMcpTools } : {}),
+        ...(hasMcpAdapter
+          ? {
+              readManagedMcpModelTools: (connectionIds) =>
+                mcpExecutionEnabled()
+                  ? readManagedMcpModelTools({
+                      ...mcpCatalogInput,
+                      connectionIds,
+                    })
+                  : Promise.resolve([]),
+              readMcpModelConnections: (connectionIds) =>
+                mcpExecutionEnabled()
+                  ? readMcpModelConnections({
+                      ...mcpCatalogInput,
+                      connectionIds,
+                    })
+                  : Promise.resolve([]),
+              readMcpModelOperationIds: (operationIds) =>
+                mcpExecutionEnabled()
+                  ? readMcpModelOperationIds({
+                      ...mcpCatalogInput,
+                      operationIds,
+                    })
+                  : Promise.resolve([]),
+            }
+          : {}),
         contentGuard:
           hasBrandMediaGrant && contentGuard
             ? {
@@ -1754,7 +1813,7 @@ export async function executeEmployeeRun({
                             }
                           : {}),
                         localMcp: executionSnapshot.localMcp,
-                        frozenMcpTools: executionSnapshot.mcpTools,
+                        frozenMcpTools: authorizedMcpTools,
                         context: execution.context,
                         employeeDocuments: routedKernel.employeeDocuments,
                         memoryReadAuthority: {

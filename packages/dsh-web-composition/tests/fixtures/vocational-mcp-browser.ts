@@ -31,6 +31,7 @@ export async function installVocationalMcpFixture(
   const path = '/api/v1/me/mcp-services';
   const provider = 'https://mcp-oauth.invalid/authorize';
   const callback = new URL('/mcp-oauth-fixture', scope.origin);
+  const releaseCallback = new URL('/mcp-oauth-fixture/complete', scope.origin);
   const navigation: string[] = [];
   const generations = new Map<McpServiceAppKey, number>();
   const active = new Set<McpServiceAppKey>();
@@ -46,7 +47,11 @@ export async function installVocationalMcpFixture(
   const deletes: { app: McpServiceAppKey; generation: number }[] = [];
   let directoryReads = 0;
   let feishuConfigured = true;
+  let feishuNeedsGrant = false;
+  const needsGrant = (app: McpServiceAppKey) =>
+    app === 'feishu' && feishuNeedsGrant;
   let authorizationBehavior: OAuthBehavior = 'completed';
+  let authorizationClick: Promise<void> | undefined;
   let afterWrite: (() => void) | undefined;
   let loseWriteReceipt = false;
   const failedEmployeeReads = new Set<McpServiceAppKey>();
@@ -75,6 +80,11 @@ location.replace(${JSON.stringify(target.href)});
       });
     },
   );
+  await page.context().route(releaseCallback.href, async (route) => {
+    // Keep the popup alive until Playwright has acknowledged the click.
+    await authorizationClick;
+    await route.fulfill({ status: 204 });
+  });
   await page.context().route(
     (url) =>
       url.origin === callback.origin && url.pathname === callback.pathname,
@@ -85,13 +95,16 @@ location.replace(${JSON.stringify(target.href)});
       const result = params.get('result');
       if (result === 'completed') {
         active.add(app);
+        if (app === 'feishu') feishuNeedsGrant = false;
         generations.set(app, (generations.get(app) ?? 0) + 1);
       }
       return route.fulfill({
         contentType: 'text/html; charset=utf-8',
         body: `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><button id="complete">${result === 'cancelled' ? '取消授权' : '完成授权'}</button>
 <script>
-document.getElementById('complete').onclick = () => {
+document.getElementById('complete').onclick = async () => {
+  const release = await fetch(${JSON.stringify(releaseCallback.href)}, { method: 'POST' });
+  if (!release.ok) return;
   window.opener.postMessage({ type: 'allrice:mcp-services:oauth-completed', result: ${JSON.stringify(result === 'unchanged' ? 'completed' : result)} }, location.origin);
   window.close();
 };
@@ -131,7 +144,9 @@ document.getElementById('complete').onclick = () => {
                 return {
                   ...metadata,
                   status: active.has(appKey)
-                    ? 'active'
+                    ? needsGrant(appKey)
+                      ? 'expired'
+                      : 'active'
                     : generation > 0
                       ? 'revoked'
                       : 'not_connected',
@@ -254,7 +269,11 @@ document.getElementById('complete').onclick = () => {
       return route.fulfill({
         json: McpServiceEmployeesResponseSchema.parse({
           appKey: app,
-          status: active.has(app) ? 'active' : 'revoked',
+          status: active.has(app)
+            ? needsGrant(app)
+              ? 'expired'
+              : 'active'
+            : 'revoked',
           employees: roster
             .filter(({ employeeInstanceId }) =>
               eligible.has(employeeInstanceId),
@@ -263,6 +282,7 @@ document.getElementById('complete').onclick = () => {
               ...employee,
               enabled:
                 active.has(app) &&
+                !needsGrant(app) &&
                 !exclusions.get(app)?.has(employee.employeeInstanceId),
             })),
         }),
@@ -275,6 +295,21 @@ document.getElementById('complete').onclick = () => {
     navigation,
     employeeReads: (app: McpServiceAppKey) => reads.get(app) ?? 0,
     directoryReads: () => directoryReads,
+    async completeAuthorization(popup: Page, action = '完成授权') {
+      const clickFinished = Promise.withResolvers<void>();
+      authorizationClick = clickFinished.promise;
+      try {
+        await Promise.all([
+          popup.waitForEvent('close'),
+          popup
+            .getByRole('button', { name: action, exact: true })
+            .click()
+            .finally(clickFinished.resolve),
+        ]);
+      } finally {
+        authorizationClick = undefined;
+      }
+    },
     useAuthorization(behavior: OAuthBehavior) {
       authorizationBehavior = behavior;
     },
@@ -283,6 +318,10 @@ document.getElementById('complete').onclick = () => {
     },
     restoreFeishuConfiguration() {
       feishuConfigured = true;
+    },
+    requireFeishuReauthorization() {
+      active.add('feishu');
+      feishuNeedsGrant = true;
     },
     revokeConnection(app: McpServiceAppKey) {
       active.delete(app);
@@ -341,7 +380,11 @@ export async function exerciseVocationalMcp(
   shelf: Locator,
   fixture: Awaited<ReturnType<typeof installVocationalMcpFixture>>,
   peer: string,
-  screenshots: { directory: string; employee: string },
+  screenshots: {
+    directory: string;
+    employee: string;
+    feishuReauthorization(dialog: Locator): Promise<void>;
+  },
 ) {
   const tabs = shelf.getByRole('tablist', { name: '职业技能类型' });
   const mcp = tabs.getByRole('tab', { name: 'MCP 服务', exact: true });
@@ -422,7 +465,7 @@ export async function exerciseVocationalMcp(
       ),
     );
     expect(fixture.directoryReads()).toBe(reads);
-    await popup.getByRole('button', { name: '完成授权', exact: true }).click();
+    await fixture.completeAuthorization(popup);
   }
   async function disconnect(name: string) {
     const detail = dialog(name);
@@ -456,9 +499,7 @@ export async function exerciseVocationalMcp(
   });
   fixture.useAuthorization('cancelled');
   const cancelled = await openPopup(linearConnect, '取消授权');
-  await cancelled
-    .getByRole('button', { name: '取消授权', exact: true })
-    .click();
+  await fixture.completeAuthorization(cancelled, '取消授权');
   const feedback = (text: string) =>
     shelf.getByRole('status').filter({ hasText: text });
   const cancelledNotice = feedback('授权已取消。');
@@ -867,10 +908,23 @@ export async function exerciseVocationalMcp(
   await feishuCard.waitFor({ state: 'detached' });
   await feedback('此服务的授权配置已变化。').waitFor();
   fixture.restoreFeishuConfiguration();
+  fixture.requireFeishuReauthorization();
   await refreshConnection.click();
-  await connectFeishu.waitFor();
+  const renewFeishu = feishuCard.getByRole('button', {
+    name: '重新授权',
+    exact: true,
+  });
+  await renewFeishu.waitFor();
   expect(await feishu.count()).toBe(0);
-  await connectFeishu.click();
+  expect(await linkedFeishu.count()).toBe(0);
+  await renewFeishu.click();
+  await feishu
+    .getByText('请重新授权飞书业务权限，员工才能使用飞书工具。', {
+      exact: true,
+    })
+    .waitFor();
+  expect(await feishu.getByRole('switch').count()).toBe(0);
+  await screenshots.feishuReauthorization(feishu);
   await authorize(reconnectFeishu);
   await feishu.getByRole('switch', { name: '小 A', exact: true }).waitFor();
 

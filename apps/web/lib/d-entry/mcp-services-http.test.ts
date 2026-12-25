@@ -8,6 +8,8 @@ import type * as Database from '@allrice/database';
 import type * as McpDatabase from '@allrice/database/mcp-services';
 import type * as WorkerClient from './mcp-services-worker';
 import {
+  acknowledgeMcpServiceReceipt,
+  connectMcpService,
   getMcpOAuthCallback,
   getMcpServices,
   putMcpEmployees,
@@ -24,10 +26,12 @@ const mocks = vi.hoisted(() => ({
   oauthPublication: vi.fn(),
   oauthReturn: vi.fn(),
   portalDeadline: vi.fn(),
+  readReceipt: vi.fn(),
+  acknowledgeReceipt: vi.fn(),
 }));
 vi.mock('../identity/session', () => ({
   bindRequestContext: () => mocks.authority,
-  sessionCookieName: 'allrice_session',
+  sessionCookieName: () => 'allrice_session',
 }));
 vi.mock('./brand-media-portal', () => ({
   brandMediaPortalDeadline: mocks.portalDeadline,
@@ -71,6 +75,8 @@ vi.mock('@allrice/database/mcp-services', async (importOriginal) => ({
   readMcpServiceEmployeesForPublication: mocks.matrix,
   readMcpOAuthPublication: mocks.oauthPublication,
   readMcpOAuthReturn: mocks.oauthReturn,
+  readMcpRuntimeReceipt: mocks.readReceipt,
+  acknowledgeMcpRuntimeReceipt: mocks.acknowledgeReceipt,
 }));
 
 const organizationId = '222daab2-ad2e-4629-ae24-07c2d5b5f743';
@@ -89,12 +95,17 @@ const origin = 'https://allrice.example.test';
 const state = 'V'.repeat(43);
 const callbackPath = '/api/v1/mcp/oauth/feishu/callback';
 const callbackRoute = { params: Promise.resolve({ provider: 'feishu' }) };
+const receiptId = '6c2c4270-0655-495a-a440-6db8ac8e2770';
+const receiptRoute = { params: Promise.resolve({ app: 'feishu', receiptId }) };
 
 describe('MCP service HTTP resources', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     mocks.authority.mockResolvedValue(context);
     mocks.platformAdmin.mockResolvedValue(false);
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'dev');
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', undefined);
+    return () => vi.unstubAllEnvs();
   });
 
   it('lists four services directly and asks Worker for only an eligible company binding', async () => {
@@ -121,6 +132,179 @@ describe('MCP service HTTP resources', () => {
       (await (await getMcpServices(request)).json()).services,
     ).toHaveLength(5);
     expect(requestMcpServicesWorker).toHaveBeenCalledOnce();
+  });
+
+  it('publishes an empty private directory and blocks connect when hosted MCP is unconfigured', async () => {
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_PORTAL_MODE', 'single');
+    vi.stubEnv('ALLRICE_PUBLIC_URL', origin);
+    vi.stubEnv('ALLRICE_ADMIN_PUBLIC_URL', origin);
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,composio,github');
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+    vi.stubEnv('ALLRICE_COMPOSIO_API_KEY', ' ');
+    vi.stubEnv('ALLRICE_COMPOSIO_ENTITY_SECRET', 'fixture-entity');
+    vi.stubEnv('ALLRICE_COMPOSIO_AUTH_CONFIG_GITHUB', 'ac_github');
+    const url = origin + '/api/v1/me/mcp-services';
+    const request = new Request(url, {
+      headers: { host: new URL(origin).host },
+    });
+    const reply = await getMcpServices(request);
+    expect(reply.status).toBe(200);
+    expect(reply.headers.get('cache-control')).toBe('private, no-store');
+    expect(await reply.json()).toEqual({ services: [] });
+    expect(mocks.directory).not.toHaveBeenCalled();
+    expect(mocks.directoryForPublication).not.toHaveBeenCalled();
+
+    const connect = await connectMcpService(
+      new Request(url + '/github/connect', {
+        method: 'POST',
+        headers: { origin, host: new URL(origin).host },
+      }),
+      { params: Promise.resolve({ app: 'github' }) },
+    );
+    expect(connect.status).toBe(403);
+    expect(await connect.json()).toEqual({
+      code: 'MCP_PROVIDER_NOT_CONFIGURED',
+    });
+    expect(requestMcpServicesWorker).not.toHaveBeenCalled();
+  });
+
+  it('honors an explicit QA shutdown even with inherited hosted credentials', async () => {
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
+    vi.stubEnv('ALLRICE_COMPOSIO_API_KEY', 'fixture-api-key');
+    vi.stubEnv('ALLRICE_COMPOSIO_ENTITY_SECRET', 'fixture-entity');
+    vi.stubEnv('ALLRICE_COMPOSIO_AUTH_CONFIG_GITHUB', 'ac_github');
+    const url = origin + '/api/v1/me/mcp-services';
+    const directory = await getMcpServices(new Request(url));
+    expect(directory.status).toBe(200);
+    expect(await directory.json()).toEqual({ services: [] });
+    const route = { params: Promise.resolve({ app: 'github' }) };
+    const connect = await connectMcpService(
+      new Request(url + '/github/connect', {
+        method: 'POST',
+        headers: { origin },
+      }),
+      route,
+    );
+    expect(connect.status).toBe(403);
+    expect(await connect.json()).toEqual({
+      code: 'MCP_PROVIDER_NOT_CONFIGURED',
+    });
+    const matrix = await putMcpEmployees(
+      new Request(url + '/github/employees', {
+        method: 'PUT',
+        headers: { origin, 'content-type': 'application/json' },
+        body: JSON.stringify({ scope: 'all', enabled: true }),
+      }),
+      route,
+    );
+    expect(matrix.status).toBe(403);
+    expect(await matrix.json()).toEqual({
+      code: 'MCP_PROVIDER_NOT_CONFIGURED',
+    });
+    expect(mocks.directory).not.toHaveBeenCalled();
+    expect(mocks.directoryForPublication).not.toHaveBeenCalled();
+    expect(mocks.employees).not.toHaveBeenCalled();
+    expect(requestMcpServicesWorker).not.toHaveBeenCalled();
+  });
+
+  it('lists only installed and configured apps, with Feishu restricted to authorized companies', async () => {
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'cloud');
+    vi.stubEnv('ALLRICE_PORTAL_MODE', 'single');
+    vi.stubEnv('ALLRICE_PUBLIC_URL', origin);
+    vi.stubEnv('ALLRICE_ADMIN_PUBLIC_URL', origin);
+    vi.stubEnv(
+      'ALLRICE_INSTALLATION_CAPABILITIES',
+      'cloudMcp,composio,github,feishu',
+    );
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+    vi.stubEnv('ALLRICE_COMPOSIO_API_KEY', 'fixture-api-key');
+    vi.stubEnv('ALLRICE_COMPOSIO_ENTITY_SECRET', 'fixture-entity');
+    vi.stubEnv('ALLRICE_COMPOSIO_AUTH_CONFIG_GITHUB', 'ac_github');
+    vi.stubEnv('ALLRICE_COMPOSIO_AUTH_CONFIG_LINEAR', 'ac_linear');
+    vi.stubEnv('ALLRICE_COMPOSIO_AUTH_CONFIG_NOTION', ' ');
+    vi.stubEnv('ALLRICE_COMPOSIO_AUTH_CONFIG_GMAIL', undefined);
+    vi.stubEnv('ALLRICE_MCP_CREDENTIALS_KEY', 'a'.repeat(64));
+    const request = new Request(origin + '/api/v1/me/mcp-services', {
+      headers: { host: new URL(origin).host },
+    });
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
+    const unavailable = await getMcpServices(request);
+    expect(unavailable.status).toBe(200);
+    expect(await unavailable.json()).toEqual({ services: [] });
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+
+    const noFeishu = { probeFeishu: false, connections: [] };
+    mocks.directory.mockResolvedValue(noFeishu);
+    mocks.directoryForPublication.mockResolvedValue(noFeishu);
+    const { services: hosted } = await (await getMcpServices(request)).json();
+    expect(hosted.map(({ appKey }: { appKey: string }) => appKey)).toEqual([
+      'github',
+    ]);
+    expect(requestMcpServicesWorker).not.toHaveBeenCalled();
+
+    const withFeishu = { probeFeishu: true, connections: [] };
+    mocks.directory.mockResolvedValue(withFeishu);
+    mocks.directoryForPublication.mockResolvedValue(withFeishu);
+    vi.mocked(requestMcpServicesWorker).mockResolvedValue({
+      binding: { appId: 'test-app', revision: 0 },
+    });
+    const { services } = await (await getMcpServices(request)).json();
+    expect(services.map(({ appKey }: { appKey: string }) => appKey)).toEqual([
+      'feishu',
+      'github',
+    ]);
+    expect(requestMcpServicesWorker).toHaveBeenCalledOnce();
+  });
+
+  it('reports a live dispatch conflict, keeps hidden receipts hidden and accepts an already checked receipt', async () => {
+    const post = () =>
+      acknowledgeMcpServiceReceipt(
+        new Request(
+          origin + '/api/v1/me/mcp-services/feishu/receipts/' + receiptId,
+          {
+            method: 'POST',
+            headers: { origin, 'content-type': 'application/json' },
+            body: JSON.stringify({ checkedProvider: true }),
+          },
+        ),
+        receiptRoute,
+      );
+    const row = {
+      id: receiptId,
+      tool: 'mcp__feishu__send_message',
+      provider_reference: null,
+    };
+    mocks.readReceipt.mockResolvedValueOnce({
+      ...row,
+      outcome: 'dispatching',
+      acknowledged_at: null,
+    });
+    const busy = await post();
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toEqual({ code: 'MCP_RECEIPT_NOT_READY' });
+
+    mocks.readReceipt.mockResolvedValueOnce(null);
+    const hidden = await post();
+    expect(hidden.status).toBe(200);
+    expect(await hidden.json()).toEqual({ receipt: null });
+
+    mocks.readReceipt.mockResolvedValue({
+      ...row,
+      outcome: 'user_checked',
+      acknowledged_at: new Date(),
+    });
+    for (const response of [await post(), await post()]) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        receipt: {
+          id: receiptId,
+          tool: row.tool,
+          outcome: 'user_checked',
+          providerReference: null,
+        },
+      });
+    }
   });
 
   it('rejects cross-origin and wrong-login writes before touching employee exclusions', async () => {

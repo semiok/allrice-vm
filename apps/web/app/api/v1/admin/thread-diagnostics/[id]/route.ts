@@ -74,7 +74,7 @@ export async function GET(
       return login;
     });
     const id = ThreadDiagnosticId.parse((await route.params).id);
-    const token = (await cookies()).get(sessionCookieName)?.value;
+    const token = (await cookies()).get(sessionCookieName())?.value;
     if (!token) throw new DataAccessError('authentication_required');
     const response = await requestWorkerTrajectory(id, token, signal);
     if (!response) return unavailableThreadDiagnostics();

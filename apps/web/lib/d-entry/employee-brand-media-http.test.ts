@@ -64,7 +64,7 @@ vi.mock('@allrice/database', async (original) => ({
 }));
 vi.mock('../identity/session', () => ({
   getRequestContext: ports.context,
-  sessionCookieName: 'allrice_session',
+  sessionCookieName: () => 'allrice_session',
 }));
 
 const selection = {

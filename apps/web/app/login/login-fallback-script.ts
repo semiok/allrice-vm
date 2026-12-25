@@ -6,6 +6,7 @@ export const LOGIN_FALLBACK_TIMEOUT_MS = 2500;
 
 export interface LoginFallbackEntryConfig {
   employee: boolean;
+  adminView?: boolean;
   employeeHost: string;
   adminHost: string;
 }

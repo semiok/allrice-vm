@@ -1,3 +1,4 @@
+import { readNativeScheduleObservations } from '../../native-schedule-observation.js';
 import { isFixedSessionSchedule } from '../../d-entry/schedule-snapshot.js';
 import {
   accountNativeDraftCatalogSchema,
@@ -401,8 +402,28 @@ export function createAccountHostInbox(
           pendingApprovals: 0,
         };
       },
-      async assertScheduledReady(signal) {
-        await owner.readScheduleCatalog(current, signal);
+      async assertScheduledReady(signal, expected) {
+        const catalog = await owner.readScheduleCatalog(current, signal);
+        if (!expected) return;
+        const observed = await readNativeScheduleObservations(
+          { catalog: async () => catalog },
+          signal,
+        );
+        const active = new Map(
+          observed.items.map((item) => [String(item.id), item]),
+        );
+        const delivered = new Map(
+          catalog.map((item) => [String(item.id), item.lastDelivery]),
+        );
+        for (const item of expected) {
+          if (active.get(item.id)?.fingerprint === item.fingerprint) continue;
+          const receipt = delivered.get(item.id);
+          if (
+            receipt?.targetSessionId !== item.sessionId ||
+            receipt.scheduledAt !== item.scheduledAt
+          )
+            throw unavailable();
+        }
       },
       scheduleRetirement: {
         async active(signal) {

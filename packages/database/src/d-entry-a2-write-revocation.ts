@@ -9,6 +9,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 
@@ -169,7 +170,7 @@ async function currentWriteTarget(
     and (f.retry_until > clock_timestamp() or exists (
       select 1 from allrice_d_entry_a2_write_operations w
       where w.organization_id=f.organization_id
-        and w.finished_at is null and w.registration_seq <= f.cutoff
+        and ${activeDEntryA2Write(tx, 'w')} and w.registration_seq <= f.cutoff
         and (
           (f.scope_kind='instance' and w.workspace_id=f.workspace_id
             and w.employee_instance_id=f.subject_id)
@@ -241,14 +242,13 @@ function hostScope(
   return tx`${physicalScope(tx, host)} and generation=${host.generation} and job_id=${jobId}`;
 }
 
-/** Missing completion evidence is work. An account Host restart on the same
- * physical VM does not make its predecessor's registered writes disappear. */
+/** A Host restart on the same physical VM retains the predecessor's active writes. */
 export async function hasUnfinishedDEntryA2Writes(
   binding: DEntryAccountVm,
   sql: ReturnType<typeof getDatabase> | TransactionSql = getDatabase(),
 ): Promise<boolean> {
-  const [open] = await sql`select 1 from allrice_d_entry_a2_write_operations
-    where ${physicalScope(sql, binding)} and finished_at is null limit 1`;
+  const [open] = await sql`select 1 from allrice_d_entry_a2_write_operations w
+    where ${physicalScope(sql, binding)} and ${activeDEntryA2Write(sql, 'w')} limit 1`;
   return Boolean(open);
 }
 
@@ -268,7 +268,7 @@ export async function hasUnfinishedDEntryTaskWrites(
   const [pending] = await tx`select 1 from allrice_d_entry_a2_write_operations w
     where w.organization_id=${host.organizationId} and w.person_id=${host.personId}
       and w.vm_id=${host.vmId} and w.workspace_id=${root.workspaceId}
-      and w.employee_instance_id=${root.employeeInstanceId} and w.finished_at is null
+      and w.employee_instance_id=${root.employeeInstanceId} and ${activeDEntryA2Write(tx, 'w')}
       and (w.native_session_id=${root.nativeSessionId} or exists (
         select 1 from allrice_d_entry_employee_sessions s
         where s.vm_id=w.vm_id and s.native_session_id=w.native_session_id and s.thread_id=${root.threadId}
@@ -507,8 +507,8 @@ async function openWriteCutoff(
         : tx`person_id=${scope.personId}
             and (${scope.workspaceId}::uuid is null or workspace_id=${scope.workspaceId})`;
   const [open] = await tx<{ cutoff: string | null }[]>`
-    select max(registration_seq) as cutoff from allrice_d_entry_a2_write_operations
-    where organization_id=${scope.organizationId} and finished_at is null and ${matches}`;
+    select max(registration_seq) as cutoff from allrice_d_entry_a2_write_operations w
+    where organization_id=${scope.organizationId} and ${activeDEntryA2Write(tx, 'w')} and ${matches}`;
   return open?.cutoff ?? null;
 }
 

@@ -22,7 +22,10 @@ import { handleMcpServicesHttpPublication } from '../../server/mcp-services-publ
 
 const store = vi.hoisted(() => ({ token: '' }));
 vi.mock('next/headers', () => ({
-  cookies: async () => ({ get: () => ({ value: store.token }) }),
+  cookies: async () => ({
+    get: (name: string) =>
+      name === 'fixture_session' ? { value: store.token } : undefined,
+  }),
 }));
 vi.mock('../../lib/identity/session', () => ({
   getRequestContext: (
@@ -37,7 +40,7 @@ vi.mock('../../lib/identity/session', () => ({
       undefined,
       db,
     ),
-  sessionCookieName: 'fixture_session',
+  sessionCookieName: () => 'fixture_session',
 }));
 const suite =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1' &&

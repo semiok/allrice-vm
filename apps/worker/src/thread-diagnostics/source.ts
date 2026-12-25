@@ -19,7 +19,7 @@ import {
 } from '@deepseek-ai/dsh-session';
 import {
   PersonVmError,
-  type PersonDisk,
+  type PersonVmDiskMaintenancePort,
   type PostgresPersonVmStore,
 } from '@allrice/person-vm';
 import {
@@ -37,17 +37,10 @@ import {
 } from '../native-web/account-capabilities/thread-diagnostics/journal.js';
 import type { ThreadTrajectorySourcePort } from './http.js';
 
-/** The Ops-PR1 maintenance port supplies this exact signature on disk owners. */
-export interface ThreadTrajectoryDiskReader {
-  inspectWorkDiskObject(
-    disk: PersonDisk,
-    input: {
-      journalPath: readonly string[];
-      assertStopped: () => Promise<void>;
-      signal: AbortSignal;
-    },
-  ): Promise<Buffer>;
-}
+type ThreadTrajectoryDiskReader = Pick<
+  PersonVmDiskMaintenancePort,
+  'inspectWorkDiskObject'
+>;
 
 type ReadHot = (
   pin: ThreadJournalPin,

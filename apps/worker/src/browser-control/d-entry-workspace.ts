@@ -17,10 +17,12 @@ import {
   recordDEntryBrowserObservation,
   requestDEntryBrowserClose,
   requestRuntimeActionApproval,
+  stageDEntryNativeData,
   type createDEntryBrowserAction,
   type createDEntryBrowserRun,
   type DEntryDataAction,
   type getDatabase,
+  type readDEntrySidebarBrowser,
 } from '@allrice/database';
 import {
   startBrowserControlDriver,
@@ -69,25 +71,35 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function screenshotPublisher(
+async function stageScreenshot(
   authority: DEntryDataAction,
   storage: StoragePort,
   screenshot: Buffer,
+  db: DB,
 ) {
+  const content = {
+    bytes: screenshot,
+    fileName: 'browser-screenshot.png',
+    format: 'png' as const,
+    mediaType: 'image/png',
+  };
+  await stageDEntryNativeData(
+    authority,
+    'browser.workspace',
+    storage,
+    [{ part: 'screenshot', content }],
+    db,
+  );
   return async (tx: Parameters<typeof publishDEntryNativeData>[0]) => {
     const artifact = await publishDEntryNativeData(
       tx,
       authority,
       'browser.workspace',
       storage,
-      async () => ({
-        bytes: screenshot,
-        fileName: 'browser-screenshot.png',
-        format: 'png',
-        mediaType: 'image/png',
-      }),
+      async () => content,
       undefined,
       'screenshot',
+      true,
     );
     return artifact.object.id;
   };
@@ -285,22 +297,24 @@ export function openDEntryBrowserWorkspace(
           }
         } else {
           const frame = await driver.observe(fence);
+          const publish = await stageScreenshot(
+            {
+              runId: op.snapshot.binding.task.runId,
+              requestId: op.ctx.requestId,
+              claim: op.claim,
+              arguments: op.arguments,
+              signal: lifetime,
+            },
+            storage,
+            frame.screenshot,
+            db,
+          );
           observation = await recordDEntryBrowserObservation(
             op,
             leaseToken,
             frame.observation,
             db,
-            screenshotPublisher(
-              {
-                runId: op.snapshot.binding.task.runId,
-                requestId: op.ctx.requestId,
-                claim: op.claim,
-                arguments: op.arguments,
-                signal: lifetime,
-              },
-              storage,
-              frame.screenshot,
-            ),
+            publish,
           );
         }
         lifetime.throwIfAborted();
@@ -467,6 +481,10 @@ export async function actDEntryBrowserWorkspace(
     } catch (error) {
       observation = null;
       screenshot = undefined;
+      const needsObservation =
+        !live &&
+        error instanceof Error &&
+        error.message === 'BROWSER_OBSERVATION_STALE';
       if (
         live &&
         live.canView(op.command.fence) &&
@@ -482,8 +500,26 @@ export async function actDEntryBrowserWorkspace(
         });
         loginWaitSince = performance.now();
         await live.pauseForLogin();
-      } else if (!live || live.canView(op.command.fence)) {
+      } else if (
+        !needsObservation &&
+        (!live || live.canView(op.command.fence))
+      ) {
         controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
+      }
+    }
+    let publish: Awaited<ReturnType<typeof stageScreenshot>> | undefined;
+    if (screenshot) {
+      try {
+        publish = await stageScreenshot(
+          { ...authority, signal },
+          storage,
+          screenshot,
+          db,
+        );
+      } catch {
+        // The browser already executed the action. Settle its stopped receipt
+        // and usage even when the screenshot could not be staged.
+        observation = null;
       }
     }
     committing = true;
@@ -492,9 +528,7 @@ export async function actDEntryBrowserWorkspace(
       leaseToken,
       observation,
       db,
-      screenshot
-        ? screenshotPublisher({ ...authority, signal }, storage, screenshot)
-        : undefined,
+      publish,
     );
     await stopRenewal();
     stopRenewal = undefined;
@@ -551,21 +585,25 @@ export async function actDEntryBrowserWorkspace(
 export function currentSidebarBrowserOwner(
   identity: DEntryIdentity,
   loginSessionId: string,
-  id: string,
+  authorized: NonNullable<Awaited<ReturnType<typeof readDEntrySidebarBrowser>>>,
 ) {
-  const owner = owned.get(id)?.live;
+  const owner = owned.get(authorized.view.id)?.live;
   const claim = owner?.opening.claim;
   if (
     !owner ||
     owner.signal.aborted ||
     !claim ||
+    owner.opening.snapshot.binding.policy?.snapshotId !==
+      authorized.opening.claimId ||
+    claim.session.vmId !== authorized.opening.vmId ||
+    claim.session.nativeSessionId !== authorized.opening.nativeSessionId ||
+    claim.session.preset.agentPreset !== authorized.opening.presetId ||
     claim.loginSessionId !== loginSessionId ||
     identity.personId !== claim.session.personId ||
     identity.organizationId !== claim.session.organizationId ||
     identity.workspaceId !== claim.session.workspaceId ||
     identity.threadId !== claim.session.threadId ||
     identity.employeeInstanceId !== claim.session.employeeInstanceId ||
-    identity.employeeRevision !== claim.session.preset.employeeRevision ||
     identity.employeeVersionId !== claim.session.preset.employeeVersionId ||
     claim.session.parentNativeSessionId !== null
   )

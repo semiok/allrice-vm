@@ -118,8 +118,26 @@
   color: var(--dsw-alias-label-primary);
 }
 
+.bannerCopy {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0 var(--ar-space-2);
+}
+
+.banner[data-login] .bannerCopy {
+  flex: 1 1 auto;
+  min-width: 0;
+  flex-direction: column;
+}
+
 .banner > button {
   margin-inline-start: auto;
+}
+
+@media (max-width: 767px) {
+  .banner[data-login] > button {
+    flex-basis: 100%;
+  }
 }
 
 .stage {

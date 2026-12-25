@@ -1,13 +1,24 @@
+import {
+  deploymentProfile,
+  installationAllows,
+  portalOrigins,
+  productionPortalConfiguration,
+} from '@allrice/contracts/deployment';
 import type postgres from 'postgres';
 import {
   GithubMcpSettingsSchema,
+  GITHUB_MCP_CALLBACK_PATH,
   UpdateGithubMcpSettingsSchema,
   McpError,
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { requirePlatformAdmin } from './platform-authority.ts';
+import {
+  requireCurrentPlatformAdmin,
+  requirePlatformAdmin,
+} from './platform-authority.ts';
 import { encryptionKey, seal, unseal } from './mcp-credentials.ts';
+import { mcpDeploymentConfigured } from './mcp-installation.ts';
 
 type Sql = ReturnType<typeof postgres> | postgres.TransactionSql;
 type Stored = {
@@ -16,6 +27,8 @@ type Stored = {
   callbackUrl: string;
   secret: unknown;
 };
+const githubDeploymentConfigured = () =>
+  mcpDeploymentConfigured() && installationAllows('github');
 const settingsKey = 'platform-mcp-oauth:github';
 const associated = (revision: number) =>
   Buffer.from(`${settingsKey}:${revision}`);
@@ -29,7 +42,26 @@ async function read(sql: Sql): Promise<Stored | null> {
 }
 /** Public readiness contains no client credentials; only read after workspace authorization. */
 export async function githubMcpOAuthReady(sql: Sql = getDatabase()) {
-  return !!(await read(sql))?.secret;
+  if (!githubDeploymentConfigured()) return false;
+  const installed = await read(sql);
+  return !!installed?.secret && approvedGithubCallback(installed.callbackUrl);
+}
+function configuredGithubCallback() {
+  if (deploymentProfile() === 'dev') return undefined;
+  return (
+    portalOrigins(productionPortalConfiguration()).employeeOrigin +
+    GITHUB_MCP_CALLBACK_PATH
+  );
+}
+function approvedGithubCallback(value: string) {
+  const configured = configuredGithubCallback();
+  if (!configured) return true;
+  const parsed = URL.parse(value);
+  return (
+    !!process.env.ALLRICE_MCP_CREDENTIAL_KEY &&
+    !!parsed &&
+    parsed.href === configured
+  );
 }
 export async function getGithubMcpSettings(
   context: RequestContext,
@@ -40,9 +72,12 @@ export async function getGithubMcpSettings(
   return GithubMcpSettingsSchema.parse({
     revision: data?.revision ?? 0,
     clientId: data?.clientId ?? '',
-    callbackUrl: data?.callbackUrl ?? '',
+    callbackUrl: configuredGithubCallback() ?? data?.callbackUrl ?? '',
     secretConfigured: !!data?.secret,
-    ready: !!data?.secret,
+    ready:
+      githubDeploymentConfigured() &&
+      !!data?.secret &&
+      approvedGithubCallback(data.callbackUrl),
   });
 }
 export class McpSettingsConflict extends Error {}
@@ -55,9 +90,15 @@ export async function updateGithubMcpSettings(
   } = {},
 ) {
   const value = UpdateGithubMcpSettingsSchema.parse(input);
+  if (
+    !githubDeploymentConfigured() ||
+    !approvedGithubCallback(value.callbackUrl)
+  )
+    throw new McpError('MCP_DENIED');
+
   const db = options.database ?? getDatabase();
   await db.begin(async (tx) => {
-    const actor = await requirePlatformAdmin(context, tx);
+    const actor = await requireCurrentPlatformAdmin(context, tx);
     await tx`select pg_advisory_xact_lock(hashtext(${settingsKey}))`;
     const previous = await read(tx);
     if ((previous?.revision ?? 0) !== value.expectedRevision)
@@ -92,8 +133,11 @@ export async function readGithubMcpOAuthClient(
   sql: Sql,
   credentialKey: Buffer,
 ) {
+  if (!githubDeploymentConfigured())
+    throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   const data = await read(sql);
-  if (!data) throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
+  if (!data || !approvedGithubCallback(data.callbackUrl))
+    throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   return {
     callbackUrl: data.callbackUrl,
     clientInformation: {

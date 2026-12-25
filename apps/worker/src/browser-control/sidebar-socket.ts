@@ -200,7 +200,7 @@ export function createSidebarBrowserWorkerSocket() {
         const owner = currentSidebarBrowserOwner(
           identity,
           context.sessionId,
-          target.id,
+          authorized,
         );
         const watched = await subscribeDEntryScopedChanges(
           identity,

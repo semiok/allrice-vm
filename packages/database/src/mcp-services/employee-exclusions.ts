@@ -121,7 +121,7 @@ export async function readMcpServiceEmployees(
     (PublicConnection & EmployeeRow & { feishu_allowed: boolean })[]
   >`
     select c.status, c.external_account_label, c.oauth_app_id, c.oauth_app_revision,
-      c.refresh_unconfirmed, c.connection_generation,
+      c.refresh_unconfirmed, c.connection_generation, c.feishu_tool_grants,
       c.refresh_lease_until > clock_timestamp() as refresh_lease_live, employees.*,
       case when f.provider is null then ${feishu?.revision ?? -1}=0
           and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'
@@ -177,7 +177,7 @@ export async function setMcpServiceEmployees(
       await lockFeishuApp(tx, scope.organizationId, feishu);
     const [connection] = await tx<PublicConnection[]>`
       select status, external_account_label, oauth_app_id, oauth_app_revision,
-        refresh_unconfirmed, connection_generation,
+        refresh_unconfirmed, connection_generation, feishu_tool_grants,
         refresh_lease_until > clock_timestamp() as refresh_lease_live
       from allrice_user_mcp_connections where ${appFilter(tx, scope)} for update`;
     if (connectionStatus(connection ?? null, appKey, feishu) !== 'active')

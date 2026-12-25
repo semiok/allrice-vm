@@ -13,12 +13,17 @@ export {
   type McpOAuthProvider,
 } from './common.ts';
 export {
+  configuredMcpServiceApps,
+  mcpServicesDeploymentConfiguration,
+} from './deployment.ts';
+export {
   bplabsFeishuOrganizationId,
   readOrganizationFeishuSettings,
   isBplabsFeishuOrganization,
   type OrganizationFeishuSettings,
 } from './organization-apps.ts';
 export {
+  connectionStatus,
   readMcpServiceDirectory,
   readMcpServiceDirectoryForPublication,
   projectMcpServiceDirectory,

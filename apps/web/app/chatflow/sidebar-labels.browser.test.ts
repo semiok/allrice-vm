@@ -190,10 +190,24 @@ suite('sidebar, create-employee dialog and workbench badge labels', () => {
           ).toBe(0);
           const label = tree(page).getByText('3 个工作', { exact: true });
           await readable('saved work count', label);
-          await readable(
-            'empty employee hint',
-            tree(page).getByText('点卡片上的加号开始', { exact: true }),
-          );
+          const empty = tree(page).getByRole('region', {
+            name: '文案助理',
+            exact: true,
+          });
+          const employee = empty.getByRole('treeitem', { name: '文案助理' });
+          await employee.click();
+          expect(await employee.getAttribute('aria-expanded')).toBeNull();
+          expect(await empty.getByRole('group').count()).toBe(0);
+          expect(
+            await tree(page)
+              .getByText('点卡片上的加号开始', { exact: true })
+              .count(),
+          ).toBe(0);
+          expect(
+            await empty
+              .getByRole('button', { name: '和 文案助理 开新会话' })
+              .isVisible(),
+          ).toBe(true);
           const files = page.getByRole('button', {
             name: '交付成果，1 项新增',
           });

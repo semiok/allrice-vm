@@ -86,6 +86,12 @@ describe('official generator inputs and same-release artifact closure', () => {
           '@allrice/contracts': [
             join(scratch, 'packages/contracts/src/index.ts'),
           ],
+          '@allrice/contracts/deployment': [
+            join(scratch, 'packages/contracts/src/deployment.ts'),
+          ],
+          '@allrice/contracts/portal-hosts': [
+            join(scratch, 'packages/contracts/src/portal-hosts.ts'),
+          ],
           '@allrice/contracts/native-runtime': [
             join(scratch, 'packages/contracts/src/native-runtime.ts'),
           ],

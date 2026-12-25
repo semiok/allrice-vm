@@ -1,7 +1,11 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { loadEnvFile } from 'node:process';
 
-import { UsernameSchema } from '@allrice/contracts';
+import { EmailSchema, UsernameSchema } from '@allrice/contracts';
+import {
+  deploymentProfile,
+  platformAdminEmails,
+} from '@allrice/contracts/deployment';
 
 import { closeDatabase } from './core/client.ts';
 import { ensureBootstrapPortalPrincipal, IdentityError } from './identity.ts';
@@ -13,7 +17,7 @@ import { isPlatformAdmin } from './platform-authority.ts';
 
 // Like `pnpm dev`, read the repository .env; variables already set win.
 const envFile = new URL('../../../.env', import.meta.url);
-if (existsSync(envFile)) loadEnvFile(envFile);
+if (deploymentProfile() === 'dev' && existsSync(envFile)) loadEnvFile(envFile);
 
 const required = (name: string) => {
   const value = process.env[name];
@@ -32,12 +36,26 @@ try {
     required('ALLRICE_BOOTSTRAP_ADMIN_USERNAME'),
   );
   checkUsername(username);
+  const email = EmailSchema.parse(required('ALLRICE_BOOTSTRAP_ADMIN_EMAIL'));
+  const production = deploymentProfile() !== 'dev';
+  if (production && (!platformAdminEmails().has(email) || !passwordFile))
+    throw Error(
+      'Explicit installed administrator and password file are required.',
+    );
   const principal = await ensureBootstrapPortalPrincipal({
-    organizationSlug: required('ALLRICE_BOOTSTRAP_ORG_SLUG'),
-    organizationName: required('ALLRICE_BOOTSTRAP_ORG_NAME'),
-    workspaceSlug: process.env.ALLRICE_BOOTSTRAP_WORKSPACE_SLUG || 'default',
-    workspaceName: process.env.ALLRICE_BOOTSTRAP_WORKSPACE_NAME || 'Default',
-    email: required('ALLRICE_BOOTSTRAP_ADMIN_EMAIL'),
+    organizationSlug: production
+      ? 'allrice-platform'
+      : required('ALLRICE_BOOTSTRAP_ORG_SLUG'),
+    organizationName: production
+      ? 'AllRice Platform'
+      : required('ALLRICE_BOOTSTRAP_ORG_NAME'),
+    workspaceSlug: production
+      ? 'control-plane'
+      : process.env.ALLRICE_BOOTSTRAP_WORKSPACE_SLUG || 'default',
+    workspaceName: production
+      ? 'Platform Control Plane'
+      : process.env.ALLRICE_BOOTSTRAP_WORKSPACE_NAME || 'Default',
+    email,
     displayName: process.env.ALLRICE_BOOTSTRAP_ADMIN_NAME || 'Administrator',
     role: 'member',
     login: {

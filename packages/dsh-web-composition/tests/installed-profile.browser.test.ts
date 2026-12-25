@@ -460,19 +460,16 @@ suite('installed AllRice native Web composition', () => {
             await capture(`running-${width}-${mode}-${employee}`);
           }
         }
+      const avatar = page.locator('[data-allrice-chat-avatar] svg');
+      expect(await running.isVisible()).toBe(true);
+      expect(await avatar.count()).toBe(0);
       await writeFile(join(host.root, 'fixture-plugin', 'finish-turn'), '');
       const reply = page.getByText('R2 浏览器收到原生回合结果。', {
         exact: true,
       });
       await reply.waitFor();
-      const avatar = page
-        .locator(
-          '[data-allrice-chat-avatar] svg[data-employee-avatar="orange"]',
-        )
-        .last();
-      await avatar.waitFor();
-      expect((await avatar.boundingBox())?.width).toBe(24);
       await running.waitFor({ state: 'hidden' });
+      expect(await avatar.count()).toBe(0);
 
       const activity = page
         .getByRole('button', { name: /\d+ 轮 \d+ 步.*tok\/s/ })

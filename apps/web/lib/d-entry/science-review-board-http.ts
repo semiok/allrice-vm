@@ -716,7 +716,7 @@ export function createScienceReviewBoardHandlers(
         if (!sameOriginBrowserWrite(request))
           throw new DataAccessError('authorization_denied');
         const context = await getRequestContext(request);
-        const token = (await cookies()).get(sessionCookieName)?.value;
+        const token = (await cookies()).get(sessionCookieName())?.value;
         if (!token || !context?.sessionId || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
         assertExpectedLoginAndOrgHeaders(request, context);

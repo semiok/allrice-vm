@@ -15,6 +15,29 @@ from tempfile import gettempdir
 from uuid import UUID
 
 
+def verify_worker_peer(channel, pid):
+    if sys.platform == 'darwin':
+        observed, = struct.unpack('=i', channel.getsockopt(0, 2, 4))
+        if observed == pid:
+            return
+    elif sys.platform == 'linux':
+        before = linux_process_start(pid)
+        peer_pid, uid, _gid = struct.unpack(
+            '=iII', channel.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, 12),
+        )
+        if peer_pid == pid and uid == os.getuid() and linux_process_start(pid) == before:
+            return
+    raise OSError('local socket peer does not match the Worker PID')
+
+
+def linux_process_start(pid):
+    text = Path(f'/proc/{pid}/stat').read_text()
+    fields = text.rsplit(') ', 1)[-1].split()
+    if len(fields) <= 19 or fields[0] in ('X', 'Z') or not fields[19].isdigit():
+        raise OSError('Worker process identity unconfirmed')
+    return fields[19]
+
+
 class LocalConnection(http.client.HTTPConnection):
     def __init__(self, path, timeout, pid):
         super().__init__('localhost', timeout=timeout)
@@ -26,23 +49,27 @@ class LocalConnection(http.client.HTTPConnection):
         channel.settimeout(self.timeout)
         try:
             channel.connect(self.path)
-            # Darwin SOL_LOCAL/LOCAL_PEERPID. Never send the administrator
-            # session token to a socket owned by another process.
-            if self.pid is not None and (
-                sys.platform != 'darwin'
-                or struct.unpack('=i', channel.getsockopt(0, 2, 4))[0] != self.pid
-            ):
-                raise OSError('local socket peer does not match the Worker PID')
+            if self.pid is not None:
+                verify_worker_peer(channel, self.pid)
         except OSError:
             channel.close()
             raise
         self.sock = channel
 
 
-def verify_receipt(payload, boot_id):
+def verify_receipt(payload, boot_id, allow_wake=False):
+    allowed = {'bootId', 'stopped', 'expiresAt'}
+    if allow_wake and isinstance(payload, dict) and 'wake' in payload:
+        wake = payload['wake']
+        if (not isinstance(wake, dict) or set(wake) != {'count', 'digest'}
+                or type(wake['count']) is not int or wake['count'] < 0
+                or not isinstance(wake['digest'], str)
+                or not re.fullmatch(r'sha256:[a-f0-9]{64}', wake['digest'])):
+            raise ValueError('Worker wake handoff invalid')
+        allowed.add('wake')
     if (
         not isinstance(payload, dict)
-        or set(payload) != {'bootId', 'stopped', 'expiresAt'}
+        or set(payload) != allowed
         or payload['bootId'] != str(boot_id)
         or type(payload['stopped']) is not int
         or payload['stopped'] < 0
@@ -100,6 +127,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--socket', type=Path)
     parser.add_argument('--verify-receipt', action='store_true')
+    parser.add_argument('--allow-wake', action='store_true')
     parser.add_argument('--pid', type=int)
     parser.add_argument('--claim-expiry')
     parser.add_argument('--boot-id', required=True, type=UUID)
@@ -113,7 +141,7 @@ def main():
         parser.error('claiming shutdown requires a Worker PID')
     try:
         if options.verify_receipt:
-            verify_receipt(json.loads(sys.stdin.read(4097)), options.boot_id)
+            verify_receipt(json.loads(sys.stdin.read(4097)), options.boot_id, options.allow_wake)
             return 0
         path = worker_socket(options.pid, options.socket)
         token = sys.stdin.readline(4097).rstrip('\r\n')
@@ -160,7 +188,7 @@ def main():
             payload = json.loads(body)
         finally:
             connection.close()
-        verify_receipt(payload, options.boot_id)
+        verify_receipt(payload, options.boot_id, options.allow_wake)
         print(json.dumps(payload))
     except (OSError, ValueError, http.client.HTTPException) as error:
         print('person-vm-drain: ' + str(error), file=sys.stderr)

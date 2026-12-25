@@ -13,6 +13,7 @@ import {
   chromium,
   type Browser,
   type BrowserContext,
+  type Frame,
   type Page,
   type Request,
   type Route,
@@ -393,19 +394,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               await route.fallback().catch(() => {});
             });
           await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+            // Only the reloaded document participates in the restore test.
+            const restoringConnection = recovering;
             const upstream = socket.connectToServer();
             const blocked = new Set<string>();
             socket.onMessage((data) => {
               const frame = typeof data === 'string' ? JSON.parse(data) : {};
               const { streamId } = frame;
               if (
-                recovering &&
+                restoringConnection &&
                 frame.type === 'cancel' &&
                 blocked.has(streamId)
               )
                 historyCancels.add(streamId);
               if (
-                recovering &&
+                restoringConnection &&
                 frame.type === 'open' &&
                 frame.endpoint === 'session/follow' &&
                 frame.payload.args.request.address.sessionId ===
@@ -860,8 +863,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 root.threadId,
               ]),
             );
-            recovering = true;
-            await page.reload({ waitUntil: 'commit' });
+            const onReload = (frame: Frame) => {
+              if (frame === page.mainFrame()) recovering = true;
+            };
+            page.on('framenavigated', onReload);
+            try {
+              await page.reload({ waitUntil: 'commit' });
+            } finally {
+              page.off('framenavigated', onReload);
+            }
             await page.waitForFunction(() => window.__f0Document?.restoring());
           }
         }
@@ -2487,11 +2497,12 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       30_000,
     );
 
-    it('dispatches creation immediately and delays the workspace-start scene without cancelling the request', async () => {
+    it('keeps the warm workbench in place during a slow new-session request', async () => {
       const { page, first, interceptSelect, defaultSelect, blankRoots } =
         await open();
       const began = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
+      const settled = Promise.withResolvers<void>();
       const plus = page.getByRole('button', {
         name: '和 ' + name.b + ' 开新会话',
       });
@@ -2503,18 +2514,24 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       try {
         interceptSelect(async (route) => {
           const body = route.request().postDataJSON();
-          if (body.operationId) {
-            request = route.request();
-            began.resolve();
+          if (!body.operationId) {
+            if (body.draft) readback = body;
+            return defaultSelect(route);
+          }
+          request = route.request();
+          began.resolve();
+          try {
             await release.promise;
-          } else if (body.draft) readback = body;
-          await defaultSelect(route);
+            await defaultSelect(route);
+          } finally {
+            settled.resolve();
+          }
         });
         await page.clock.install();
         await page.clock.pauseAt(new Date(Date.now() + 1000));
         await plus.evaluate((button: HTMLButtonElement) => button.click());
         await waitForAccountFixture(
-          'new session request before the workspace-start scene',
+          'warm new-session request',
           began.promise,
           5_000,
         );
@@ -2525,16 +2542,24 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .locator('#chat-sidebar [role="treeitem"][aria-busy="true"]')
             .count(),
         ).toBe(0);
-        await page.clock.runFor(32);
+        await page.clock.runFor(301);
+        expect(await wait.count()).toBe(0);
         expect(
-          await wait
-            .getByRole('heading', { name: '正在启动工作空间', exact: true })
+          await page
+            .locator('[data-entry-scene="workspace-start"]:visible')
             .count(),
-        ).toBe(1);
-        expect(
-          await wait.getByText('准备好后会自动继续', { exact: true }).count(),
-        ).toBe(1);
+        ).toBe(0);
         expect(request!.failure()).toBeNull();
+        expect(blankRoots.size).toBe(0);
+        expect(
+          await nativeConversation(page)
+            .and(
+              page.locator(
+                `[data-conversation-session="${first.root.nativeSessionId}"]`,
+              ),
+            )
+            .isVisible(),
+        ).toBe(true);
         release.resolve();
         await page.clock.resume();
         await wait.waitFor({ state: 'detached' });
@@ -2542,6 +2567,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           '[data-composer-input][contenteditable="true"]',
         );
         await box.waitFor();
+        await expect
+          .poll(() => box.evaluate((input) => input === document.activeElement))
+          .toBe(true);
         expect(blankRoots.size).toBe(1);
         const hidden = await page.evaluate(
           () => window.__f0.selection().thread,
@@ -2572,6 +2600,113 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(blankRoots.size).toBe(1);
       } finally {
         release.resolve();
+        if (request) {
+          await page.clock.resume();
+          await waitForAccountFixture(
+            'warm selection route cleanup',
+            settled.promise,
+            5_000,
+          );
+        }
+        await page.close();
+      }
+    }, 30_000);
+
+    it('keeps the mobile return button in the same top corner on a new conversation and history', async () => {
+      const { page, first, blankRoots } = await open();
+      try {
+        await engageFirstHistory(page, first.root.nativeSessionId);
+        page.setDefaultTimeout(5_000);
+        await page.setViewportSize({ width: 390, height: 844 });
+        await page
+          .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
+          .waitFor();
+        const opener = page.getByRole('button', {
+          name: '展开侧边栏',
+          exact: true,
+        });
+        const directory = page.getByRole('dialog', {
+          name: '任务与历史',
+          exact: true,
+        });
+        await opener.waitFor();
+        const historyBox = (await opener.boundingBox())!;
+        await opener.click();
+        await clickSidebarNewSession(
+          directory.getByRole('button', {
+            name: '和 ' + name.b + ' 开新会话',
+            exact: true,
+          }),
+        );
+        await expect.poll(() => blankRoots.size).toBe(1);
+        const hero = nativeConversation(page).and(
+          page.locator('[data-content-phase="hero"]'),
+        );
+        const title = hero.getByRole('heading', {
+          name: '你好，我是' + name.b,
+          exact: true,
+        });
+        await title.waitFor();
+        await directory.waitFor({ state: 'hidden' });
+        await opener.waitFor();
+        const heroBox = (await opener.boundingBox())!;
+        const titleBox = (await title.boundingBox())!;
+        expect(heroBox.x).toBeLessThan(48);
+        expect(heroBox.y).toBeLessThan(64);
+        expect(heroBox.y + heroBox.height).toBeLessThanOrEqual(titleBox.y);
+        expect(Math.abs(heroBox.x - historyBox.x)).toBeLessThanOrEqual(0.5);
+        expect(Math.abs(heroBox.y - historyBox.y)).toBeLessThanOrEqual(0.5);
+        expect(heroBox.width).toBe(historyBox.width);
+        expect(heroBox.height).toBe(historyBox.height);
+        const blankThread = await page.evaluate(
+          () => window.__f0.selection().thread,
+        );
+        await opener.click();
+        await directory.waitFor();
+        expect(await opener.count()).toBe(0);
+        await clickSidebarNewSession(
+          directory.getByRole('button', {
+            name: '和 ' + name.b + ' 开新会话',
+            exact: true,
+          }),
+        );
+        await directory.waitFor({ state: 'hidden' });
+        const composer = hero.locator(
+          '[data-composer-input][contenteditable="true"]',
+        );
+        await expect
+          .poll(() =>
+            composer.evaluate((node) => node === document.activeElement),
+          )
+          .toBe(true);
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          blankThread,
+        );
+        expect(blankRoots.size).toBe(1);
+        await opener.click();
+        await directory.waitFor();
+        await page.route('**/api/v1/employee-market?*', (route) =>
+          route.fulfill({
+            json: { materialsScienceEnabled: false, canHire: false, teams: [] },
+          }),
+        );
+        await directory
+          .getByRole('button', { name: '员工市场', exact: true })
+          .click();
+        const market = page.getByRole('region', {
+          name: '员工市场',
+          exact: true,
+        });
+        const marketBack = market.getByRole('button', {
+          name: '返回聊天',
+          exact: true,
+        });
+        await marketBack.waitFor();
+        expect(await opener.count()).toBe(0);
+        await marketBack.click();
+        await opener.waitFor();
+        expect((await opener.boundingBox())?.y).toBe(heroBox.y);
+      } finally {
         await page.close();
       }
     }, 30_000);
@@ -2749,7 +2884,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(await mobile.count()).toBe(1);
         expect(
           await mobile.evaluate(
-            (element) => element.closest('header') === null,
+            (element) => element.closest('header') !== null,
           ),
         ).toBe(true);
         const composer = local.locator('[data-composer-card]');
@@ -2757,9 +2892,10 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           composer.evaluate((node) => node.getBoundingClientRect().bottom);
         expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
         const menuBox = (await mobile.boundingBox())!;
-        expect(menuBox.y).toBeGreaterThanOrEqual(
-          (await composer.boundingBox())!.y +
-            (await composer.boundingBox())!.height,
+        expect(menuBox.y).toBeLessThan(64);
+        expect(menuBox.x).toBeLessThan(48);
+        expect(menuBox.y + menuBox.height).toBeLessThanOrEqual(
+          (await composer.boundingBox())!.y,
         );
         await local.evaluate((node) =>
           node.style.setProperty('--dsh-content-font-delta-secondary', '-4px'),
@@ -2767,9 +2903,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(viewport.height - (await bottom())).toBeCloseTo(30, 0);
         await mobile.click();
         await sidebar.getByRole('button', { name: '收起侧边栏' }).waitFor();
-        expect(
-          await page.locator('header[data-window-drag]:visible').count(),
-        ).toBe(0);
+        expect(await mobile.count()).toBe(0);
       } finally {
         await page.close();
       }

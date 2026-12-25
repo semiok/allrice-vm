@@ -44,6 +44,7 @@ import {
   type StorageObject,
   type StoragePort,
 } from '@allrice/contracts';
+import { installationAllows } from '@allrice/contracts/deployment';
 import { createAuthorizedFileResource } from './authorized-file-resource.ts';
 import { getDatabase, withQueuedDatabaseRead } from './core/client.ts';
 import {
@@ -923,6 +924,11 @@ function formatAnchorForPrompt(anchor: ScienceAnnotationAnchor): string {
  * active user, org/workspace membership, employee instance ownership, and
  * materials-science whole-pack enablement (org enabled && employee not opted out).
  */
+function assertBoardInstalled() {
+  if (!installationAllows('materialsScience'))
+    throw new ScienceReviewBoardError('pack_not_enabled');
+}
+
 function boardReadScope(
   context: RequestContext,
   workspaceId: string,
@@ -936,6 +942,7 @@ function boardReadScope(
   )
     throw new DataAccessError('authorization_denied');
 
+  assertBoardInstalled();
   return {
     organizationId: UuidSchema.parse(context.organizationId).toLowerCase(),
     viewerId: UuidSchema.parse(context.actor.id).toLowerCase(),
@@ -1081,6 +1088,7 @@ function assertReadBoardAuthority(row: ReadAuthorityRow | undefined) {
   if (!row) throw new DataAccessError('authentication_required');
   if (!row.workspace_authorized) throw new EmployeeWorkspaceAccessLost();
   if (!row.instance_id) throw new DataAccessError('not_found');
+  assertBoardInstalled();
   if (!row.org_pack_enabled || row.employee_opted_out)
     throw new ScienceReviewBoardError('pack_not_enabled');
   if (!row.resources_available)
@@ -1562,6 +1570,7 @@ async function lockWriteBoardAuthority(
 
   const organizationId = UuidSchema.parse(context.organizationId).toLowerCase();
   const viewerId = UuidSchema.parse(context.actor.id).toLowerCase();
+  assertBoardInstalled();
 
   // Lock 1: org -> workspace -> user -> session -> memberships -> organization_people (FOR SHARE).
   const principal = await readContentPrincipal(

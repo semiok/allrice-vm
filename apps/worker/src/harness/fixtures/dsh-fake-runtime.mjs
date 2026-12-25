@@ -159,6 +159,7 @@ lines.on('line', (line) => {
         employeeDocumentsSchemaVersion:
           frame.params.employeeDocumentsSchemaVersion ?? 1,
         runAdmission: true,
+        mcpModelProjection: frame.params.model !== 'legacy-mcp-projection',
         nativeAccounting: frame.params.model === 'legacy-accounting' ? 0 : 1,
         taskProgress:
           process.env.ALLRICE_PROGRESS_GUARD_ENABLED === '1' &&

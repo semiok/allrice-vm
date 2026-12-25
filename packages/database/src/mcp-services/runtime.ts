@@ -11,6 +11,7 @@ import type { RequestContext } from '@allrice/contracts';
 import type { McpServiceAppKey } from '@allrice/contracts/mcp-services';
 import type postgres from 'postgres';
 import { activeAssignmentPredicate } from '../employees/employee-instance-policy.ts';
+import { mcpDispatchCutoff } from './dispatch-cutoff.ts';
 import {
   appFilter,
   liveMcpServiceSubject,
@@ -22,6 +23,10 @@ import {
   type McpServiceScope,
   type Envelope,
 } from './common.ts';
+import {
+  configuredMcpServiceApps,
+  mcpServicesDeploymentConfiguration,
+} from './deployment.ts';
 import {
   bplabsFeishuOrganizationId,
   type OrganizationFeishuSettings,
@@ -190,7 +195,7 @@ type OperationRow = McpOperationReceipt & {
 };
 
 function expiredMcpDispatch(sql: Sql) {
-  return sql`outcome='dispatching' and created_at <= clock_timestamp() - interval '60 seconds'`;
+  return sql`outcome='dispatching' and created_at <= ${mcpDispatchCutoff(sql)}`;
 }
 
 function pendingMcpOutcome(sql: Sql) {
@@ -201,9 +206,8 @@ function visibleMcpOutcome(sql: Sql) {
   return sql`case when ${expiredMcpDispatch(sql)} then 'unknown' else outcome end`;
 }
 
-/** The connection row orders admission against opt-outs. Each native
- * occurrence has its own slot; only an uncertain provider outcome stops
- * admission of a new operation for the app. */
+/** The connection row orders admission against opt-outs and in-flight writes.
+ * An unresolved effect only prevents further writes for its own task. */
 export async function claimMcpRuntimeOperation(
   tx: postgres.TransactionSql,
   scope: McpServiceAppScope,
@@ -226,11 +230,22 @@ export async function claimMcpRuntimeOperation(
       throw new McpServiceError('MCP_CONNECTION_CHANGED');
     return { claimed: false as const, receipt: prior };
   }
+  // Look up the current task separately from the app's recent dispatches.
+  // The latter uses the connection and timestamp index range, skipping history.
   const [pending] = await tx<McpOperationReceipt[]>`
-    select id, tool, 'unknown' as outcome, provider_reference
-    from allrice_user_mcp_operation_receipts
-    where ${appFilter(tx, scope)} and ${pendingMcpOutcome(tx)}
-    order by created_at, id limit 1`;
+    select id, tool, outcome, provider_reference from (
+      (select id, tool, ${visibleMcpOutcome(tx)} as outcome, provider_reference, 0 as priority
+       from allrice_user_mcp_operation_receipts
+       where ${appFilter(tx, scope)} and task_id=${call.taskId}
+         and outcome in ('dispatching','unknown')
+       limit 1)
+      union all
+      (select id, tool, outcome, provider_reference, 1 as priority
+       from allrice_user_mcp_operation_receipts
+       where ${appFilter(tx, scope)} and task_id<>${call.taskId}
+         and outcome='dispatching' and created_at > ${mcpDispatchCutoff(tx)}
+       order by created_at desc limit 1)
+    ) pending order by priority limit 1`;
   if (pending) return { claimed: false as const, receipt: pending };
   const [inserted] = await tx<{ id: string }[]>`
     insert into allrice_user_mcp_operation_receipts
@@ -306,8 +321,10 @@ export async function readMcpRuntimeReceipt(
   sql: Sql = mcpDatabase(),
 ) {
   const scope = { ...mcpServiceScope(context), appKey };
-  const [row] = await sql<McpOperationReceipt[]>`
-    select id, tool, ${visibleMcpOutcome(sql)} as outcome, provider_reference
+  const [row] = await sql<
+    (McpOperationReceipt & { acknowledged_at: Date | null })[]
+  >`
+    select id, tool, ${visibleMcpOutcome(sql)} as outcome, provider_reference, acknowledged_at
     from allrice_user_mcp_operation_receipts
     where ${appFilter(sql, scope)}
       and ${id === null ? pendingMcpOutcome(sql) : sql`id=${id}`}
@@ -348,8 +365,7 @@ export function acknowledgeMcpRuntimeReceipt(
       settled_at=coalesce(settled_at, clock_timestamp()),
       acknowledged_at=clock_timestamp()
       where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
-        and (outcome='succeeded' or (${pendingMcpOutcome(tx)}
-          and created_at <= clock_timestamp() - interval '60 seconds'))
+        and (outcome='succeeded' or (${pendingMcpOutcome(tx)}))
       returning task_id`;
     if (checked)
       await stageDEntryTaskWake(tx, {
@@ -394,21 +410,34 @@ export async function readMcpRuntimeDisclosure(
 ) {
   const allowed = new Set<string>();
   if (!pins.length) return allowed;
-  const employees = [...new Set(pins.map((pin) => pin.employeeInstanceId))];
-  const sources = pins.map((pin, ordinal) => ({
+  const available = configuredMcpServiceApps();
+  const deployedPins = pins.filter(({ appKey }) => available.has(appKey));
+  if (!deployedPins.length) return allowed;
+  const employees = [
+    ...new Set(deployedPins.map((pin) => pin.employeeInstanceId)),
+  ];
+  const { hosted, feishu } = mcpServicesDeploymentConfiguration();
+  const fallbackFeishuAppId =
+    feishu.credentialsKey && feishu.secret ? (feishu.appId ?? null) : null;
+  const sources = deployedPins.map((pin, ordinal) => ({
     ordinal,
     workspace: pin.workspaceId,
     employee: pin.employeeInstanceId,
     app: pin.appKey,
     generation: pin.generation,
     app_id: pin.feishuAppId ?? null,
+    deployment_app_id:
+      pin.appKey === 'feishu'
+        ? fallbackFeishuAppId
+        : (hosted.apps[pin.appKey] ?? null),
     revision: pin.feishuRevision ?? null,
     feishu_tool: pin.feishuTool ?? null,
   }));
   const approved = await sql<{ ordinal: number }[]>`
     with sources as (
       select * from jsonb_to_recordset(${sql.json(sources)}) as
-        p(ordinal integer, workspace uuid, employee uuid, app text, generation integer, app_id text, revision integer, feishu_tool text)
+        p(ordinal integer, workspace uuid, employee uuid, app text, generation integer, app_id text,
+          deployment_app_id text, revision integer, feishu_tool text)
     )
     select p.ordinal from sources p
     join allrice_user_mcp_connections c on c.organization_id=${scope.organizationId}
@@ -419,15 +448,17 @@ export async function readMcpRuntimeDisclosure(
     where ${liveMcpServiceSubject(sql, scope, sql`p.workspace`)}
       and exists (select 1 ${ownedEmployee(sql, scope, employees, sql`p.workspace`)}
         and i.id=p.employee and ${excluded(sql, scope, sql`p.workspace`)})
-      and (p.app<>'feishu' or (
+      and (case when p.app<>'feishu' then c.oauth_app_revision=0
+        and (p.deployment_app_id is null or c.oauth_app_id=p.deployment_app_id)
+      else (
         c.oauth_app_id=p.app_id and c.oauth_app_revision=p.revision
         and p.feishu_tool=any(c.feishu_tool_grants)
         and (not c.refresh_unconfirmed or c.refresh_lease_until>clock_timestamp())
         and case when f.provider is null then p.revision=0
-          and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'
+          and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs' and p.app_id=p.deployment_app_id
         else f.enabled and f.encrypted_app_secret is not null and f.app_id=p.app_id
-          and f.revision=p.revision end))`;
+          and f.revision=p.revision end) end)`;
   for (const { ordinal } of approved)
-    allowed.add(mcpDisclosureKey(pins[ordinal]!));
+    allowed.add(mcpDisclosureKey(deployedPins[ordinal]!));
   return allowed;
 }

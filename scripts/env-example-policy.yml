@@ -45,7 +45,7 @@ definitions:
 calls:
   apps/worker/src/index.ts#integerSetting: 0
   packages/database/src/bootstrap-identity.ts#required: 0
-  apps/web/server/portal-hosts.mjs#configuredPortalEntries: 0
+  packages/contracts/src/portal-hosts.ts#configuredPortalEntries: 0
   apps/worker/src/harness/dsh-egress-environment.ts#configuredProxy: 1
   '*#runtimeFeatureEnabled': 0
 exclude:
@@ -60,7 +60,7 @@ audit:
   apps/web/lib/bridge/client-releases.ts#process.env[key]: platforms literal table above; no cross-procedural evaluation.
   apps/web/lib/portal/config.ts#process.env[portal.passwordEnvironmentVariable]: Portal passwordEnvironmentVariable literal fields above.
   apps/web/lib/portal/session.ts#process.env[portal.passwordEnvironmentVariable]: Same portal definitions; arbitrary portal objects are not inferred.
-  apps/web/server/portal-hosts.mjs#env[variable]: configuredPortalEntries literal argument above.
+  packages/contracts/src/portal-hosts.ts#env[variable]: configuredPortalEntries literal argument above.
   apps/worker/src/harness/dsh-egress-environment.ts#environment[name]: configuredProxy literal argument above.
   apps/worker/src/harness/dsh-native-artifact.ts#env[key]: Retired DSH prefix rejection/ignored legacy settings, never active configuration examples.
   apps/worker/src/index.ts#process.env[name]: integerSetting literal argument above.
@@ -79,11 +79,17 @@ audit:
   packages/vm-memory/src/guest-config.ts#embedded: Embedded guest receipt verifier reads staged memory coordinates, the command execution reference and the per-command DSH dispatch marker. These are guest runtime inputs.
   packages/project-runtime/src/project-service-supervisor.ts#embedded: Embedded project child program/IPC; outside root configuration inventory.
   packages/project-runtime/src/project-supervisor.ts#embedded: Embedded project child program/IPC; outside root configuration inventory.
-  apps/web/server/portal-hosts.mjs#whole: Environment forwarded to configuredPortalEntries with the literal names declared above.
+  packages/contracts/src/portal-hosts.ts#whole: Environment forwarded to configuredPortalEntries with the literal names declared above.
   apps/worker/src/harness/dsh-egress-environment.ts#whole: Environment forwarded to configuredProxy with the literal names declared above.
   apps/worker/src/harness/dsh-native-artifact.ts#whole: Object.keys enumerates the inherited environment only to reject retired prefixes.
-# Manually reviewed full-file SHA256 at main ea57f1cf; generation never approves these.
-# Re-read changed source and its audit reason before explicitly updating a hash.
+  # Manually reviewed full-file SHA256 at main ea57f1cf; generation never approves these.
+  # Re-read changed source and its audit reason before explicitly updating a hash.
+  packages/contracts/src/deployment.ts#whole: Environment passed to the fixed deployment profile reader.
+  packages/database/src/production-admission.ts#whole: Environment passed to the fixed deployment profile reader before checking the release gate.
+  packages/database/src/release-bundle.ts#whole: Environment passed to the fixed signed Portal and administrator settings readers.
+  packages/contracts/src/runtime-feature-flags.ts#whole: The fixed cloud capability checks forward their supplied environment to installationAllows.
+  packages/database/src/service-build-identity.ts#whole: Service identity forwards the current environment to the fixed installed-release seal and artifact verifier.
+
 auditSources:
   apps/rice-bridge/src/desktop-update.ts: 4699c9cc0b01b51fb6c2bacbd93eacf97bb15647c40bc614fc362a12f45e27be
   apps/rice-bridge/src/human-terminal-host.ts: a7b9892f9881c20492a6da38c574dded9c796a60a9fb222027e8644dfb7524db
@@ -92,19 +98,23 @@ auditSources:
   apps/rice-bridge/src/local-service-supervisor.ts: a0dd703b01a1eafd702ec7464f6a76df19d2b3699c3068161cd77caef9c23e2f
   apps/rice-bridge/src/runtime-preparation.ts: 590092dfca0723dbc83e105ad697ba861082b5603d5a77c780f4cc2f7f0890f9
   apps/web/lib/bridge/client-releases.ts: bb2ccbc8179d7878a02a9915188899eb1e1602c19a8bb99ef9d3dc8e4cef00bb
-  apps/web/lib/portal/config.ts: e2017e0b37faa6c377dc979ba794d797d6a86969f4444de3865a85fb1748a1bf
+  apps/web/lib/portal/config.ts: b31b8d8a8d82230387a9a66dcaf5173cda1e5f41df054beb6e54f32e2a89c758
   apps/web/lib/portal/session.ts: bd502d92d9b6659b68c37a0cabd1da8933be57450578475f04cd8fc71a78f66e
-  apps/web/server/portal-hosts.mjs: 968f35fbeda9e72108d0a1b55d77b6259f6d2ee952cb3d70c933ba4eaf311491
+  packages/contracts/src/portal-hosts.ts: f4beb3f133b48284971350090f1817d8ef98515f0df543732da92eece4d03ec8
   apps/worker/src/harness/dsh-egress-environment.ts: 315fc969e7e880f139ea06e3be3c8208e0f411fb6fa760e583bbccb6aefa5594
   apps/worker/src/harness/dsh-native-artifact.ts: b2b5d4adb055a2e4d35c4dc550b70569f18cd9fd2eb8e33e9813b85ad2883fa2
-  apps/worker/src/index.ts: af150b934ef24aa43a461b6d164ddf20d1dd2d95c55f44507141659d28d1c38a
+  apps/worker/src/index.ts: 30e494944aa9858499c246028e45d91e975acdcffa91e70257bf48d3a29454bd
   packages/dsh-web-composition/build.mjs: 8ebe700b4050b355bd5eff648c76004edfe4126483b101dfb308aeff8529cc29
   packages/dsh-web-composition/build-web-entry.mjs: 80a0c1bd79bc22fb63fadd1196004cb32694d54dbc55717bf70c67c78245ec2e
   packages/contracts/src/project-resolution-script.ts: d4261249ef18115e6293d804a0d14a770e2c0df5b14a5a6db133444dd76ff9ee
-  packages/contracts/src/runtime-feature-flags.ts: 9545293314ee45ed2d42dd9393a50123fad67250c4454346c341d0955bb200f9
+  packages/contracts/src/runtime-feature-flags.ts: 5cca175399ba548bd93135fcddd6a85d618240d9fcfbffbd14410b5c015637ac
   packages/contracts/src/runtime-v2/cloud-command-limits.ts: a6c831b9b3c85c016e88a292cf0c2baf8ff3ebc47d00cdec6bca3dc313b1ad6f
-  packages/database/src/bootstrap-identity.ts: 1257cdfbc66c5c6038a5f780871a1f653663581a0584a96336cd8b188b9dcaf5
+  packages/database/src/bootstrap-identity.ts: 5b3105939d8da1484979cc55f3fe70ad97e197aa7bc02a639481a96f3f9d4b8b
   packages/project-runtime/src/project-service-supervisor.ts: 1ce6b79bcadabceb4b9bf47cb5ce809fe580d3dfc542d22a769f1d57d83223d0
   packages/project-runtime/src/project-supervisor.ts: 7a832d1e0d549be9568485816708d6e274d1fa0bfe0b3544ac6f01e0603b73f2
   packages/vm-memory/src/guest-config.ts: 524deb38156aadf8d1b30b23af5d2a5e7f7009e976957ffbed18ebe496403a65
   scripts/dev-environment.mjs: e9daa5931b43ea6c4db01bb91a6295e0caf4000e2682635205b666525efe19d3
+  packages/contracts/src/deployment.ts: 63f28264ecc375904cdd230534d4f4fb17d823dfaac9ea682a7822281ca21e68
+  packages/database/src/production-admission.ts: 9e492b6b75eeb8d9f9a525c68f02f49244071000abd3dd7936a26b762203d7e1
+  packages/database/src/release-bundle.ts: edad382615351610bb2f4c42511b024258a2a8f9c623de60743db831745ae43f
+  packages/database/src/service-build-identity.ts: 6f0129d956dc77b4df9b0c9f0ce78f9df7fab29263292ab791d094ab6f0e61f6

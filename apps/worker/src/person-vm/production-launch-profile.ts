@@ -21,6 +21,7 @@ export type PersonVmLaunchProfileResolver = (
 export type SealedIndustryLaunchPolicy = Readonly<{
   resolve(organizationId: string): PersonVmLaunchProfile;
   maximumMemoryMiB: number;
+  industryProfiles: readonly PersonVmLaunchProfile[];
 }>;
 
 type LaunchProfilePolicy = Readonly<{
@@ -145,6 +146,7 @@ export function sealedIndustryLaunchPolicy(
   const resolve = createLaunchProfileResolver({ platform, organizations });
   return Object.freeze({
     resolve: (organizationId: string) => resolve(organizationId.toLowerCase()),
+    industryProfiles: [...industries.values()],
     maximumMemoryMiB: Math.max(
       platform.memoryMiB,
       ...Array.from(organizations.values(), ({ memoryMiB }) => memoryMiB),

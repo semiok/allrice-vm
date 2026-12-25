@@ -493,11 +493,23 @@ suite('real AllRice sidebar in installed native profiles', () => {
   let personalCreationPage: Page | undefined;
   let createdEmployeeDetailsUrl: string | undefined;
 
-  const open = async (view: Page, host: (typeof hosts)[number]) => {
+  const open = async (
+    view: Page,
+    host: (typeof hosts)[number],
+    marketReads?: string[],
+  ) => {
     view.setDefaultTimeout(15_000);
     view.on('pageerror', (error) => errors.push(error.message));
     view.on('request', (request) => {
-      const path = new URL(request.url()).pathname;
+      const { pathname: path, search } = new URL(request.url());
+      if (
+        marketReads &&
+        path === '/api/v1/employee-market' &&
+        request.method() === 'GET'
+      ) {
+        marketReads.push(path + search);
+        return;
+      }
       if (
         view === personalCreationPage &&
         ((path === '/api/v1/employee-instances' &&
@@ -701,6 +713,248 @@ suite('real AllRice sidebar in installed native profiles', () => {
       ),
     );
   });
+
+  it('aligns the collapsed avatars and gives expanded sidebar actions distinct feedback', async () => {
+    const view = await browser.newPage({
+      viewport: { width: 1440, height: 1000 },
+      deviceScaleFactor: 1,
+      reducedMotion: 'reduce',
+    });
+    const centerX = (box: { x: number; width: number }) =>
+      box.x + box.width / 2;
+    try {
+      await view.addInitScript(() => {
+        Object.assign(window, { __allriceSidebarChromeFixture: true });
+      });
+      await open(view, hosts[0]!);
+      const sidebar = view.locator('#chat-sidebar');
+      const card = sidebar.locator('[data-employee-heading="rice"]');
+      const toggle = card.getByRole('treeitem', { name: 'Rice', exact: true });
+      const plus = card.getByRole('button', {
+        name: '和 Rice 开新会话',
+        exact: true,
+      });
+      const menu = card.getByRole('button', {
+        name: 'Rice的员工操作',
+        exact: true,
+      });
+      const togglePaint = (row = toggle) =>
+        row.evaluate((button) => {
+          const card = button.closest('[data-employee-heading]')!;
+          const paint = getComputedStyle(button);
+          const before = getComputedStyle(button, '::before');
+          const transparent = 'rgba(0, 0, 0, 0)';
+          return {
+            height: button.getBoundingClientRect().height,
+            cardHeight: card.getBoundingClientRect().height,
+            cardFill: getComputedStyle(card).backgroundColor,
+            painted:
+              paint.backgroundColor !== transparent ||
+              (before.content !== 'none' &&
+                before.display !== 'none' &&
+                Number(before.opacity) > 0 &&
+                (before.backgroundColor !== transparent ||
+                  before.backgroundImage !== 'none')),
+          };
+        });
+      const actionPaint = (action: Locator) =>
+        action.evaluate((button) => {
+          const card = button.closest('[data-employee-heading]')!;
+          const rail = button.closest('#chat-sidebar')!.lastElementChild!;
+          const context = document.createElement('canvas').getContext('2d')!;
+          function fill(color: string) {
+            context.fillStyle = color;
+            context.fillRect(0, 0, 1, 1);
+          }
+          fill(getComputedStyle(rail).backgroundColor);
+          fill(getComputedStyle(card).backgroundColor);
+          const base = Array.from(context.getImageData(0, 0, 1, 1).data);
+          const style = getComputedStyle(button);
+          const bounds = button.getBoundingClientRect();
+          const icon = button.querySelector('svg')!;
+          const glyph = icon.getBoundingClientRect();
+          const cardBounds = card.getBoundingClientRect();
+          fill(style.backgroundColor);
+          const highlight = Array.from(context.getImageData(0, 0, 1, 1).data);
+          return {
+            delta: Math.abs(
+              (highlight[0]! +
+                highlight[1]! +
+                highlight[2]! -
+                base[0]! -
+                base[1]! -
+                base[2]!) /
+                3,
+            ),
+            width: bounds.width,
+            height: bounds.height,
+            radii: [
+              style.borderTopLeftRadius,
+              style.borderTopRightRadius,
+              style.borderBottomRightRadius,
+              style.borderBottomLeftRadius,
+            ],
+            icon: getComputedStyle(icon).color,
+            primary: getComputedStyle(card).color,
+            glyphOffsetX: Math.abs(
+              glyph.x + glyph.width / 2 - (bounds.x + bounds.width / 2),
+            ),
+            glyphOffsetY: Math.abs(
+              glyph.y + glyph.height / 2 - (bounds.y + bounds.height / 2),
+            ),
+            glyphContained:
+              glyph.left >= bounds.left &&
+              glyph.right <= bounds.right &&
+              glyph.top >= bounds.top &&
+              glyph.bottom <= bounds.bottom,
+            cardInset: cardBounds.right - bounds.right,
+          };
+        });
+      const assertFeedback = async (action: Locator) => {
+        const style = await actionPaint(action);
+        expect.soft(style.width).toBe(24);
+        expect.soft(style.height).toBe(24);
+        expect.soft(style.radii).toEqual(['6px', '6px', '6px', '6px']);
+        expect.soft(style.icon).toBe(style.primary);
+        expect.soft(style.delta).toBeGreaterThanOrEqual(12);
+        expect.soft(style.glyphOffsetX).toBeLessThanOrEqual(0.5);
+        expect.soft(style.glyphOffsetY).toBeLessThanOrEqual(0.5);
+        expect.soft(style.glyphContained).toBe(true);
+        expect.soft(style.cardInset).toBeGreaterThanOrEqual(2);
+      };
+      for (const theme of ['light', 'dark'] as const) {
+        await view.evaluate(
+          (theme) => window.__allriceSidebarTest!.setTheme(theme),
+          theme,
+        );
+        await toggle.hover();
+        const hovered = await togglePaint();
+        expect.soft(hovered.height).toBeGreaterThanOrEqual(48);
+        expect.soft(hovered.height).toBe(hovered.cardHeight);
+        expect.soft(hovered.cardFill).not.toBe('rgba(0, 0, 0, 0)');
+        expect.soft(hovered.painted).toBe(false);
+        await view.mouse.down();
+        expect.soft((await togglePaint()).painted).toBe(false);
+        await view.mouse.up();
+        await view.keyboard.press('Tab');
+        await toggle.focus();
+        expect(
+          await toggle.evaluate((button) => button.matches(':focus-visible')),
+        ).toBe(true);
+        expect.soft((await togglePaint()).painted).toBe(false);
+        await card.screenshot({
+          path: join(artifacts, `expanded-card-${theme}.png`),
+          animations: 'disabled',
+        });
+        for (const action of [plus, menu]) {
+          await action.hover();
+          await assertFeedback(action);
+        }
+        await card.screenshot({
+          path: join(artifacts, `expanded-action-${theme}.png`),
+          animations: 'disabled',
+        });
+        await view.keyboard.press('Tab');
+        await plus.focus();
+        await view.mouse.move(900, 900);
+        expect(
+          await plus.evaluate((button) => button.matches(':focus-visible')),
+        ).toBe(true);
+        await assertFeedback(plus);
+        await menu.press('Enter');
+        await expect
+          .poll(() => menu.getAttribute('aria-expanded'))
+          .toBe('true');
+        await assertFeedback(menu);
+        await view.keyboard.press('Escape');
+        const empty = sidebar.getByRole('region', {
+          name: '空员工',
+          exact: true,
+        });
+        const emptyRow = empty.getByRole('treeitem', {
+          name: '空员工',
+          exact: true,
+        });
+        await view.mouse.move(900, 900);
+        await emptyRow.evaluate((button) => (button as HTMLElement).blur());
+        const idleFill = (await togglePaint(emptyRow)).cardFill;
+        await emptyRow.hover();
+        const inactiveHover = await togglePaint(emptyRow);
+        expect.soft(inactiveHover.cardFill).not.toBe(idleFill);
+        expect.soft(inactiveHover.painted).toBe(false);
+        expect.soft(inactiveHover.height).toBe(inactiveHover.cardHeight);
+        await emptyRow.click();
+        await emptyRow.press('ArrowRight');
+        expect.soft(await emptyRow.getAttribute('aria-expanded')).toBeNull();
+        expect.soft(await empty.getByRole('group').count()).toBe(0);
+        const emptyPlus = empty.getByRole('button', {
+          name: '和 空员工 开新会话',
+          exact: true,
+        });
+        expect.soft(await emptyPlus.isEnabled()).toBe(true);
+
+        await sidebar
+          .getByRole('button', { name: '收起侧边栏', exact: true })
+          .click();
+        const tree = sidebar.locator('[role="tree"][data-collapsed]');
+        await tree.waitFor();
+        await prepareSidebarCapture(view);
+        const rail = (await sidebar.boundingBox())!;
+        const nav = await Promise.all(
+          ['自动化任务', '职业技能', '员工市场'].map((name) =>
+            sidebar
+              .getByRole('button', { name, exact: true })
+              .locator('svg')
+              .boundingBox(),
+          ),
+        );
+        const avatars = await tree
+          .locator('button > svg[data-employee-avatar]')
+          .evaluateAll((images) =>
+            images.map((image) => {
+              const rect = image.getBoundingClientRect();
+              const button = image.closest('button')!.getBoundingClientRect();
+              const tree = image
+                .closest('[role="tree"]')!
+                .getBoundingClientRect();
+              return {
+                rect: rect.toJSON(),
+                contained: [button, tree].every(
+                  (outer) =>
+                    rect.left >= outer.left - 0.5 &&
+                    rect.right <= outer.right + 0.5 &&
+                    rect.top >= outer.top - 0.5 &&
+                    rect.bottom <= outer.bottom + 0.5,
+                ),
+              };
+            }),
+          );
+        expect(avatars.length).toBeGreaterThan(0);
+        for (const { rect, contained } of avatars) {
+          expect.soft(rect.width).toBe(28);
+          expect.soft(rect.height).toBe(28);
+          expect.soft(contained).toBe(true);
+          expect
+            .soft(Math.abs(centerX(rect) - centerX(rail)))
+            .toBeLessThanOrEqual(0.5);
+          for (const icon of nav)
+            expect
+              .soft(Math.abs(centerX(rect) - centerX(icon!)))
+              .toBeLessThanOrEqual(0.5);
+        }
+        await sidebar.screenshot({
+          path: join(artifacts, `collapsed-avatars-${theme}.png`),
+          animations: 'disabled',
+        });
+        await sidebar
+          .getByRole('button', { name: '展开侧边栏', exact: true })
+          .click();
+        await toggle.waitFor();
+      }
+    } finally {
+      await view.close();
+    }
+  }, 60_000);
 
   it('opens the personal creation dialog and keeps the sidebar usable after server rejections', async ({
     onTestFinished,
@@ -921,6 +1175,144 @@ suite('real AllRice sidebar in installed native profiles', () => {
       ),
     ).toEqual([workspace.workspaceId, workspace.workspaceId]);
   });
+
+  it('paints the full mobile directory from its first visible frame with motion enabled', async () => {
+    const view = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+      isMobile: true,
+      hasTouch: true,
+      reducedMotion: 'no-preference',
+    });
+    try {
+      await view.addInitScript(() => {
+        Object.assign(window, { __allriceSidebarChromeFixture: true });
+      });
+      const marketReads: string[] = [];
+      await view.route('**/api/v1/employee-market?*', (route) =>
+        route.fulfill({
+          json: { materialsScienceEnabled: false, canHire: false, teams: [] },
+        }),
+      );
+      await open(view, hosts[0]!, marketReads);
+      await view
+        .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
+        .waitFor();
+      const opener = view.getByRole('button', {
+        name: '展开侧边栏',
+        exact: true,
+      });
+      for (const theme of ['light', 'dark'] as const) {
+        await view.evaluate(
+          (value) => window.__allriceSidebarTest!.setTheme(value),
+          theme,
+        );
+        const recording = await opener.evaluateHandle((button) => ({
+          frames: new Promise<
+            Array<{
+              width: number;
+              x: number;
+              opacity: number;
+              rightEdgeHit: boolean;
+              maskVisible: boolean;
+            }>
+          >((resolve) => {
+            const frames: Parameters<typeof resolve>[0] = [];
+            button.addEventListener(
+              'click',
+              () => {
+                const started = performance.now();
+                function sample(at: number) {
+                  const content = document.querySelector(
+                    '#chat-sidebar[data-mobile-page] > div',
+                  );
+                  if (content && content.getClientRects().length) {
+                    const bounds = content.getBoundingClientRect();
+                    const mask = document.querySelector('[data-sidebar-mask]');
+                    const maskStyle = mask && getComputedStyle(mask);
+                    frames.push({
+                      width: bounds.width,
+                      x: bounds.x,
+                      opacity: Number(getComputedStyle(content).opacity),
+                      rightEdgeHit: content.contains(
+                        document.elementFromPoint(window.innerWidth - 2, 24),
+                      ),
+                      maskVisible: Boolean(
+                        maskStyle &&
+                        maskStyle.display !== 'none' &&
+                        Number(maskStyle.opacity) > 0,
+                      ),
+                    });
+                  }
+                  if (at - started < 350) requestAnimationFrame(sample);
+                  else resolve(frames);
+                }
+                requestAnimationFrame(sample);
+              },
+              { capture: true, once: true },
+            );
+          }),
+        }));
+        try {
+          await opener.tap();
+          const frames = await recording.evaluate(({ frames }) => frames);
+          await writeFile(
+            join(artifacts, `mobile-directory-frames-${theme}.json`),
+            JSON.stringify(frames, null, 2),
+          );
+          expect(await view.evaluate(() => window.innerWidth)).toBe(390);
+          expect(frames.length).toBeGreaterThan(1);
+          for (const [index, frame] of frames.entries()) {
+            expect(frame, `${theme}, visible frame ${index + 1}`).toEqual({
+              width: 390,
+              x: 0,
+              opacity: 1,
+              rightEdgeHit: true,
+              maskVisible: false,
+            });
+          }
+        } finally {
+          await recording.dispose();
+        }
+        await view
+          .getByRole('dialog', { name: '任务与历史', exact: true })
+          .getByRole('button', { name: '收起侧边栏', exact: true })
+          .tap();
+        await opener.waitFor();
+      }
+      await opener.tap();
+      await view
+        .getByRole('dialog', { name: '任务与历史', exact: true })
+        .getByRole('button', { name: '员工市场', exact: true })
+        .tap();
+      const market = view.locator('[data-allrice-employee-market]');
+      const back = market.getByRole('button', {
+        name: '返回聊天',
+        exact: true,
+      });
+      await back.waitFor();
+      await market
+        .getByRole('tab', { name: '团队招聘 0', exact: true })
+        .waitFor();
+      expect(marketReads).toEqual([
+        '/api/v1/employee-market?workspaceId=workspace',
+      ]);
+      expect(
+        await back.evaluate((node) => {
+          const panel = node.closest('[data-global-panel]')!;
+          return {
+            padding: getComputedStyle(panel).paddingBlockStart,
+            y: node.parentElement!.getBoundingClientRect().top,
+            x: node.getBoundingClientRect().x,
+          };
+        }),
+      ).toEqual({ padding: '0px', x: 16, y: 0 });
+      expect(await opener.count()).toBe(0);
+      await back.tap();
+      await opener.waitFor();
+    } finally {
+      await view.close();
+    }
+  }, 30_000);
 
   it('keeps the mobile create dialog focused when opened from the View B sidebar page', async () => {
     personalCreationPage = page;

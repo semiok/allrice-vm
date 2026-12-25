@@ -147,6 +147,8 @@ function PersistedAttachmentList({
 export function NativeTaskQueueStatus({
   queue,
   threadId,
+  sessionId,
+  composerSubmission,
   pendingSubmissions = EMPTY_PENDING,
   running = false,
   queueMutable = true,
@@ -156,6 +158,9 @@ export function NativeTaskQueueStatus({
 }: {
   queue: ReturnType<typeof useNativeTaskQueue>;
   threadId: string;
+  sessionId: string;
+  composerSubmission?:
+    Readonly<{ sessionId: string; requestId: string }> | undefined;
   pendingSubmissions?: readonly NativeTaskQueuePendingSubmission[];
   running?: boolean;
   queueMutable?: boolean;
@@ -175,11 +180,6 @@ export function NativeTaskQueueStatus({
 
   const uncertainTasks = useMemo(
     () => threadTasks.filter((task) => task.state === 'uncertain'),
-    [threadTasks],
-  );
-
-  const queuedTasks = useMemo(
-    () => threadTasks.filter((task) => task.state === 'queued'),
     [threadTasks],
   );
 
@@ -203,6 +203,27 @@ export function NativeTaskQueueStatus({
     }
     return map;
   }, [pendingSubmissions]);
+
+  // A durable row can arrive before the native composer hands off the draft.
+  // Accepted submissions already in the Session snapshot can render normally.
+  const composerRequestId =
+    composerSubmission?.sessionId === sessionId &&
+    !pendingByRequestId.has(composerSubmission.requestId)
+      ? composerSubmission.requestId
+      : undefined;
+  const queuedTasks = useMemo(
+    () =>
+      threadTasks.filter(
+        (task) =>
+          task.state === 'queued' &&
+          !(
+            composerRequestId &&
+            task.source === 'prompt' &&
+            task.requestId === composerRequestId
+          ),
+      ),
+    [threadTasks, composerRequestId],
+  );
 
   const pendingQueue = useMemo(
     () =>

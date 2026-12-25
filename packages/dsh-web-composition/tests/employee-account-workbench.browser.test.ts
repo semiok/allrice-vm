@@ -14,6 +14,7 @@ import {
   chromium,
   errors as playwrightErrors,
   type Page,
+  type JSHandle,
   type Locator,
   type APIResponse,
   type Request as PlaywrightRequest,
@@ -1033,7 +1034,19 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
                 { cause },
               );
             });
-          await page.locator('[data-entry-scene="workspace-start"]').waitFor();
+          expect(
+            await page.locator('[data-entry-scene="workspace-start"]').count(),
+          ).toBe(0);
+          expect(
+            await nativeConversation(page)
+              .and(
+                page.locator(
+                  `[data-conversation-session="${a.nativeSessionId}"]`,
+                ),
+              )
+              .isVisible(),
+          ).toBe(true);
+          expect(await editor(a.nativeSessionId).isVisible()).toBe(false);
           await page.evaluate(() => {
             window.__a6Creation!.receipt.resolve('ready');
           });
@@ -6007,6 +6020,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               exact: true,
             });
             const release = Promise.withResolvers<void>();
+            const requested = Promise.withResolvers<void>();
             const selectUrl = origin + '/api/v1/d-entry/account/select';
             const resumeCatalog = Promise.withResolvers<void>();
             const held: NonNullable<typeof warmDraftCatalog> = {
@@ -6024,6 +6038,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   readbacks.push(selection.threadId);
                 return route.fallback();
               }
+              requested.resolve();
               await release.promise;
               const response = await route.fetch();
               const receipt = accountSelectReceiptSchema.parse(
@@ -6071,9 +6086,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '正在启动工作空间',
                 exact: true,
               });
-              await scene.waitFor({ state: 'visible' });
+              await waitForAccountFixture(
+                'new conversation request for the recruited employee',
+                requested.promise,
+              );
+              expect(await scene.count()).toBe(0);
               release.resolve();
-              await scene.waitFor({ state: 'hidden' });
               await expect.poll(() => explicitCreates.length).toBe(1);
               const root = explicitCreates[0]!;
               expect(root.employeeInstanceId).toBe(
@@ -16166,46 +16184,57 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               .getByRole('button', { name: '全部', exact: true })
               .click();
           };
-          async function waitForScheduleCatalog(
+          async function waitForScheduleTask(
             {
               threadId,
               nativeSessionId,
-            }: {
-              threadId: string;
-              nativeSessionId: string;
-            },
-            expected: { taskId: string } | { employeeId: string },
+            }: { threadId: string; nativeSessionId: string },
+            taskId: string,
           ) {
             await page.waitForFunction(
-              ({ threadId, nativeSessionId, expected }) => {
+              ({ threadId, nativeSessionId, taskId }) => {
                 const observed = window.__a6Observed?.inspectSidebar(
                   threadId,
                   nativeSessionId,
                 ).schedule;
-                if (observed?.status !== 'ready' || !observed.settled)
-                  return false;
                 const view = Reflect.get(
                   document,
                   Symbol.for('allrice.d-entry.schedule-directory'),
                 );
-                if ('taskId' in expected)
-                  return (
-                    view?.directory.tasks.some(
-                      (task: { id: string; sessionId: string }) =>
-                        task.id === expected.taskId &&
-                        task.sessionId === nativeSessionId,
-                    ) === true
-                  );
                 return (
+                  observed?.status === 'ready' &&
+                  observed.settled &&
+                  view?.directory.tasks.some(
+                    (task: { id: string; sessionId: string }) =>
+                      task.id === taskId && task.sessionId === nativeSessionId,
+                  ) === true
+                );
+              },
+              { threadId, nativeSessionId, taskId },
+              { timeout: 7000 },
+            );
+          }
+          async function waitForManagerCatalog(previous?: JSHandle<unknown>) {
+            // The employee picker uses the authorized manager snapshot. The
+            // sidebar mark independently observes the native schedule catalog.
+            await page.waitForFunction(
+              ({ employeeInstanceId, workspaceId, previous }) => {
+                const view = Reflect.get(
+                  document,
+                  Symbol.for('allrice.d-entry.schedule-directory'),
+                );
+                return (
+                  view !== previous &&
                   view?.catalog?.manager === true &&
                   view.directory.employees.length > 1 &&
                   view.directory.employees.some(
-                    (employee: { id: string }) =>
-                      employee.id === expected.employeeId,
+                    (employee: { id: string; workspaceId: string }) =>
+                      employee.id === employeeInstanceId &&
+                      employee.workspaceId === workspaceId,
                   )
                 );
               },
-              { threadId, nativeSessionId, expected },
+              { employeeInstanceId, workspaceId, previous },
               { timeout: 7000 },
             );
           }
@@ -16733,7 +16762,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             // Mounting the journal card can start its own native catalog read.
             // Wait for that read and the authorization for this exact task.
             await detail.waitFor();
-            await waitForScheduleCatalog(turnRoot, { taskId: nativeTask.id });
+            await waitForScheduleTask(turnRoot, nativeTask.id);
             await detail.click();
             const taskPane = page.getByRole('complementary', {
               name: '任务详情',
@@ -17339,6 +17368,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const workBeforeAutomation = (await readWorkTree()).counts;
               // The document can still hold a previous manager's catalog.
               // Wait for the read started by this mount before using it.
+              const previousCatalog = await page.evaluateHandle(() =>
+                Reflect.get(
+                  document,
+                  Symbol.for('allrice.d-entry.schedule-directory'),
+                ),
+              );
               const managerCatalog = page.waitForResponse((reply) => {
                 if (reply.url() !== teamRpcUrl || !reply.ok()) return false;
                 const data = reply.request().postDataJSON();
@@ -17349,15 +17384,17 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 );
               });
               void managerCatalog.catch(() => {});
-              await openAutomations();
-              const authorizedCatalog = await (await managerCatalog).json();
-              expect(authorizedCatalog.result.ok).toBe(true);
-              expect(
-                authorizedCatalog.scheduleDirectory.employees.length,
-              ).toBeGreaterThan(1);
-              await waitForScheduleCatalog(created, {
-                employeeId: employeeInstanceId,
-              });
+              try {
+                await openAutomations();
+                const authorizedCatalog = await (await managerCatalog).json();
+                expect(authorizedCatalog.result.ok).toBe(true);
+                expect(
+                  authorizedCatalog.scheduleDirectory.employees.length,
+                ).toBeGreaterThan(1);
+                await waitForManagerCatalog(previousCatalog);
+              } finally {
+                await previousCatalog.dispose();
+              }
               const invalidation = await page.evaluateHandle(() => {
                 const presentation = Symbol.for(
                   'allrice.d-entry.schedule-presentation',
@@ -17428,9 +17465,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   generation,
                   current: withdrew,
                 });
-                await waitForScheduleCatalog(created, {
-                  employeeId: employeeInstanceId,
-                });
+                await waitForManagerCatalog();
                 await chooseEmployeeForAutomation();
               } finally {
                 await invalidation.evaluate((observer) => observer.stop());
