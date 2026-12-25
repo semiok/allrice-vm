@@ -1575,6 +1575,15 @@ suite('4.1 single-document workbench entry', () => {
             contentType: 'text/javascript',
             body: entryScript,
           });
+        if (path === '/api/v1/d-entry/account/entry') {
+          return route.fulfill({
+            json: {
+              kind: 'first-employee',
+              ...coldContext,
+              viewerId: coldContext.actor.id,
+            },
+          });
+        }
         if (path === '/api/v1/employee-instances') {
           posted.push(route.request().postDataJSON().requestId);
           return route.fulfill({
@@ -1587,10 +1596,10 @@ suite('4.1 single-document workbench entry', () => {
           contentType: 'text/html',
           body: posted.length
             ? '<h1>已创建员工</h1>'
-            : '<div id="root"></div><script type="module" src="/entry.js"></script>',
+            : '<!doctype html><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
         });
       });
-      await page.goto(origin + '/empty');
+      await page.goto(origin + '/');
       await page
         .getByRole('button', { name: '创建 AI 员工', exact: true })
         .click();
@@ -1601,7 +1610,13 @@ suite('4.1 single-document workbench entry', () => {
       await dialog
         .getByLabel('使命')
         .fill('验证账号撤权时核对已提交的员工创建回执');
+      const receipt = page.waitForResponse(
+        (reply) =>
+          new URL(reply.url()).pathname === '/api/v1/employee-instances',
+      );
       await dialog.getByRole('button', { name: '确认创建' }).press('Enter');
+      expect((await receipt).headers()[withheldWriteReceiptHeader]).toBe('1');
+      expect(posted).toHaveLength(1);
       await page.getByRole('heading', { name: '已创建员工' }).waitFor();
       expect(posted).toHaveLength(1);
       expect(await dialog.count()).toBe(0);
