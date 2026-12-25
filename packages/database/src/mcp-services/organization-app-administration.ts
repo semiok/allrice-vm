@@ -159,13 +159,17 @@ export async function updateOrganizationFeishuApp(
       } else {
         const credentialKey = key();
         try {
+          const stored = previous.encrypted_app_secret;
+          const disabled = 'sealedRevision' in stored ? stored : undefined;
+          if (disabled && disabled.sealedRevision !== previous.revision - 1)
+            throw Error('Invalid disabled credential revision');
           const secret = unseal(
-            previous.encrypted_app_secret,
+            disabled?.envelope ?? stored,
             credentialKey,
             organizationFeishuSecretAAD(
               organizationId,
               appId,
-              previous.revision,
+              disabled?.sealedRevision ?? previous.revision,
             ),
             true,
           );
