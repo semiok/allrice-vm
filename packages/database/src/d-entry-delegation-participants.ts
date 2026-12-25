@@ -4,7 +4,7 @@ import {
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { ZodError } from 'zod';
-import { activeDEntryA2Write } from './d-entry-a2-write-revocation.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import {
   assertDEntryNativeDistribution,
   projectDEntryEmployeeOrigin,

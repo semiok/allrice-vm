@@ -33,8 +33,8 @@ import {
   withDatabaseShortReadProjection,
 } from './core/client.ts';
 import { withRetryableTransaction } from './core/transaction-retries.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import {
-  activeDEntryA2Write,
   hasUnfinishedDEntryA2Writes,
   recordLockedDEntryA2ScheduleWrite,
   settleDEntryA2WritesAfterVmStop,

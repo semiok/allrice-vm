@@ -5,13 +5,13 @@ import {
   type DEntryAccountVm,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
-import type { ISql, Sql, TransactionSql } from 'postgres';
+import type { Sql, TransactionSql } from 'postgres';
 import { readCurrentPersonVmWakeEmployee } from './capabilities/person-vm-scheduled-wake.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import { readDEntryEmployeeSessionOrigin } from './d-entry-employee-session.ts';
 import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
-import { mcpDispatchCutoff } from './mcp-services/dispatch-cutoff.ts';
 
 export type DEntryA2RevocationScope = { organizationId: string } & (
   | { kind: 'instance'; workspaceId: string; employeeInstanceId: string }
@@ -240,21 +240,6 @@ function hostScope(
   jobId: string,
 ) {
   return tx`${physicalScope(tx, host)} and generation=${host.generation} and job_id=${jobId}`;
-}
-
-/** MCP provider dispatches have a bounded lifetime and an exact receipt.
- * Other registered writes still need physical completion evidence. */
-export function activeDEntryA2Write(sql: ISql, tableAlias: string) {
-  const row = sql(tableAlias);
-  return sql`${row}.finished_at is null and not exists (
-    select 1 from allrice_user_mcp_operation_receipts receipt
-    where receipt.id=${row}.operation_id and receipt.organization_id=${row}.organization_id
-      and receipt.workspace_id=${row}.workspace_id and receipt.person_id=${row}.person_id
-      and receipt.employee_instance_id=${row}.employee_instance_id
-      and receipt.native_session_id=${row}.native_session_id
-      and (receipt.outcome <> 'dispatching'
-        or receipt.created_at <= ${mcpDispatchCutoff(sql)})
-  )`;
 }
 
 /** A Host restart on the same physical VM retains the predecessor's active writes. */

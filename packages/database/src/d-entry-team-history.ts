@@ -19,10 +19,8 @@ import { readDEntryReturnFileProofValidity } from './d-entry-operation-files.ts'
 import { readDEntryMaterialHistory } from './d-entry-material-history.ts';
 import { readDEntryTeamEpoch } from './team-task-plugin.ts';
 import { DataAccessError } from './data.ts';
-import {
-  activeDEntryA2Write,
-  DEntryA2WriteFrozenError,
-} from './d-entry-a2-write-revocation.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
+import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { readContentPrincipal } from './content-maintenance.ts';
 import { readDEntryLoginDispatchDeadlines } from './d-entry-account-model-selection.ts';
 import {

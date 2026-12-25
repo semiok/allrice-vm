@@ -1,6 +1,6 @@
 import type { DEntryAccountHostKey, DEntryAccountVm } from '@allrice/contracts';
 import type { TransactionSql } from 'postgres';
-import { activeDEntryA2Write } from '../d-entry-a2-write-revocation.ts';
+import { activeDEntryA2Write } from '../d-entry-a2-write-activity.ts';
 import { dEntryHostToolOperationOrigins } from '../d-entry-business-authority.ts';
 import { readDEntryTeamReturns } from '../d-entry-team-returns.ts';
 import { steerAttemptKey } from './steer.ts';

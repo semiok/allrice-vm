@@ -23,10 +23,8 @@ import {
 } from './brand-media/server-wiring.ts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
-import {
-  activeDEntryA2Write,
-  DEntryA2WriteFrozenError,
-} from './d-entry-a2-write-revocation.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
+import { DEntryA2WriteFrozenError } from './d-entry-a2-write-revocation.ts';
 import { assertDEntryCutoverAdmission } from './d-entry-account-cutover.ts';
 import {
   assertDEntryAccountHostReader,
