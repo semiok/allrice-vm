@@ -418,6 +418,7 @@ suite(
       const dispatch = vi.fn(prewarm);
       const watch = vi.fn(dEntryHttpDefaults.watch);
       const isCurrent = vi.fn(dEntryHttpDefaults.prewarm.isCurrent!);
+      const startPrewarm = vi.fn(dEntryHttpDefaults.prewarm.prewarm);
       const releaseGates: (() => void)[] = [];
       function gate() {
         const entered = deferred<void>();
@@ -512,7 +513,11 @@ suite(
       const entry = await nativeEntryServer(undefined, {
         ...dEntryHttpDefaults,
         watch,
-        prewarm: { ...dEntryHttpDefaults.prewarm, isCurrent },
+        prewarm: {
+          ...dEntryHttpDefaults.prewarm,
+          isCurrent,
+          prewarm: startPrewarm,
+        },
       });
       const headers = (loginToken: string) => ({
         authorization: `Bearer ${loginToken}`,
@@ -533,6 +538,29 @@ suite(
         expect(response.status).toBe(202);
         return DEntryNativePrewarmAcceptedSchema.parse(await response.json())
           .ticket.operationId;
+      }
+      function nextPrewarmCompletion(stage: 'worker' | 'vm' = 'worker') {
+        const operation = stage === 'vm' ? dispatch : startPrewarm;
+        const index = operation.mock.calls.length;
+        return () =>
+          vi.waitFor(
+            () => {
+              const result = operation.mock.settledResults[index];
+              if (!result || result.type === 'incomplete')
+                throw Error(
+                  `Prewarm ${stage} operation ${index + 1} did not finish`,
+                );
+            },
+            { timeout: 5_000, interval: 20 },
+          );
+      }
+      async function openColdTicket(loginToken = login.token) {
+        // Join only physical startup. The editor proof and HTTP publication
+        // still have to finish under the original status deadline.
+        const complete = nextPrewarmCompletion('vm');
+        const operationId = await openTicket(loginToken);
+        await complete();
+        return operationId;
       }
       async function status(
         operationId: string,
@@ -630,9 +658,25 @@ suite(
         failImageCreation = false;
         failRuntimeStart = false;
         for (const release of releaseGates) release();
-        try {
-          await entry.close();
-          await runtime.close();
+        const failures: unknown[] = [];
+        async function cleanup(operation: () => unknown) {
+          try {
+            await operation();
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+        await cleanup(() => entry.close());
+        await cleanup(() => runtime.close());
+        if (failures.length === 0) await cleanup(purgeRetainedDisk);
+        await cleanup(uninstallData);
+        await cleanup(() => current.close());
+        service = originalService;
+        store = originalStore;
+        if (failures.length)
+          throw new AggregateError(failures, 'Prewarm fixture cleanup failed');
+
+        async function purgeRetainedDisk() {
           const persisted = await store.read(personId);
           if (persisted?.diskRetained) {
             if (predecessor && persisted.phase === 'starting') {
@@ -659,11 +703,6 @@ suite(
             await purge(persisted.vmId);
             nativeStates.delete(persisted.vmId);
           }
-        } finally {
-          uninstallData();
-          await current.close();
-          service = originalService;
-          store = originalStore;
         }
       }
       return {
@@ -681,6 +720,8 @@ suite(
         pauseAfterLeaseClaim,
         open,
         openTicket,
+        openColdTicket,
+        nextPrewarmCompletion,
         status,
         ready,
         row,
@@ -707,6 +748,7 @@ suite(
             scenario === 'pending reopen' ? f.pauseDispatch() : undefined;
           if (pending) expect((await f.create()).phase).toBe('stopped');
           else failImageCreation = true;
+          const completeOriginal = f.nextPrewarmCompletion();
           const originalTicket = await f.openTicket();
           if (pending) {
             await pending.entered.promise;
@@ -715,6 +757,7 @@ suite(
               json: { state: 'starting' },
             });
           } else {
+            await completeOriginal();
             await vi.waitFor(async () =>
               expect(await f.status(originalTicket)).toEqual(failedTicket),
             );
@@ -741,6 +784,7 @@ suite(
           if (pending) {
             pending.resume.resolve();
             expect(await pending.finished.promise).toBe(false);
+            await completeOriginal();
           }
           expect(await f.status(originalTicket)).toEqual(expiredTicket);
           expect(f.dispatch).toHaveBeenCalledTimes(2);
@@ -756,6 +800,7 @@ suite(
       const f = await prewarmDeletionTarget();
       try {
         const paused = f.pauseCreate('after');
+        const completeOriginal = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const predecessor = await f.row();
@@ -785,7 +830,7 @@ suite(
         expect(await f.status(original)).toEqual(expiredTicket);
         await f.purge(predecessor.vmId);
         expect(await f.deletionFence()).toBe(fence);
-        const replacement = await f.openTicket();
+        const replacement = await f.openColdTicket();
         expect(replacement).not.toBe(original);
         expect(await f.ready(replacement)).toMatchObject({
           vmId: expect.not.stringContaining(predecessor.vmId),
@@ -794,6 +839,7 @@ suite(
         expect(await f.deletionFence()).toBe(fence);
         expect(await f.status(original)).toEqual(expiredTicket);
         paused.resume.resolve();
+        await completeOriginal();
         expect(await f.status(original)).toEqual(expiredTicket);
         expect(f.proof).toHaveBeenCalledOnce();
       } finally {
@@ -805,11 +851,12 @@ suite(
       const f = await prewarmDeletionTarget();
       try {
         const paused = f.pauseDispatch();
+        const completeOriginal = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const independent = (await createSession(f.personId)).token;
         failImageCreation = true;
-        const failed = await f.openTicket(independent);
+        const failed = await f.openColdTicket(independent);
         await vi.waitFor(async () =>
           expect(await f.status(failed, independent)).toEqual(failedTicket),
         );
@@ -817,12 +864,13 @@ suite(
         const predecessor = await f.row();
         await f.purge(predecessor.vmId);
         // No GET ever looked at the original ticket or saw the tombstone.
-        const replacement = await f.openTicket(independent);
+        const replacement = await f.openColdTicket(independent);
         const binding = await f.ready(replacement, independent);
         expect(binding.leaseEpoch).toBe(1);
         expect(binding.vmId).not.toBe(predecessor.vmId);
         paused.resume.resolve();
         expect(await paused.finished.promise).toBe(false);
+        await completeOriginal();
         expect(await f.status(original)).toEqual(expiredTicket);
         expect(f.proof).toHaveBeenCalledOnce();
       } finally {
@@ -835,6 +883,7 @@ suite(
       try {
         const prior = await f.create();
         const paused = f.pauseDispatch();
+        const completeOriginal = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const retain = {
@@ -854,7 +903,7 @@ suite(
         expect(fence).toBeTruthy();
         expect((await post(token, retain)).status).toBe(200);
         expect(await f.deletionFence()).toBe(fence);
-        const restored = await f.openTicket();
+        const restored = await f.openColdTicket();
         expect(restored).not.toBe(original);
         expect(await f.ready(restored)).toMatchObject({
           vmId: prior.vmId,
@@ -863,6 +912,7 @@ suite(
         expect(await f.deletionFence()).toBe(fence);
         paused.resume.resolve();
         expect(await paused.finished.promise).toBe(false);
+        await completeOriginal();
         expect(await f.status(original)).toEqual(expiredTicket);
         expect(f.proof).toHaveBeenCalledOnce();
       } finally {
@@ -875,6 +925,7 @@ suite(
       try {
         const diskAttemptsBefore = diskCreateAttempts;
         const paused = f.pauseDispatch();
+        const complete = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const prior = await f.create();
@@ -882,6 +933,7 @@ suite(
         failRuntimeStart = true;
         paused.resume.resolve();
         expect(await paused.finished.promise).toBe(false);
+        await complete();
         expect(await f.row()).toMatchObject({
           vmId: prior.vmId,
           leaseEpoch: 1,
@@ -907,6 +959,7 @@ suite(
         const f = await prewarmDeletionTarget();
         try {
           const paused = f.pauseCreate(stage);
+          const completeOlder = f.nextPrewarmCompletion();
           const older = await f.openTicket();
           const entered = new AbortController();
           try {
@@ -962,6 +1015,7 @@ suite(
           const healthy = await f.leaseRowVersion();
           expect(healthy.lease_owner).toBeNull();
           paused.resume.resolve();
+          await completeOlder();
           await vi.waitFor(async () => {
             expect(await f.status(older)).toEqual(
               stage === 'after' ? failedTicket : expiredTicket,
@@ -988,6 +1042,7 @@ suite(
       try {
         expect(await store.read(f.personId)).toBeNull();
         const paused = f.pauseCreate('after');
+        const complete = f.nextPrewarmCompletion('vm');
         const original = await f.openTicket();
         await paused.entered.promise;
         const reserved = await f.row();
@@ -1010,6 +1065,7 @@ suite(
         expect(f.dispatch).toHaveBeenCalledOnce();
         expect(f.proof).not.toHaveBeenCalled();
         paused.resume.resolve();
+        await complete();
         expect(await f.ready(original)).toMatchObject({
           vmId: reserved.vmId,
           leaseEpoch: 1,
@@ -1114,7 +1170,7 @@ suite(
             }),
           ]);
           expect(await store.read(f.personId)).toBeNull();
-          const starter = await f.openTicket(independent);
+          const starter = await f.openColdTicket(independent);
           const binding = await f.ready(starter, independent);
           const healthy = await f.leaseRowVersion();
           expect(healthy.lease_owner).toBeNull();
@@ -1186,6 +1242,7 @@ suite(
               throw new PersonVmError('RUNTIME_NOT_READY');
             },
           );
+          const completeHot = f.nextPrewarmCompletion();
           const hot = await f.openTicket();
           await proving.promise;
           const threadChecks = vi.fn();
@@ -1243,6 +1300,7 @@ suite(
           }
           finish.resolve();
           if (waiting) {
+            await completeHot();
             await vi.waitFor(async () =>
               expect(await f.status(hot)).toEqual(failedTicket),
             );
@@ -1305,7 +1363,7 @@ suite(
           ),
       );
       try {
-        const binding = await f.ready(await f.openTicket());
+        const binding = await f.ready(await f.openColdTicket());
         const healthy = await f.leaseRowVersion();
         const watch = f.watch.getMockImplementation()!;
         f.watch.mockImplementationOnce(async (...args) => {
@@ -1386,7 +1444,7 @@ suite(
         let releaseStop: (() => void) | undefined;
         let stopping: Promise<void> | undefined;
         try {
-          const binding = await f.ready(await f.openTicket());
+          const binding = await f.ready(await f.openColdTicket());
           const prove = f.proof.getMockImplementation()!;
           f.proof.mockImplementationOnce(async (...args) => {
             await finishProof.promise;
@@ -1540,7 +1598,7 @@ suite(
             return;
           }
 
-          const prior = await f.ready(await f.openTicket());
+          const prior = await f.ready(await f.openColdTicket());
           nativeStates.set(prior.vmId, 'stopped');
           // Emulate a prior worker loss before it published running. Its exact
           // stopped instance, retained disk and port receipt are from real startup.
@@ -1640,7 +1698,6 @@ suite(
           json: { state: 'starting' },
         });
         replacement.resume.resolve();
-        // Join the replacement start before timing its HTTP publication.
         expect(
           await vi.waitFor(() => replacement.finished.promise, startupWait),
         ).toBe(true);

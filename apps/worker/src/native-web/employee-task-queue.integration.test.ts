@@ -2901,7 +2901,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     report?: () => Promise<void>,
     pool?: typeof isolated.db,
     options: {
-      beforePeerWrite?(signal: AbortSignal): Promise<void>;
       beforePayload?(signal: AbortSignal): Promise<void>;
       beforeTerminal?(signal: AbortSignal): Promise<void>;
       messages?: GenerateOptions['messages'];
@@ -2999,7 +2998,6 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       ) => {
         expect(database.getDatabase()).toBe(pool);
         expect(transaction).toBeUndefined();
-        await options.beforePeerWrite?.(active);
         let committedBackend: number | undefined;
         await withAccountModelDispatchTransaction(
           true,
@@ -3319,31 +3317,10 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const operations: Promise<unknown>[] = [];
       const startup = new AbortController();
       const active = AbortSignal.any([caller, startup.signal]);
-      const ready = deferred();
-      const release = deferred();
-      let arrived = 0;
-      const beforePeerWrite = (checking: AbortSignal) => {
-        if (++arrived === 2) ready.resolve();
-        return waitForPromptFact(release.promise, checking);
-      };
+      const streams: Promise<unknown>[] = [];
       try {
-        const siblingGateway = await openModelInboxGateway(
-          sibling,
-          undefined,
-          pool,
-          { beforePeerWrite },
-        );
-        peers.push(siblingGateway);
-        const otherGateway = await openModelInboxGateway(
-          other,
-          undefined,
-          pool,
-          { beforePeerWrite },
-        );
-        peers.push(otherGateway);
-        // Arm both transports through pre-connect observation before starting
-        // the contention window. Each peer still borrows its business
-        // connection and commits the real provider write inside that window.
+        peers.push(await openModelInboxGateway(sibling, undefined, pool));
+        peers.push(await openModelInboxGateway(other, undefined, pool));
         active.throwIfAborted();
         const preparation = peers.map((peer) => peer.prepare(active));
         operations.push(...preparation);
@@ -3351,30 +3328,25 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Promise.all(preparation),
           AbortSignal.any([active, AbortSignal.timeout(8_000)]),
         );
-        const writes = peers.map((peer) => peer.collect(false, active));
-        operations.push(...writes);
-        const completed = Promise.all(writes);
-        const premature = completed.then(() => {
-          throw Error(
-            'The peer writes finished before the barrier was released',
-          );
-        });
-        await waitForPromptFact(
-          Promise.race([ready.promise, premature]),
-          AbortSignal.any([active, AbortSignal.timeout(8_000)]),
-        );
-        for (const peer of peers) {
-          expect(peer.body).toHaveLength(0);
-          expect(peer.writerBackends.size).toBe(0);
-        }
         await scenario(async (checking) => {
           checking.throwIfAborted();
-          release.resolve();
+          // Start both streams once the Guest is blocked and any PostgreSQL
+          // probes have finished. Their first-write proofs are then fresh when
+          // they borrow the business connections.
+          for (const peer of peers) {
+            expect(peer.body).toHaveLength(0);
+            expect(peer.writerBackends.size).toBe(0);
+          }
+          streams.push(...peers.map((peer) => peer.collect(false, active)));
+          operations.push(...streams);
           // Wait for the provider body and the committed PostgreSQL write
           // inside the barrier. Join the full streams after the Guest resumes.
           const firstWrites = Promise.all(peers.map((peer) => peer.firstWrite));
           await waitForPromptFact(
-            Promise.race([firstWrites, completed.then(() => firstWrites)]),
+            Promise.race([
+              firstWrites,
+              Promise.all(streams).then(() => firstWrites),
+            ]),
             checking,
           );
           for (const peer of peers) {
@@ -3383,7 +3355,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             expect(peer.providerWrites).toBe(1);
           }
         });
-        await completed;
+        await Promise.all(streams);
         for (const peer of peers) expect(peer.providerWrites).toBe(1);
       } finally {
         startup.abort();
