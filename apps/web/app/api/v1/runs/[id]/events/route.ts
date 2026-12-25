@@ -176,8 +176,7 @@ async function streamEvents(input: {
           break;
         }
         sequence = pending.at(-1)!.sequence;
-        for (const _event of pending)
-          incrementChatFlowMetric('eventsDelivered');
+        incrementChatFlowMetric('eventsDelivered', pending.length);
       }
       const nextEvents = await listRunEvents(
         context,

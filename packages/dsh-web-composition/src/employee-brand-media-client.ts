@@ -135,6 +135,12 @@ export function createEmployeeBrandMediaClient(
     const error = failure.success ? failure.data.error : undefined;
     active.throwIfAborted();
     if (
+      response.status === 403 &&
+      response.headers.get(sessionRevocationReasonHeader) ===
+        accountDisabledCode
+    )
+      notifyAccountDisabled(response.headers.get(accountEntrySessionHeader));
+    if (
       response.status === 401 ||
       (url.startsWith(root) &&
         (response.status === 403 ||

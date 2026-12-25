@@ -92,6 +92,9 @@ export async function updateOrganizationFeishuApp(
       organizationFeishuSecretAAD(organizationId, value.appId, revision),
       true,
     );
+  } else {
+    // Reject a stale or unauthorized issuer before taking the target lock.
+    await requireCurrentPlatformAdmin(context, database, false);
   }
   options.signal.throwIfAborted();
   return database.begin(async (tx) => {

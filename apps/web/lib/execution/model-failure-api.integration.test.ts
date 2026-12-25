@@ -77,7 +77,7 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
   const secret = 'sk-synthetic-private';
   const overload = 'Our servers are currently overloaded';
   async function seed(code: string | null, message: string, receipt = false) {
-    const f = await createCompletedRunFixture(db.db);
+    const f = await createCompletedRunFixture(db.db, { authenticated: true });
     const idempotencyKey = randomUUID();
     await db.db`insert into allrice_jobs(id,organization_id,workspace_id,owner_id,run_id,status,idempotency_key,timeout_at,payload,last_error_code,last_error_message)
       values(${randomUUID()},${f.org},${f.workspace},${f.user},${f.run},${code ? 'failed' : 'succeeded'},${idempotencyKey},now()+interval '1 hour',
@@ -181,83 +181,83 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
     for (const item of sensitive) expect(body).not.toContain(item);
     return body;
   }
+  it('drops staged protected SSE bytes when the account freeze commits before publication', async () => {
+    const f = await seed(null, 'fixture');
+    const login = await createSession(f.user);
+    const context = (await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    }))!;
+    auth.context = context;
+    await db.db`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+    values(${f.org},${f.workspace},${f.run},100,'run.succeeded',
+      ${json({ text: 'protected-queued-sse-marker' })})`;
+    let locked!: () => void;
+    let publishObserved!: () => void;
+    let commit!: () => void;
+    const writerReady = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const atPublication = new Promise<void>((resolve) => {
+      publishObserved = resolve;
+    });
+    const allowCommit = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    const debug = db.db.options.debug;
+    const request = new AbortController();
+    const writer = db.db.begin(async (tx) => {
+      await tx`select id from allrice_users where id=${f.user} for update`;
+      locked();
+      await allowCommit;
+      await tx`update allrice_sessions set revoked_at=clock_timestamp(),
+      revocation_reason='account_disabled' where id=${login.id}`;
+      await tx`update allrice_users set status='disabled' where id=${f.user}`;
+    });
+    void writer.catch(() => {});
+    try {
+      await Promise.race([writerReady, writer]);
+      db.db.options.debug = (_, sql) => {
+        if (sql.includes('principal(session_id,user_id)')) publishObserved();
+      };
+      const response = await eventsGet(
+        new Request(
+          `http://localhost/api/v1/runs/${f.run}/events?workspaceId=${f.workspace}`,
+          {
+            headers: {
+              accept: 'text/event-stream',
+              'last-event-id': `${f.run}:99`,
+            },
+            signal: request.signal,
+          },
+        ),
+        { params: Promise.resolve({ id: f.run }) },
+      );
+      expect(response.status).toBe(200);
+      const body = response.text();
+      void body.catch(() => {});
+      await Promise.race([
+        atPublication,
+        body.then(() => {
+          throw Error('The stream finished before hitting its login gate');
+        }),
+      ]);
+      commit();
+      await writer;
+      const result = await body;
+      expect(result).toContain('event: account-disabled');
+      expect(result).toContain('ACCOUNT_DISABLED');
+      expect(result).not.toContain('protected-queued-sse-marker');
+    } finally {
+      commit();
+      request.abort();
+      db.db.options.debug = debug;
+      await writer.catch(() => {});
+    }
+  });
+
   for (const kind of ['legacy', 'unknown', 'unproven'] as const) {
     const fixture = () => ({ legacy, unknown, unproven })[kind];
-    it('drops staged protected SSE bytes when the account freeze commits before publication', async () => {
-      const f = await seed(null, 'fixture');
-      const login = await createSession(f.user);
-      const context = (await authenticateSession(login.token, {
-        organizationId: f.org,
-        workspaceId: f.workspace,
-      }))!;
-      auth.context = context;
-      await db.db`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
-      values(${f.org},${f.workspace},${f.run},100,'run.succeeded',
-        ${json({ text: 'protected-queued-sse-marker' })})`;
-      let locked!: () => void;
-      let publishObserved!: () => void;
-      let commit!: () => void;
-      const writerReady = new Promise<void>((resolve) => {
-        locked = resolve;
-      });
-      const atPublication = new Promise<void>((resolve) => {
-        publishObserved = resolve;
-      });
-      const allowCommit = new Promise<void>((resolve) => {
-        commit = resolve;
-      });
-      const debug = db.db.options.debug;
-      const request = new AbortController();
-      const writer = db.db.begin(async (tx) => {
-        await tx`select id from allrice_users where id=${f.user} for update`;
-        locked();
-        await allowCommit;
-        await tx`update allrice_sessions set revoked_at=clock_timestamp(),
-        revocation_reason='account_disabled' where id=${login.id}`;
-        await tx`update allrice_users set status='disabled' where id=${f.user}`;
-      });
-      void writer.catch(() => {});
-      try {
-        await Promise.race([writerReady, writer]);
-        db.db.options.debug = (_, sql) => {
-          if (sql.includes('principal(session_id,user_id)')) publishObserved();
-        };
-        const response = await eventsGet(
-          new Request(
-            `http://localhost/api/v1/runs/${f.run}/events?workspaceId=${f.workspace}`,
-            {
-              headers: {
-                accept: 'text/event-stream',
-                'last-event-id': `${f.run}:99`,
-              },
-              signal: request.signal,
-            },
-          ),
-          { params: Promise.resolve({ id: f.run }) },
-        );
-        expect(response.status).toBe(200);
-        const body = response.text();
-        void body.catch(() => {});
-        await Promise.race([
-          atPublication,
-          body.then(() => {
-            throw Error('The stream finished before hitting its login gate');
-          }),
-        ]);
-        commit();
-        await writer;
-        const result = await body;
-        expect(result).toContain('event: account-disabled');
-        expect(result).toContain('ACCOUNT_DISABLED');
-        expect(result).not.toContain('protected-queued-sse-marker');
-      } finally {
-        commit();
-        request.abort();
-        db.db.options.debug = debug;
-        await writer.catch(() => {});
-      }
-    });
-
     it(`${kind}: public Run GET returns safe advice with the unchanged code`, async () => {
       const f = fixture();
       auth.context = f.owner;
