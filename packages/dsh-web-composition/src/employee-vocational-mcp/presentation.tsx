@@ -30,6 +30,8 @@ export function mcpServiceCardMeta(service: McpService) {
     const label = service.externalAccountLabel?.trim();
     return label ? `已绑定 · ${label}` : '已绑定账号';
   }
+  if (service.appKey === 'feishu' && service.status === 'expired')
+    return '需要重新授权';
   return service.appKey === 'gmail'
     ? 'Google 邮箱授权'
     : service.authorizationLabel;
@@ -38,7 +40,12 @@ export function mcpServiceCardMeta(service: McpService) {
 export function mcpServiceSubtitle(service: McpService) {
   if (service.status === 'not_connected' || service.status === 'revoked')
     return '未连接';
-  const status = service.status === 'active' ? '已连接' : '授权已过期';
+  const status =
+    service.status === 'active'
+      ? '已连接'
+      : service.appKey === 'feishu'
+        ? '需要重新授权'
+        : '授权已过期';
   const label = service.externalAccountLabel?.trim();
   return label ? `${status} · ${label}` : status;
 }

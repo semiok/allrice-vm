@@ -74,10 +74,14 @@ function mcpCandidate(tx: Transaction, entry: TurnHost) {
           on c.app_key='feishu' and f.organization_id=c.organization_id and f.provider='feishu'
         where c.organization_id=q.organization_id and c.workspace_id=q.workspace_id
           and c.person_id=q.person_id and c.status='active'
-          and (c.app_key<>'feishu' or case when f.provider is null then
-            org.id=${bplabsFeishuOrganizationId} and org.slug='bplabs' and c.oauth_app_revision=0
-            else f.enabled and f.encrypted_app_secret is not null
-              and f.app_id=c.oauth_app_id and f.revision=c.oauth_app_revision end)
+          and (c.app_key<>'feishu' or (
+            cardinality(c.feishu_tool_grants)>0
+            and (not c.refresh_unconfirmed or c.refresh_lease_until>clock_timestamp())
+            and case when f.provider is null then
+              org.id=${bplabsFeishuOrganizationId} and org.slug='bplabs' and c.oauth_app_revision=0
+              else f.enabled and f.encrypted_app_secret is not null
+                and f.app_id=c.oauth_app_id and f.revision=c.oauth_app_revision end
+          ))
           and not exists (
             select 1 from allrice_user_mcp_employee_exclusions x
             where x.organization_id=c.organization_id and x.workspace_id=c.workspace_id

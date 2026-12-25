@@ -19,6 +19,7 @@ export {
   type OrganizationFeishuSettings,
 } from './organization-apps.ts';
 export {
+  connectionStatus,
   readMcpServiceDirectory,
   readMcpServiceDirectoryForPublication,
   projectMcpServiceDirectory,

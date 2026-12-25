@@ -1,7 +1,112 @@
 import { expect, it, vi } from 'vitest';
 import { feishuTools } from './feishu-tools.js';
 import { feishuAllowsTool } from './feishu-scopes.js';
-import { executeFeishuTool, providerModelText } from './execute.js';
+import {
+  executeFeishuTool,
+  executeHostedTool,
+  McpProviderNotAccepted,
+  providerModelText,
+} from './execute.js';
+
+function hostedResult(response: Response) {
+  return executeHostedTool({
+    fetchProvider: async () => response,
+    tool: { slug: 'GMAIL_SEND_EMAIL', version: 'fixture', arguments: {} },
+    config: {
+      apiKey: 'fixture-key',
+      entitySecret: 'fixture-secret',
+      authConfigId: 'fixture',
+    },
+    accountId: 'ca_fixture',
+    scope: {
+      organizationId: 'org',
+      workspaceId: 'work',
+      personId: 'person',
+      loginSessionId: 'login',
+    },
+    signal: new AbortController().signal,
+  });
+}
+
+it.each([
+  [200, { successful: false, error: 'Validation failed', log_id: null }],
+  [
+    400,
+    {
+      error: {
+        message: 'Validation failed',
+        code: 999999,
+        slug: 'unknown',
+        status: 400,
+      },
+    },
+  ],
+  [
+    404,
+    {
+      error: {
+        message: 'Execution lookup failed',
+        code: 1803,
+        slug: 'ConnectedAccountError',
+        status: 404,
+      },
+    },
+  ],
+  [
+    400,
+    { successful: false, error: { code: 1000, slug: 'invalid', status: 400 } },
+  ],
+  [400, { error: { code: 1800, slug: 'invalid', status: 404 } }],
+  [422, { error: 'Validation failed' }],
+  [429, { error: { code: 7800, slug: 'limit', status: 429 } }],
+  [502, { error: { code: 1000, slug: 'upstream', status: 502 } }],
+] as const)(
+  'keeps ambiguous Composio HTTP %s outcomes out of the rejection class',
+  async (status, body) => {
+    const call = hostedResult(Response.json(body, { status }));
+    await expect(call).rejects.toThrow('MCP_PROVIDER_UNAVAILABLE');
+    await expect(call).rejects.not.toBeInstanceOf(McpProviderNotAccepted);
+  },
+);
+
+it.each(['', ' \t ', null])(
+  'accepts a successful Composio execution with an empty error value %j',
+  async (error) => {
+    await expect(
+      hostedResult(
+        Response.json({ successful: true, error, data: { sent: true } }),
+      ),
+    ).resolves.toMatchObject({ kind: 'data', value: { sent: true } });
+  },
+);
+
+it.each([
+  [400, 3702, 'parameters'],
+  [404, 1800, 'resource'],
+] as const)(
+  'recognizes structured HTTP %s pre-dispatch rejection without a slug',
+  async (status, code, reason) => {
+    const result = hostedResult(
+      Response.json(
+        { error: { code, status, errors: [{ field: 'target' }] } },
+        { status },
+      ),
+    );
+    await expect(result).rejects.toBeInstanceOf(McpProviderNotAccepted);
+    await expect(result).rejects.toMatchObject({ reason });
+  },
+);
+
+it.each([400, 404])(
+  'normalizes a non-JSON Composio HTTP %s response',
+  async (status) => {
+    await expect(
+      hostedResult(
+        new Response('<html>Upstream unavailable</html>', { status }),
+      ),
+    ).rejects.toMatchObject({ code: 'MCP_PROVIDER_UNAVAILABLE' });
+  },
+);
 
 it('resolves a knowledge-base file, rechecks authority and downloads only from the official fixed Feishu path', async () => {
   const tool = feishuTools.find(
