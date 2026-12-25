@@ -101,22 +101,24 @@ it(
       AbortSignal.timeout(5_000),
     );
     expect(trajectory).toMatchObject({
-      journal: 'available',
-      events: expect.arrayContaining([
-        expect.objectContaining({
-          lane: 'input',
-          text: 'Find the journal corpus once.',
-        }),
-        expect.objectContaining({
-          lane: 'prepare',
-          kind: 'system/message',
-          text: null,
-        }),
-        expect.objectContaining({
-          lane: 'tool',
-          text: 'journal-corpus-result',
-        }),
-      ]),
+      value: {
+        journal: 'available',
+        events: expect.arrayContaining([
+          expect.objectContaining({
+            lane: 'input',
+            text: 'Find the journal corpus once.',
+          }),
+          expect.objectContaining({
+            lane: 'prepare',
+            kind: 'system/message',
+            text: null,
+          }),
+          expect.objectContaining({
+            lane: 'tool',
+            text: 'journal-corpus-result',
+          }),
+        ]),
+      },
     });
     const retainedMarker = join(home, 'retained-guest-fixture');
     const moduleDirectory = join(
