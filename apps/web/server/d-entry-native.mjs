@@ -1,3 +1,4 @@
+import { deploymentPortal, readBrowserSessionCookie } from './portal-hosts.mjs';
 /* global AbortController, clearInterval, fetch, setInterval */
 import { Buffer } from 'node:buffer';
 import console from 'node:console';
@@ -592,14 +593,8 @@ export function createDEntryNativeGateway({
           // This name is the existing Web session cookie (identity/session.ts),
           // not a native Cookie. The actual Web probe and Worker authenticate it.
           rejection = 401;
-          const values = String(request.headers.cookie ?? '')
-            .split(';')
-            .map((value) => value.trim())
-            .filter((value) => value.startsWith('allrice_session='));
-          if (values.length !== 1) throw Error('D_ENTRY_SESSION_REQUIRED');
-          const token = values[0].slice('allrice_session='.length);
-          if (!/^[A-Za-z0-9_-]{16,4096}$/.test(token))
-            throw Error('D_ENTRY_SESSION_REQUIRED');
+          const token = readBrowserSessionCookie(request.headers.cookie);
+          if (!token) throw Error('D_ENTRY_SESSION_REQUIRED');
           rejection = 503;
           // Only our own Web loopback receives the original browser Cookie;
           // portal and current tenant authentication stays at its normal owner.
@@ -685,6 +680,10 @@ export function createDEntryNativeGateway({
                 response.headers.get(accountPublicationKindHeader) ?? undefined,
               )
             : undefined;
+          if (account && deploymentPortal() && !accountKind) {
+            await rejectHttp(403);
+            return;
+          }
           // Sign only the internal account relay that installs the final PG
           // publication gate. The browser's upgrade headers never supply this.
           const webPublicationSignature =

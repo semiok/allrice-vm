@@ -1,4 +1,5 @@
 import { execFile } from 'node:child_process';
+import { readLinuxProcesses } from '@allrice/person-vm';
 import { promisify } from 'node:util';
 
 async function osRead(file: string, args: string[], signal: AbortSignal) {
@@ -13,6 +14,27 @@ async function osRead(file: string, args: string[], signal: AbortSignal) {
 }
 
 async function processes(signal: AbortSignal, environment = false) {
+  if (process.platform === 'linux')
+    return (
+      await readLinuxProcesses(signal, {
+        environment,
+        allUsers: !environment,
+      })
+    ).map(({ pid, parent, uid, live, argv, environment: owner, start }) => ({
+      pid,
+      parent,
+      uid,
+      live,
+      start,
+      command: environment
+        ? [
+            ...argv,
+            ...(owner ?? []).filter((entry) =>
+              entry.startsWith('ALLRICE_ACCOUNT_PG_READER_OWNER='),
+            ),
+          ].join(' ')
+        : (argv[0]?.split('/').at(-1) ?? ''),
+    }));
   const rows = await osRead(
     '/bin/ps',
     [
@@ -33,6 +55,7 @@ async function processes(signal: AbortSignal, environment = false) {
       uid: Number(fields[3]),
       live: !fields[4]!.startsWith('Z'),
       command: fields[5]!.trimEnd(),
+      start: undefined,
     };
   });
 }
@@ -43,7 +66,8 @@ export async function legacyReaderOwnerExited(
   owner: string,
   signal: AbortSignal,
 ) {
-  if (process.platform !== 'darwin') return 'unknown';
+  if (process.platform !== 'darwin' && process.platform !== 'linux')
+    return 'unknown';
   const marker = `ALLRICE_ACCOUNT_PG_READER_OWNER=${owner}`;
   const rows = await processes(signal, true);
   const sameOwner = (command: string) =>
@@ -92,29 +116,51 @@ export async function sampleLocalPostmaster(
   backendPid: number,
   signal: AbortSignal,
 ) {
-  if (process.platform !== 'darwin') return;
+  if (process.platform !== 'darwin' && process.platform !== 'linux') return;
   const rows = await processes(signal);
-  const parent = rows.find(({ pid }) => pid === backendPid)?.parent;
-  if (
-    !parent ||
-    !rows.some(
-      ({ pid, uid, command, live }) =>
-        pid === parent &&
-        uid === process.getuid?.() &&
-        command === 'postgres' &&
-        live,
-    )
-  )
+  const witness = rows.find(({ pid, live }) => pid === backendPid && live);
+  const postmaster = rows.find(({ pid }) => pid === witness?.parent);
+  if (!witness || !postmaster?.live || postmaster.command !== 'postgres')
     return;
-  const listen = await osRead(
-    '/usr/sbin/lsof',
-    ['-nP', '-Fp', `-iTCP:${port}`, '-sTCP:LISTEN'],
-    signal,
-  );
-  const owners = listen.filter((line) => /^p\d+$/.test(line));
-  if (owners.length !== 1 || owners[0] !== `p${parent}`) return;
+  const parent = postmaster.pid;
+  if (process.platform === 'linux') {
+    if (witness.uid !== postmaster.uid || !postmaster.start || !witness.start)
+      return;
+    try {
+      const reply = await osRead(
+        '/usr/bin/sudo',
+        [
+          '-n',
+          '--',
+          '/usr/local/libexec/allrice-storage-linux',
+          'prove-local-postmaster',
+          String(port),
+          String(backendPid),
+        ],
+        signal,
+      );
+      if (
+        reply.length !== 1 ||
+        reply[0] !== JSON.stringify([parent, postmaster.start, witness.start])
+      )
+        return;
+    } catch {
+      signal.throwIfAborted();
+      return;
+    }
+  } else {
+    if (postmaster.uid !== process.getuid?.()) return;
+    const listen = await osRead(
+      '/usr/sbin/lsof',
+      ['-nP', '-Fp', `-iTCP:${port}`, '-sTCP:LISTEN'],
+      signal,
+    );
+    const owners = listen.filter((line) => /^p\d+$/.test(line));
+    if (owners.length !== 1 || owners[0] !== `p${parent}`) return;
+  }
   return {
     parent,
+    start: postmaster.start,
     children: rows
       .filter((row) => row.parent === parent && row.live)
       .map(({ pid }) => pid),
@@ -122,14 +168,21 @@ export async function sampleLocalPostmaster(
 }
 
 export async function childrenExited(
-  parent: number,
+  sample: { parent: number; start?: string },
   pids: readonly number[],
   signal: AbortSignal,
 ) {
-  return (
-    !pids.length ||
-    !(await processes(signal)).some(
-      (row) => row.live && row.parent === parent && pids.includes(row.pid),
+  if (!pids.length) return true;
+  const rows = await processes(signal);
+  if (
+    process.platform === 'linux' &&
+    !rows.some(
+      (row) =>
+        row.live && row.pid === sample.parent && row.start === sample.start,
     )
+  )
+    return false;
+  return !rows.some(
+    (row) => row.live && row.parent === sample.parent && pids.includes(row.pid),
   );
 }

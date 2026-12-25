@@ -281,7 +281,7 @@ ALLRICE_SMOKE_BASE_URL="http://127.0.0.1:${proxy_port}" \
     const origin = new URL(baseUrl).origin;
     const loginRes = await fetch(`${baseUrl}/api/v1/auth/login`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { "content-type": "application/json", origin },
       body: JSON.stringify({
         email: "phase0-smoke@example.com",
         password: "allrice-smoke-password",

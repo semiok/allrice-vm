@@ -86,6 +86,12 @@ export interface VmLease {
           authorizeDeletion?: PlatformVmDeletionAuthorization;
         },
   ): Promise<void>;
+  /** Publish running only while its launch authority is pinned on this lease session. */
+  saveRunningWithAuthority?(
+    row: VmRecord,
+    audit: VmAudit,
+    authorize: (tx: postgres.TransactionSql) => Promise<void>,
+  ): Promise<void>;
   /** Returns whether the replaced generation had already released capacity. */
   reserveStartup?(row: VmRecord, audit?: VmAudit): Promise<boolean>;
   guard(expected?: DiskPoolOwner): Promise<void>;
@@ -1638,6 +1644,22 @@ export class PostgresPersonVmStore implements PersonVmStore {
           );
           return value;
         },
+        saveRunningWithAuthority: (record, audit, authorize) =>
+          session.query(() =>
+            sql.begin('isolation level read committed', async (tx) => {
+              if (
+                reviewOnly ||
+                erasing ||
+                !ownsDurable ||
+                record.phase !== 'running' ||
+                record.personId !== personId
+              )
+                throw new PersonVmError('LEASE_LOST');
+              await tx`select set_config('lock_timeout', '400ms', true), set_config('statement_timeout', '1200ms', true)`;
+              await authorize(tx);
+              await saveRecord(record, tx, audit);
+            }),
+          ),
         ...(this.capacity === undefined
           ? {}
           : {

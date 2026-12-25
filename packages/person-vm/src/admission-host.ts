@@ -228,6 +228,11 @@ export class PersonVmAdmissionHost
         signal: AbortSignal,
       ): Promise<boolean>;
       idleStopped(binding: PersonVmBinding): void | Promise<void>;
+      withLaunchProfile?<T>(
+        organizationId: string,
+        signal: AbortSignal,
+        work: () => Promise<T>,
+      ): Promise<T>;
       startOwned(
         context: RequestContext,
         lease: VmLease,
@@ -2109,38 +2114,46 @@ export class PersonVmAdmissionHost
           continue;
         }
         try {
-          return await this.options.store.withLease(
-            previousBinding.personId,
-            { now: this.options.now, ttlMs: this.options.leaseTtlMs },
-            async (owned) => {
-              using operationSignalLink = createLinkedAbortSignal([
+          const start = () =>
+            this.options.store.withLease(
+              previousBinding.personId,
+              { now: this.options.now, ttlMs: this.options.leaseTtlMs },
+              async (owned) => {
+                using operationSignalLink = createLinkedAbortSignal([
+                  current,
+                  owned.signal,
+                ]);
+                const operationSignal = operationSignalLink.signal;
+                await this.authorize(
+                  context,
+                  previousBinding,
+                  operationSignal,
+                  'start',
+                );
+                await this.options.shared.transaction(
+                  previousBinding.personId,
+                  operationSignal,
+                  async (tx) => {
+                    if (!this.wakeBarrier(tx, previousBinding, receipt))
+                      throw new PersonVmError('LEASE_CONFLICT');
+                  },
+                );
+                return await this.trackOwner(
+                  previousBinding.personId,
+                  operationSignal,
+                  (ownedSignal) =>
+                    this.options.startOwned(context, owned, ownedSignal),
+                  unconfirmed,
+                );
+              },
+            );
+          return await (this.options.withLaunchProfile
+            ? this.options.withLaunchProfile(
+                context.organizationId,
                 current,
-                owned.signal,
-              ]);
-              const operationSignal = operationSignalLink.signal;
-              await this.authorize(
-                context,
-                previousBinding,
-                operationSignal,
-                'start',
-              );
-              await this.options.shared.transaction(
-                previousBinding.personId,
-                operationSignal,
-                async (tx) => {
-                  if (!this.wakeBarrier(tx, previousBinding, receipt))
-                    throw new PersonVmError('LEASE_CONFLICT');
-                },
-              );
-              return await this.trackOwner(
-                previousBinding.personId,
-                operationSignal,
-                (ownedSignal) =>
-                  this.options.startOwned(context, owned, ownedSignal),
-                unconfirmed,
-              );
-            },
-          );
+                start,
+              )
+            : start());
         } catch (error) {
           if (
             !(error instanceof PersonVmError) ||

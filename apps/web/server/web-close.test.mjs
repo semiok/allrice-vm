@@ -10,7 +10,7 @@ import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, expect, it } from 'vitest';
 import { bridgeSocketPath, bridgeSocketProtocol } from '@allrice/contracts';
 import { DevProducerLifecycle } from '../../../packages/database/src/dev-producer-lifecycle.ts';
-import { AllRiceHttpServer } from '../server.mjs';
+import { AllRiceHttpServer, handleLoginLanding } from '../server.mjs';
 import { createCloudProjectPreviewTransport } from './cloud-project-preview.mjs';
 import { createProjectPreviewGateway } from './project-preview.mjs';
 import {
@@ -829,4 +829,32 @@ it('an unknown non-handed-off release retires capacity but stays a failed cleanu
     'BRIDGE_SOCKET_CLEANUP_UNCONFIRMED',
   );
   expect(f.released).toHaveLength(2);
+});
+
+it('returns a non-cacheable bad request for an invalid login landing URL', async () => {
+  let status;
+  let headers;
+  let ended = false;
+  await handleLoginLanding(
+    { method: 'GET', url: 'http://[/?__allrice_login=fixture' },
+    {
+      writeHead(code, value) {
+        status = code;
+        headers = value;
+        return {
+          end: () => {
+            ended = true;
+          },
+        };
+      },
+    },
+    () => {
+      throw Error('unexpected document handler');
+    },
+  );
+  expect({ status, headers, ended }).toEqual({
+    status: 400,
+    headers: { 'cache-control': 'no-store' },
+    ended: true,
+  });
 });

@@ -65,6 +65,40 @@ export function installRunAdmission(host) {
     if (!identities.has(agent.id)) throw Error('RUN_SESSION_DENIED');
     return value;
   }
+  const mcpModelProjection =
+    typeof ctx.llm.setMcpModelAuthorization === 'function';
+  if (mcpModelProjection) {
+    ctx.llm.setMcpModelAuthorization(
+      async (options, connectionIds, operationIds) => {
+        const agent = ctx.agents.get(options.sessionId);
+        const caller = live(agent);
+        if (
+          !current().hasFrozenMcpCatalog &&
+          !connectionIds.length &&
+          !operationIds.length
+        )
+          return { catalog: '', tools: [], connections: [], results: [] };
+        const receipt = await host.transport.request(
+          'allrice/mcp-model-catalog',
+          { ...caller, connectionIds, operationIds },
+          options.signal,
+        );
+        live(agent);
+        if (
+          typeof receipt?.catalog !== 'string' ||
+          !Number.isSafeInteger(receipt.validUntil) ||
+          receipt.validUntil <= Date.now() ||
+          !Array.isArray(receipt.tools) ||
+          !Array.isArray(receipt.connections) ||
+          !Array.isArray(receipt.results)
+        )
+          throw Error('MCP_MODEL_CATALOG_UNAVAILABLE');
+        return receipt;
+      },
+      () => host.nativeTools.has('cloud.mcp.call'),
+      (sessionId) => ctx.agents.get(sessionId)?.session,
+    );
+  }
   ctx.on(
     'subagent/start',
     (info) => {
@@ -136,7 +170,8 @@ export function installRunAdmission(host) {
     { prepend: true },
   );
   return {
-    async begin({ sessionId, runId, employeeDocuments }) {
+    mcpModelProjection,
+    async begin({ sessionId, runId, employeeDocuments, hasFrozenMcpCatalog }) {
       if (binding || typeof runId !== 'string' || !runId)
         throw Error('RUN_ALREADY_BOUND');
       const record = await host.ensureRoot(sessionId);
@@ -144,6 +179,7 @@ export function installRunAdmission(host) {
       binding = {
         record,
         runId,
+        hasFrozenMcpCatalog: hasFrozenMcpCatalog === true,
         waiting: 0,
         inputClosed: false,
         inputAbort: new AbortController(),

@@ -1,8 +1,9 @@
+import { deploymentProfile } from '@allrice/contracts/deployment';
+import { createProductionIndustryLaunch } from './production-industry-launch.js';
 import { withDEntryAccountWorkDisk, type getDatabase } from '@allrice/database';
 import {
-  ApfsPersonVmDisk,
-  FilePersonVmKeyStore,
-  MacosPersonVmDiskPool,
+  createPersonVmStorageProvider,
+  supportsPersonVmStoragePlatform,
   MicrosandboxPersonVm,
   PersonVmError,
   assertLaunchImagePlatform,
@@ -62,7 +63,7 @@ export async function createProductionPersonVmProviders(
   account?: {
     lane: 'account';
     database: ReturnType<typeof getDatabase>;
-    finalizedJournalHighWater?: number;
+    finalizedJournalHighWater?: number | (() => number | undefined);
   },
 ) {
   const loaded = await readVerifiedProductionPersonVmInputs(signal);
@@ -81,47 +82,65 @@ export async function createProductionPersonVmProviders(
   const {
     platform: platformLaunch,
     industry,
-    resolve: resolveLaunchProfile,
+    resolve: resolveDevLaunchProfile,
   } = createProductionLaunchProfiles(
     nativeConfiguration.image,
     loaded.platform.memoryMiB,
     industryVm,
   );
-  assertProductionLaunchMemoryBudget(
-    industry?.maximumMemoryMiB ?? platformLaunch.memoryMiB,
-    lifecycle.hostVmBudgetMiB,
-  );
   const imageCache = selectLaunchImageCache(
     platformLaunch,
     nativeConfiguration.publicImageCache && {
       ...platformLaunch,
-      cache: nativeConfiguration.publicImageCache,
+      cache:
+        deploymentProfile() === 'dev'
+          ? nativeConfiguration.publicImageCache
+          : { ...nativeConfiguration.publicImageCache, sourceOwner: 'root' },
     },
   );
-  const { root, keyRoot, capacityGiB, preprovision } = configuration;
-  const keys = new FilePersonVmKeyStore(keyRoot);
-  const disk = new ApfsPersonVmDisk({ root, keys, capacityGiB });
-  let diskPool: PersonVmDiskPoolOptions | undefined;
-  // The ordinary production disk provider already selects APFS. Bound cache
-  // proof stays available on that platform even after disabling refill/claim.
-  const poolPlatform =
-    process.platform === 'darwin' && imageCache
-      ? new MacosPersonVmDiskPool({
-          root,
-          keyRoot,
-          capacityGiB,
-          disk,
-          keys,
+  const { preprovision } = configuration;
+  if (
+    preprovision?.enabled &&
+    !supportsPersonVmStoragePlatform(preprovision.platform)
+  )
+    throw new ProductionHostConfigurationUnavailable();
+  const storage = createPersonVmStorageProvider(
+    configuration,
+    imageCache &&
+      supportsPersonVmStoragePlatform(configuration.platform ?? 'macos')
+      ? {
           image: platformLaunch.imageRef,
           imageCache,
           ...(account && {
             workTemplate: nativeConfiguration.accountLaunch?.workTemplate,
           }),
+        }
+      : undefined,
+  );
+  const industryLaunch =
+    account && deploymentProfile() !== 'dev'
+      ? createProductionIndustryLaunch({
+          database: account.database,
+          platform: platformLaunch,
+          industry,
+          configuration: loaded.configuration,
+          maintenance: storage.maintenance,
         })
       : undefined;
+  const resolveLaunchProfile: typeof resolveDevLaunchProfile =
+    industryLaunch?.resolve ?? resolveDevLaunchProfile;
+  assertProductionLaunchMemoryBudget(
+    industryLaunch?.maximumMemoryMiB ??
+      industry?.maximumMemoryMiB ??
+      platformLaunch.memoryMiB,
+    lifecycle.hostVmBudgetMiB,
+  );
+  const { runtime: disk, pool: poolPlatform } = storage;
+  if (configuration.platform === 'linux-luks-xfs' && !imageCache)
+    throw new ProductionHostConfigurationUnavailable();
+  let diskPool: PersonVmDiskPoolOptions | undefined;
   if (preprovision?.enabled) {
-    if (preprovision.platform !== 'macos' || !poolPlatform)
-      throw new ProductionHostConfigurationUnavailable();
+    if (!poolPlatform) throw new ProductionHostConfigurationUnavailable();
     diskPool = Object.freeze({
       platform: poolPlatform,
       source: poolPlatform.source,
@@ -170,9 +189,13 @@ export async function createProductionPersonVmProviders(
     launch = {
       artifactRoot,
       probeSha256,
+      industryArtifactRoot:
+        nativeConfiguration.accountLaunch?.industryArtifactRoot,
       imageProof,
       profile: platformLaunch,
-      ...(industry && { resolveProfile: resolveLaunchProfile }),
+      ...((industry || industryLaunch) && {
+        resolveProfile: resolveLaunchProfile,
+      }),
       workDisk,
     };
   }
@@ -223,15 +246,17 @@ export async function createProductionPersonVmProviders(
   const egressInstallation = createProductionEgressInstallation(
     loaded,
     signal,
-    industry &&
+    (industry || industryLaunch) &&
       ((organizationId) => resolveLaunchProfile(organizationId).memoryMiB),
   );
   return Object.freeze({
     ...loaded,
     resolveLaunchProfile,
+    industryLaunch,
     native,
     disk,
     diskPool,
+    storage,
     egressInstallation,
     memoryGuestPlan: egressInstallation.memoryGuestPlan,
   });

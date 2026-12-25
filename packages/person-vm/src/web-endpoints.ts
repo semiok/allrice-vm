@@ -34,6 +34,12 @@ export type PersonVmWakeStartup = Readonly<{
   roster: PersonVmWebRoster;
   employeeInstanceIds: readonly string[];
   digest: string;
+  accountSchedules?: readonly {
+    id: string;
+    sessionId: string;
+    scheduledAt: string;
+    fingerprint: string;
+  }[];
 }>;
 export const PERSON_VM_WAKE_RESUME_AUDIT = 'scheduled-wake.resume';
 type WebPort = Readonly<{ hostPort: number; guestPort: number }>;

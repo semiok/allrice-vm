@@ -779,6 +779,16 @@ it('rejects an actual current-primary handshake missing accounting before accept
   expect(runtimes.get(value.threadId)).toBeUndefined();
 });
 
+it('rejects a current-primary Host without MCP model projection', async () => {
+  const { runtimes, value } = currentExecutionRequest('current');
+  value.snapshot = { ...value.snapshot, model: 'legacy-mcp-projection' };
+  await expect(runtimes.acquire(value)).rejects.toMatchObject({
+    code: 'DSH_MCP_MODEL_PROJECTION_UNAVAILABLE',
+    retryable: false,
+  });
+  expect(runtimes.get(value.threadId)).toBeUndefined();
+});
+
 it.each([false, true])(
   'separates new accounting and legacy caller runtime capabilities in both directions, first=%s',
   async (firstAccounting) => {

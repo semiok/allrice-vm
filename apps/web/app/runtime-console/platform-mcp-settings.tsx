@@ -59,7 +59,11 @@ export function PlatformMcpSettingsPanel() {
         );
       setSettings(body.settings);
       setSecret('');
-      setNotice('已保存。成员现在可以在“已连接应用”中登录自己的 GitHub 账号。');
+      setNotice(
+        body.settings.ready
+          ? '已保存。成员可以在“已连接应用”中登录自己的 GitHub 账号。'
+          : '已保存。当前部署尚未开放 GitHub 账号登录。',
+      );
     } catch (error) {
       setNotice(error instanceof Error ? error.message : '保存失败');
     } finally {
@@ -82,11 +86,7 @@ export function PlatformMcpSettingsPanel() {
       </section>
       <section className={panelStyles.app} aria-label="GitHub 授权配置">
         <h3>GitHub</h3>
-        <p>
-          {settings?.ready
-            ? '账号登录已配置'
-            : '账号登录待配置，可先使用个人访问令牌连接。'}
-        </p>
+        <p>{settings?.ready ? '账号登录已配置' : '账号登录尚未开放。'}</p>
         <details open={!settings?.ready}>
           <summary>创建 AllRice GitHub OAuth App</summary>
           <ol>

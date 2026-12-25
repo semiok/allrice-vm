@@ -1,4 +1,6 @@
 import { constants } from 'node:fs';
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
 import {
   access,
   chmod,
@@ -36,6 +38,12 @@ import {
   systemPathNormalizer,
 } from './disk-pool-ledger.ts';
 import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
+import {
+  apfsDiskPlatform,
+  luksXfsDiskPlatform,
+  type EncryptedDiskPlatform,
+  type MountedEncryptedImage,
+} from './encrypted-disk-platform.ts';
 import { ACCOUNT_WORK_DISK_NAME } from './readonly-artifact.ts';
 
 export type PersonDisk = Readonly<{ vmId: string; tier: 'warm' | 'cold' }>;
@@ -53,12 +61,6 @@ type StockDeletionProof = Readonly<{
 export type PersonVmDiskInspection =
   | Readonly<{ state: 'absent' | 'unknown' }>
   | Readonly<{ state: 'ready'; disk: PersonDisk; identitySha256?: string }>;
-type DiskImageInfo = {
-  images?: {
-    'image-path': string;
-    'system-entities'?: { 'mount-point'?: string }[];
-  }[];
-};
 export type PersonVmDiskIdentity = Readonly<{ device: string; inode: string }>;
 export type VerifiedDiskImage = VolumeFileReceipt & { legacyDevice?: string };
 type MountState =
@@ -91,7 +93,7 @@ export type PersonVmAttachedMountExpected =
       image: PersonVmDiskIdentity;
       acrossTier: true;
     }>;
-type ReleaseMountOperation<T> = (
+export type ReleaseMountOperation<T> = (
   mount: string,
   image: PersonVmDiskIdentity,
   receipt: VerifiedDiskImage,
@@ -358,30 +360,39 @@ export class FilePersonVmKeyStore implements PersonVmKeyStore {
   }
 }
 
-/** AES-256 APFS sparse images. All MSB writable state lives inside this image. */
-export class ApfsPersonVmDisk implements PersonVmDiskPort {
+export type EncryptedPersonVmDiskOptions = {
+  root: string;
+  keys: PersonVmKeyStore;
+  capacityGiB: number;
+  runner?: CommandRunner;
+};
+
+/** Common manifests, custody, work-disk recovery, tiering and stock rebinding. */
+export class EncryptedPersonVmDisk implements PersonVmDiskPort {
   private readonly run: CommandRunner;
   private readonly volume: DiskStorageVolume;
   private readonly ledger: DiskPoolLedger;
   constructor(
-    private readonly options: {
-      root: string;
-      keys: PersonVmKeyStore;
-      capacityGiB: number;
-      runner?: CommandRunner;
-    },
+    private readonly options: EncryptedPersonVmDiskOptions,
+    private readonly platform: EncryptedDiskPlatform,
   ) {
     this.run = options.runner ?? runCommand;
     this.volume = new DiskStorageVolume(options.root, this.run);
     this.ledger = new DiskPoolLedger(options.root);
-    if (!Number.isInteger(options.capacityGiB) || options.capacityGiB <= 0)
+    if (!Number.isSafeInteger(options.capacityGiB) || options.capacityGiB <= 0)
       throw new PersonVmError('PROVIDER_FAILED');
+  }
+  get allocationBandBytes() {
+    return this.platform.allocationBandBytes;
+  }
+  imagePath(disk: PersonDisk) {
+    return this.image(disk);
   }
   private image(disk: PersonDisk) {
     return join(
       this.options.root,
       disk.tier,
-      `${checkedId(disk.vmId)}.sparseimage`,
+      `${checkedId(disk.vmId)}${this.platform.suffix}`,
     );
   }
   private mount(disk: PersonDisk) {
@@ -397,27 +408,13 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
   verifyStorageVolume(signal: AbortSignal) {
     return this.volume.read(signal);
   }
-  private async command(
-    args: string[],
-    signal: AbortSignal,
-    input?: Uint8Array,
-  ) {
-    return this.run({
-      executable: '/usr/bin/hdiutil',
-      args,
-      env: hostEnvironment(this.options.root),
-      signal,
-      ...(input ? { input } : {}),
-    });
-  }
   private async info(
     signal: AbortSignal,
     canonical: ReturnType<typeof systemPathNormalizer>,
-  ): Promise<DiskImageInfo> {
-    const plist = await this.command(['info', '-plist'], signal);
-    const state = (await this.plistJson(plist, signal)) as DiskImageInfo;
-    if (Array.isArray(state.images)) {
-      for (const image of state.images) {
+  ): Promise<{ images: MountedEncryptedImage[] }> {
+    const images = await this.platform.images(signal);
+    if (Array.isArray(images)) {
+      for (const image of images) {
         signal.throwIfAborted();
         if (typeof image?.['image-path'] === 'string')
           image['image-path'] = await canonical(image['image-path']);
@@ -430,20 +427,7 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
         }
       }
     }
-    return state;
-  }
-  private async plistJson(
-    plist: string,
-    signal: AbortSignal,
-  ): Promise<unknown> {
-    const json = await this.run({
-      executable: '/usr/bin/plutil',
-      args: ['-convert', 'json', '-o', '-', '-'],
-      env: hostEnvironment(this.options.root),
-      signal,
-      input: Buffer.from(plist),
-    });
-    return JSON.parse(json);
+    return { images };
   }
   private async mountState(
     disk: PersonDisk,
@@ -506,24 +490,13 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     signal: AbortSignal,
     keyLinks: 1n | 2n = 1n,
   ) {
-    const plist = await this.withKey(
+    await this.withKey(
       disk,
       false,
-      (key) =>
-        this.command(
-          ['imageinfo', this.image(disk), '-stdinpass', '-plist'],
-          signal,
-          key,
-        ),
+      (key) => this.platform.verifyKey(this.image(disk), key, signal),
       undefined,
       keyLinks,
     );
-    // imageinfo also exits successfully for a plain image, ignoring its key.
-    const info = (await this.plistJson(plist, signal)) as {
-      Properties?: { Encrypted?: boolean };
-    } | null;
-    if (info?.Properties?.Encrypted !== true)
-      throw new PersonVmError('PROVIDER_FAILED');
   }
 
   /** Pool entries may not have a live device or an occupied mount point. */
@@ -604,8 +577,8 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     const ids = new Set(await this.options.keys.listDiskIds?.(signal));
     if (!root) return [...ids];
     for (const [dir, suffix] of [
-      ['warm', '.sparseimage'],
-      ['cold', '.sparseimage'],
+      ['warm', this.platform.suffix],
+      ['cold', this.platform.suffix],
       ['manifests', '.json'],
     ] as const) {
       for (const id of await privateFileIds(join(root, dir), suffix, signal))
@@ -879,8 +852,80 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     disk: PersonDisk,
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
+    options?: { assertResignStopped: () => Promise<void> },
   ) {
-    return this.withReleaseMount(disk, signal, inspect);
+    return this.withReleaseMount(disk, signal, inspect, options);
+  }
+
+  async inspectWorkDiskObject(
+    disk: PersonDisk,
+    input: {
+      journalPath: readonly string[];
+      assertStopped: () => Promise<void>;
+      signal: AbortSignal;
+    },
+  ) {
+    const { journalPath, assertStopped, signal } = input;
+    const filename = journalPath.at(-1);
+    if (
+      !filename ||
+      journalPath.length > 8 ||
+      journalPath.some(
+        (name) =>
+          name === '.' ||
+          name === '..' ||
+          !/^[A-Za-z0-9_.%+@~-]{1,255}$/.test(name),
+      ) ||
+      !(filename.endsWith('.jsonl') || filename.endsWith('.jsonl.zstd'))
+    )
+      throw new PersonVmError('PROVIDER_FAILED');
+    await assertStopped();
+    return this.withReleaseReadOnlyMount(disk, signal, async (mount) => {
+      const work = join(mount, ACCOUNT_WORK_DISK_NAME);
+      const before = await readWorkDiskSuperblock(work);
+      if (!before?.clean || before.needsRecovery)
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      const executable = join(dirname(await findE2fsck()), 'debugfs');
+      const exec = promisify(execFile);
+      const read = async (command: string) => {
+        const { stdout, stderr } = await exec(
+          executable,
+          ['-R', command, work],
+          {
+            signal,
+            maxBuffer: 1024 * 1024,
+            env: {
+              ...hostEnvironment(this.options.root),
+              NODE_ENV: 'production',
+            },
+            encoding: 'buffer',
+          },
+        );
+        if (!/^debugfs [0-9.]+ \(.*\)\s*$/.test(stderr.toString()))
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+        return stdout;
+      };
+      const names = [
+        '.allrice-host-private',
+        'dsh',
+        'sessions',
+        ...journalPath,
+      ];
+      let path = '';
+      for (const [index, name] of names.entries()) {
+        path += '/' + name;
+        const metadata = (await read('stat ' + path)).toString();
+        const type = /Type:\s+(\w+)/.exec(metadata)?.[1];
+        if (type !== (index === names.length - 1 ? 'regular' : 'directory'))
+          throw new PersonVmError('CLEANUP_INCOMPLETE');
+      }
+      const value = await read('cat ' + path);
+      if (!isDeepStrictEqual(before, await readWorkDiskSuperblock(work)))
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await assertStopped();
+      signal.throwIfAborted();
+      return value;
+    });
   }
 
   /** Only the stopped release owner may use this mount point. The operation
@@ -892,34 +937,127 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
   ) {
-    const mount = join(
+    const mount = this.resignMount(disk, operationId);
+    return this.withReleaseMount(disk, signal, inspect, {
+      managed: { mount, writable },
+    });
+  }
+
+  private resignMount(disk: PersonDisk, operationId: string) {
+    return join(
       this.options.root,
       `.resign-${checkedId(operationId)}-${checkedId(disk.vmId)}`,
     );
-    return this.withReleaseMount(disk, signal, inspect, { mount, writable });
+  }
+
+  private async recoverReleaseMount(
+    disk: PersonDisk,
+    mount: string,
+    signal: AbortSignal,
+  ) {
+    const state = await this.mountState(disk, signal, undefined, mount);
+    if (state.state === 'attached') {
+      // Only the exact image at this operation's private point is ours.
+      await this.platform.detach(this.image(disk), mount, signal);
+    } else if (state.state !== 'absent') {
+      if (!this.platform.detachResidue)
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await this.platform.detachResidue(this.image(disk), mount, signal);
+    }
+    await this.verifyOffline(disk, signal);
+  }
+
+  private async recoverStoppedResignMount(
+    disk: PersonDisk,
+    imageIdentity: PersonVmDiskIdentity,
+    signal: AbortSignal,
+    assertStopped: () => Promise<void>,
+  ) {
+    const canonical = systemPathNormalizer();
+    const image = await canonical(this.image(disk));
+    const root = await canonical(this.options.root);
+    const { images } = await this.info(signal, canonical);
+    const attached =
+      Array.isArray(images) &&
+      images.filter((entry) => entry?.['image-path'] === image);
+    if (
+      !attached ||
+      attached.length !== 1 ||
+      !Array.isArray(attached[0]?.['system-entities'])
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const points = attached[0]['system-entities'].flatMap((entry) =>
+      entry?.['mount-point'] ? [entry['mount-point']] : [],
+    );
+    const suffix = '-' + checkedId(disk.vmId);
+    const operation = (name: string) =>
+      name.startsWith('.resign-') &&
+      name.endsWith(suffix) &&
+      /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(
+        name.slice('.resign-'.length, -suffix.length),
+      );
+    // With no mounted filesystem, a unique private point must still identify
+    // the interrupted attachment. An ordinary VM mount is never recoverable here.
+    const mounts = points.length
+      ? points.filter(
+          (point) => dirname(point) === root && operation(basename(point)),
+        )
+      : (await readdir(root)).filter(operation).map((name) => join(root, name));
+    const [mount] = mounts;
+    if (
+      points.length > 1 ||
+      mounts.length !== 1 ||
+      !mount ||
+      (!points.length && (await privatePersonVmDirectory(mount)) !== mount)
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+
+    await assertStopped();
+    signal.throwIfAborted();
+    if (
+      !isDeepStrictEqual(
+        imageIdentity,
+        await this.imageIdentity(disk, imageIdentity.device),
+      )
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    await this.recoverReleaseMount(disk, mount, signal);
+    if (
+      (await privatePersonVmDirectory(mount)) !== mount ||
+      (await lstat(mount, { bigint: true })).dev.toString() !==
+        imageIdentity.device
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    await rmdir(mount);
   }
 
   private async withReleaseMount<T>(
     disk: PersonDisk,
     signal: AbortSignal,
     inspect: ReleaseMountOperation<T>,
-    managed?: { mount: string; writable: boolean },
+    {
+      managed,
+      restore,
+      assertResignStopped,
+    }: {
+      managed?: { mount: string; writable: boolean };
+      restore?: {
+        disk: PersonDisk;
+        image: PersonVmDiskIdentity;
+        imageReceipt: VerifiedDiskImage;
+      };
+      assertResignStopped?: () => Promise<void>;
+    } = {},
   ) {
-    const observed = await this.inspectExisting(disk.vmId, signal);
+    const observed = restore
+      ? { state: 'ready' as const, ...restore }
+      : await this.inspectExisting(disk.vmId, signal);
     if (observed.state !== 'ready' || observed.disk.tier !== disk.tier)
       throw new PersonVmError('CLEANUP_INCOMPLETE');
     let mount: string;
     if (managed) {
       mount = managed.mount;
-      const state = await this.mountState(disk, signal, undefined, mount);
-      if (state.state === 'attached') {
-        // Only the exact image at this transaction's private point belongs
-        // to us. A formal mount or another transaction remains untouched.
-        await this.command(['detach', mount], signal);
-      } else if (state.state !== 'absent') {
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
-      }
-      await this.verifyOffline(disk, signal);
+      await this.recoverReleaseMount(disk, mount, signal);
       const existing = await privatePersonVmDirectory(mount);
       if (!existing) await mkdir(mount, { mode: 0o700 });
       if (
@@ -930,17 +1068,40 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
       )
         throw new PersonVmError('CLEANUP_INCOMPLETE');
     } else {
-      if ((await this.mountState(disk, signal)).state !== 'absent')
-        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      try {
+        await this.verifyOffline(disk, signal);
+      } catch (error) {
+        if (
+          !assertResignStopped ||
+          !(error instanceof PersonVmError) ||
+          error.code !== 'CLEANUP_INCOMPLETE'
+        )
+          throw error;
+        await this.recoverStoppedResignMount(
+          disk,
+          observed.image,
+          signal,
+          assertResignStopped,
+        );
+      }
       mount = await realpath(
-        await mkdtemp(join(tmpdir(), 'allrice-release-disk-')),
+        await mkdtemp(
+          join(
+            this.platform.maintenanceMountInDiskRoot
+              ? this.options.root
+              : tmpdir(),
+            'allrice-release-disk-',
+          ),
+        ),
       );
     }
     const detach = async () => {
       const cleanup = AbortSignal.timeout(20_000);
       const mounted = await this.mountState(disk, cleanup, undefined, mount);
       if (mounted.state === 'attached')
-        await this.command(['detach', mount], cleanup);
+        await this.platform.detach(this.image(disk), mount, cleanup);
+      else if (mounted.state === 'unknown')
+        await this.platform.detachResidue?.(this.image(disk), mount, cleanup);
       if (
         (await this.mountState(disk, cleanup, undefined, mount)).state !==
         'absent'
@@ -960,18 +1121,12 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
           )
         )
           throw new PersonVmError('CLEANUP_INCOMPLETE');
-        await this.command(
-          [
-            'attach',
-            this.image(disk),
-            ...(managed?.writable ? [] : ['-readonly']),
-            '-stdinpass',
-            '-nobrowse',
-            '-mountpoint',
-            mount,
-          ],
-          signal,
+        await this.platform.attach(
+          this.image(disk),
+          mount,
+          managed?.writable === true,
           key,
+          signal,
         );
       });
       if (
@@ -1007,24 +1162,12 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
       disk,
       true,
       (key) =>
-        this.command(
-          [
-            'create',
-            '-size',
-            `${this.options.capacityGiB}g`,
-            '-fs',
-            'APFS',
-            '-volname',
-            `AllRice-${disk.vmId}`,
-            '-type',
-            'SPARSE',
-            '-encryption',
-            'AES-256',
-            '-stdinpass',
-            this.image(disk),
-          ],
-          signal,
+        this.platform.create(
+          this.image(disk),
+          disk.vmId,
+          this.options.capacityGiB,
           key,
+          signal,
         ),
       async () => {
         await beforeKeyWrite?.();
@@ -1057,6 +1200,92 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     }
     return identity;
   }
+  /** An isolated restore uses the authenticated original manifest to map
+   * to the restored image/key. An ordinary attach never takes this path. */
+  async planRestoreIdentity(
+    disk: PersonDisk,
+    signal: AbortSignal,
+    operationId: string,
+    prior?: {
+      original: DiskManifest;
+      imageReceipt: VolumeFileReceipt;
+      keyReceipt: VolumeFileReceipt;
+    },
+  ) {
+    const path = this.manifest(disk.vmId);
+    const mount = this.resignMount(disk, operationId);
+    const volume = await this.volume.read(signal);
+    const seen = await readDiskManifest(path, volume.device);
+    const original = prior?.original ?? seen?.receipt;
+    if (original?.vmId !== disk.vmId || original.erasingKey || !seen)
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const identity = await this.imageIdentity(disk, volume.device);
+    const other = await this.imageIdentity(
+      {
+        ...disk,
+        tier: disk.tier === 'warm' ? 'cold' : 'warm',
+      },
+      volume.device,
+    );
+    const key = await this.keyIdentity(disk.vmId, signal);
+    if (!identity || other || !key)
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    const imageReceipt = {
+      volumeUuid: volume.volumeUuid,
+      inode: identity.inode,
+    };
+    const keyReceipt = { volumeUuid: key.volume.volumeUuid, inode: key.inode };
+    const next: DiskManifest = {
+      vmId: disk.vmId,
+      version: 2,
+      ...imageReceipt,
+      ...(original.poolClaimId && {
+        poolClaimId: original.poolClaimId,
+        poolSource: original.poolSource,
+      }),
+    };
+    const rebound = isDeepStrictEqual(seen.receipt, next);
+    if (
+      (!isDeepStrictEqual(seen.receipt, original) && !rebound) ||
+      (prior &&
+        (!isDeepStrictEqual(prior.imageReceipt, imageReceipt) ||
+          !isDeepStrictEqual(prior.keyReceipt, keyReceipt)))
+    )
+      throw new PersonVmError('CLEANUP_INCOMPLETE');
+    await this.recoverReleaseMount(disk, mount, signal);
+    const check = async () => {
+      await this.verifyOffline(disk, signal);
+      await this.verifyImageKey(disk, signal);
+      if (
+        !isDeepStrictEqual(seen, await readDiskManifest(path, volume.device)) ||
+        !isDeepStrictEqual(
+          identity,
+          await this.imageIdentity(disk, volume.device),
+        ) ||
+        !isDeepStrictEqual(key, await this.keyIdentity(disk.vmId, signal))
+      )
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+    };
+    await check();
+    return {
+      original,
+      imageReceipt,
+      keyReceipt,
+      rebound,
+      withOriginalMount: <T>(inspect: ReleaseMountOperation<T>) =>
+        this.withReleaseMount(disk, signal, inspect, {
+          managed: { mount, writable: false },
+          restore: { disk, image: identity, imageReceipt },
+        }),
+      apply: async () => {
+        if (rebound) {
+          await check();
+          await syncDiskPoolDirectory(dirname(path));
+        } else await this.replaceManifest(path, next, signal, check);
+      },
+    };
+  }
+
   private async upgradeLegacyManifest(
     disk: PersonDisk,
     image: PersonVmDiskIdentity,
@@ -1155,17 +1384,12 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
           throw new PersonVmError('CLEANUP_INCOMPLETE');
         signal.throwIfAborted();
         beforeDispatch?.();
-        await this.command(
-          [
-            'attach',
-            this.image(disk),
-            '-stdinpass',
-            '-nobrowse',
-            '-mountpoint',
-            this.mount(disk),
-          ],
-          signal,
+        await this.platform.attach(
+          this.image(disk),
+          this.mount(disk),
+          true,
           key,
+          signal,
         );
       });
     }
@@ -1215,11 +1439,16 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
     onDetached?: (mount: string) => Promise<void>,
     options?: Readonly<{ skipWorkDiskRecovery?: boolean }>,
   ) {
-    if (await this.isAttached(disk, signal)) {
-      const mount = this.mount(disk);
+    const mount = this.mount(disk);
+    const state = await this.mountState(disk, signal);
+    if (state.state === 'attached') {
       if (!options?.skipWorkDiskRecovery)
         await this.replayWorkDiskJournal(mount, signal);
-      await this.command(['detach', mount], signal);
+      await this.platform.detach(this.image(disk), mount, signal);
+    } else if (state.state === 'unknown') {
+      if (!this.platform.detachResidue)
+        throw new PersonVmError('CLEANUP_INCOMPLETE');
+      await this.platform.detachResidue(this.image(disk), mount, signal);
     }
     if (await this.isAttached(disk, signal))
       throw new PersonVmError('CLEANUP_INCOMPLETE');
@@ -1383,5 +1612,17 @@ export class ApfsPersonVmDisk implements PersonVmDiskPort {
       throw new PersonVmError('LEASE_LOST');
     signal.throwIfAborted();
     if (manifest) await rm(path, { force: true });
+  }
+}
+
+export class ApfsPersonVmDisk extends EncryptedPersonVmDisk {
+  constructor(options: EncryptedPersonVmDiskOptions) {
+    super(options, apfsDiskPlatform(options.root, options.runner));
+  }
+}
+
+export class LuksPersonVmDisk extends EncryptedPersonVmDisk {
+  constructor(options: EncryptedPersonVmDiskOptions) {
+    super(options, luksXfsDiskPlatform(options.root, options.runner));
   }
 }

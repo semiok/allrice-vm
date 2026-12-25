@@ -1,3 +1,6 @@
+import { isDeepStrictEqual } from 'node:util';
+import { accountBrandMediaRoot } from '../brand-media/account-root.ts';
+import { accountDelegationPublished } from '../d-entry-delegation.ts';
 import { assertDEntryCutoverAdmission } from '../d-entry-account-cutover.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import { addAbortListener } from 'node:events';
@@ -23,6 +26,14 @@ import {
   readNativeScheduleSnapshotReceipts,
   type NativeScheduleLedgerOrigin,
 } from './native-schedule-observation-ledger.ts';
+
+type WakeLane = 'account' | 'legacy';
+type LeaseTransaction = <T>(
+  work: (tx: TransactionSql) => Promise<T>,
+) => Promise<T>;
+
+/** Receipt provenance comes solely from the owning Worker. */
+export const accountScheduleWakeRef = 'account-schedule:';
 
 type Identity = PersonVmBinding & { planId: string };
 type WakePlan = Identity & {
@@ -63,6 +74,7 @@ export type ScheduledWakeOutcome =
     }
   | { state: 'unknown'; reason: 'START_UNCONFIRMED' };
 export const PERSON_VM_WAKE_CLAIM_MS = 5 * 60_000;
+export const PERSON_VM_RELEASE_WAKE_RESERVE_MS = 2 * 60_000;
 
 function planBinding(plan: PlanRow): PersonVmBinding {
   return {
@@ -104,6 +116,18 @@ function equalPlan(row: PlanRow, plan: WakePlan) {
   );
 }
 
+function matchesWakeLane(sql: ISql, lane: WakeLane | undefined) {
+  return lane
+    ? sql`exists (
+    select 1 from allrice_native_schedule_observation_receipts r
+    where r.receipt_id=any(p.receipt_ids)
+    having count(*)=cardinality(p.receipt_ids)
+      and bool_and((left(r.input_payload #>> '{origin,bindingRef}',${accountScheduleWakeRef.length})
+        =${accountScheduleWakeRef})=(${lane === 'account'}::boolean))
+  )`
+    : sql`true`;
+}
+
 function hasInvalidation(sql: ISql, receiptIds: readonly string[]) {
   return sql`exists (
     select 1 from allrice_native_schedule_observation_receipts original
@@ -123,6 +147,8 @@ async function readWakeRosterEntries(
   lock: boolean | 'dispatch' | 'publication',
   allowEmpty = false,
   signal?: AbortSignal,
+  allowPartial = false,
+  proofs?: Map<string, string>,
 ): Promise<PersonVmWebRoster | null> {
   signal?.throwIfAborted();
   const { personId, organizationId } = binding;
@@ -135,8 +161,20 @@ async function readWakeRosterEntries(
       instance_id: string;
       revision: number;
       version_id: string;
+      authorization?: unknown;
     }[]
   >`select i.workspace_id,i.id as instance_id,i.revision,a.employee_version_id as version_id
+  ${
+    proofs
+      ? tx`, jsonb_build_array(
+    extract(epoch from i.updated_at)::text,a.id,extract(epoch from a.updated_at)::text,e.id,extract(epoch from e.updated_at)::text,
+    extract(epoch from u.updated_at)::text,membership.id,extract(epoch from membership.updated_at)::text,
+    (select jsonb_agg(jsonb_build_array(d.id,d.revision_id,extract(epoch from d.updated_at)::text) order by d.id)
+       from allrice_platform_employee_tenant_assignments d where d.organization_id=o.id
+         and d.workspace_id=ws.id and d.tenant_employee_id=e.id and d.active)
+  ) as authorization`
+      : tx``
+  }
   from allrice_employee_instances i
   join allrice_employee_assignments a on a.id=i.assignment_id
     and a.organization_id=i.organization_id and a.workspace_id=i.workspace_id
@@ -147,7 +185,7 @@ async function readWakeRosterEntries(
   join allrice_organizations o on o.id=i.organization_id and o.archived_at is null
   join allrice_workspaces ws on ws.id=i.workspace_id and ws.organization_id=o.id and ws.archived_at is null
   join lateral (
-    select m.id from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
+    select m.id,m.updated_at from allrice_memberships m where m.organization_id=o.id and m.user_id=u.id
       and m.active and m.role in ('admin','member')
       and (m.workspace_id is null or m.workspace_id=ws.id)
     order by m.id limit 1 ${lock ? tx`for share of m ${lockWait}` : tx``}
@@ -165,32 +203,37 @@ async function readWakeRosterEntries(
         : tx``
   }`;
   signal?.throwIfAborted();
-  if (rows.length !== ids.length) return null;
+  if (!allowPartial && rows.length !== ids.length) return null;
+  const withdrawn = new Set<string>();
   if (lock) {
     // The dispatch share lock allows other current deliveries. The production
     // deployment writer upserts the same employee before inserting a deployment.
     // Wake/stop also fence new rows through the foreign key with FOR UPDATE.
     // Withdrawal locks existing deployments first. Publication already
     // bounds lock waits and can restart its read-only transaction.
-    const deployments = await tx<{ active: boolean }[]>`
-      select d.active from allrice_platform_employee_tenant_assignments d
+    const deployments = await tx<{ active: boolean; employee: string }[]>`
+      select d.active, i.id as employee from allrice_platform_employee_tenant_assignments d
       join allrice_employee_assignments a on a.employee_id=d.tenant_employee_id
         and a.organization_id=d.organization_id and a.workspace_id=d.workspace_id
       join allrice_employee_instances i on i.assignment_id=a.id
-      where i.id=any(${ids}::uuid[])
+      where i.id=any(${allowPartial ? rows.map(({ instance_id }) => instance_id) : ids}::uuid[])
       order by d.id for share of d ${lockWait}`;
     signal?.throwIfAborted();
-    if (deployments.some(({ active }) => !active)) return null;
+    for (const { active, employee } of deployments)
+      if (!active) withdrawn.add(employee);
+    if (!allowPartial && withdrawn.size) return null;
   }
   const { policy, released } = await readDEntryOrganizationRelease(
     binding,
     tx,
     Boolean(lock),
     signal,
+    Boolean(lock) && lock !== 'publication',
   );
   signal?.throwIfAborted();
   if (!ids.length && !released) return null;
   const entries = rows
+    .filter(({ instance_id }) => !withdrawn.has(instance_id))
     .map((row) => ({
       workspaceId: row.workspace_id,
       employeeInstanceId: row.instance_id,
@@ -198,19 +241,32 @@ async function readWakeRosterEntries(
       employeeVersionId: row.version_id,
     }))
     .sort((a, b) => a.employeeInstanceId.localeCompare(b.employeeInstanceId));
+  const eligible = entries.filter(
+    (entry) =>
+      selectDEntryGeneration(policy, {
+        ...entry,
+        personId,
+        organizationId,
+        threadId: null,
+      }) === '4.0',
+  );
   if (
-    entries.some(
-      (entry) =>
-        selectDEntryGeneration(policy, {
-          ...entry,
-          personId,
-          organizationId,
-          threadId: null,
-        }) !== '4.0',
-    )
-  )
-    return null;
-  const facts = { personId, organizationId, entries };
+    !eligible.length ||
+    (!allowPartial && eligible.length !== entries.length)
+  ) {
+    if (!(allowEmpty && !entries.length && released)) return null;
+  }
+  const facts = { personId, organizationId, entries: eligible };
+  if (proofs)
+    for (const row of rows) {
+      if (row.authorization && !withdrawn.has(row.instance_id))
+        proofs.set(
+          row.instance_id,
+          createHash('sha256')
+            .update(JSON.stringify([row.authorization, policy.revision]))
+            .digest('hex'),
+        );
+    }
   return {
     ...facts,
     digest: `sha256:${createHash('sha256').update(JSON.stringify(facts)).digest('hex')}`,
@@ -249,6 +305,66 @@ export async function readPersonVmWakeRoster(
     );
   })
     ? roster
+    : null;
+}
+
+/** Resolve the account-wide native catalog against current published root
+ * sessions in one scoped query. Child, archived and provisional roots cannot
+ * authorize a host-only wake. */
+export async function readAccountScheduleWakeRoster(
+  tx: TransactionSql,
+  binding: PersonVmBinding,
+  sessionIds: readonly string[],
+  lock = false,
+  allowPartial = false,
+) {
+  const ids = [...new Set(sessionIds)];
+  const rows = await tx<
+    {
+      sessionId: string;
+      workspaceId: string;
+      employeeInstanceId: string;
+    }[]
+  >`
+    select n.native_session_id "sessionId", n.workspace_id "workspaceId",
+      n.employee_instance_id "employeeInstanceId"
+    from allrice_d_entry_employee_sessions n
+    join allrice_chat_sessions s on s.id=n.thread_id and s.owner_id=n.person_id
+      and s.organization_id=n.organization_id and s.workspace_id=n.workspace_id
+      and s.employee_instance_id=n.employee_instance_id
+    where n.vm_id=${binding.vmId} and n.person_id=${binding.personId}
+      and n.organization_id=${binding.organizationId} and n.native_session_id=any(${ids}::text[])
+      and n.parent_native_session_id is null and s.archived_at is null
+      and s.visibility='private' and s.execution_generation='4.0'
+      and not ${accountBrandMediaRoot(tx)} and ${accountDelegationPublished(tx)}
+    order by n.native_session_id ${lock ? tx`for share of n,s nowait` : tx``}`;
+  if (!allowPartial && rows.length !== ids.length) return null;
+  const proofs = new Map<string, string>();
+  const roster = await readWakeRosterEntries(
+    tx,
+    binding,
+    [...new Set(rows.map(({ employeeInstanceId }) => employeeInstanceId))],
+    lock,
+    false,
+    undefined,
+    allowPartial,
+    proofs,
+  );
+  if (!roster) return null;
+  const byEmployee = new Map(
+    roster.entries.map((employee) => [employee.employeeInstanceId, employee]),
+  );
+  const roots = new Map(
+    rows.map(({ sessionId, workspaceId, employeeInstanceId }) => [
+      sessionId,
+      byEmployee.get(employeeInstanceId)?.workspaceId === workspaceId
+        ? byEmployee.get(employeeInstanceId)!
+        : null,
+    ]),
+  );
+  return allowPartial ||
+    (roots.size === ids.length && [...roots.values()].every(Boolean))
+    ? { roster, roots, proofs }
     : null;
 }
 
@@ -370,6 +486,8 @@ async function readWakeStartup(
   planId: string,
   receiptIds: readonly string[],
   targetAt: Date,
+  lane?: WakeLane,
+  lock = false,
 ): Promise<PersonVmWakeStartup | null> {
   const [stop] = await tx`
     select a.request_id from person_vm_audit a
@@ -387,6 +505,17 @@ async function readWakeStartup(
     receiptIds,
   );
   if (!snapshots) return null;
+  const account = snapshots.every(({ origin }) =>
+    origin.bindingRef.startsWith(accountScheduleWakeRef),
+  );
+  if (
+    (lane && account !== (lane === 'account')) ||
+    (!account &&
+      snapshots.some(({ origin }) =>
+        origin.bindingRef.startsWith(accountScheduleWakeRef),
+      ))
+  )
+    return null;
   const roster = await readPersonVmWakeRoster(
     tx,
     binding,
@@ -406,12 +535,40 @@ async function readWakeStartup(
   }
   if (earliest !== targetAt.getTime()) return null;
   employeeInstanceIds.sort();
+  const items = snapshots.flatMap(({ origin, batch }) =>
+    batch.items
+      .filter(({ status }) => status === 'active')
+      .map((item) => ({ origin, item })),
+  );
+  if (account) {
+    const current = await readAccountScheduleWakeRoster(
+      tx,
+      binding,
+      items.map(({ item }) => item.sessionId),
+      lock,
+    );
+    if (
+      current?.roster.digest !== roster.digest ||
+      items.some(
+        ({ origin, item }) =>
+          current.roots.get(item.sessionId)?.employeeInstanceId !==
+          origin.employeeInstanceId,
+      )
+    )
+      return null;
+  }
   const digest = createHash('sha256')
     .update(
       JSON.stringify([planId, receiptIds, roster.digest, employeeInstanceIds]),
     )
     .digest('hex');
-  return { planId, roster, employeeInstanceIds, digest };
+  return {
+    planId,
+    roster,
+    employeeInstanceIds,
+    digest,
+    ...(account && { accountSchedules: items.map(({ item }) => item) }),
+  };
 }
 
 /** An explicit resume intent is written with the new instance. It supersedes
@@ -444,6 +601,7 @@ async function readClaimStartup(
   tx: TransactionSql,
   claim: ScheduledWakeClaim,
   lock = false,
+  lane?: WakeLane,
 ): Promise<PersonVmWakeStartup | null> {
   // The physical owner can already have advanced the current epoch.
   // Recheck the immutable stopped source and its original receipt here.
@@ -468,6 +626,8 @@ async function readClaimStartup(
     claim.planId,
     plan.receipt_ids,
     claim.targetAt,
+    lane,
+    lock,
   );
 }
 
@@ -475,6 +635,7 @@ async function readRetainedWake(
   tx: TransactionSql,
   binding: PersonVmBinding,
   lock = false,
+  lane?: WakeLane,
 ): Promise<PersonVmWakeStartup | null> {
   // The caller owns the physical lease and pins the predecessor before it
   // changes epoch. A confirmed withdrawal cannot authorize an old launch.
@@ -486,7 +647,11 @@ async function readRetainedWake(
   if (!plan?.target_at) return null;
   if (plan.resume_result !== 'succeeded' || plan.state === 'unknown')
     throw new PersonVmError('RUNTIME_NOT_READY');
-  if (plan.revoked_at) return null;
+  if (plan.revoked_at) {
+    if (lane === 'account' && plan.reason === 'STALE_PLAN')
+      throw new PersonVmError('RUNTIME_NOT_READY');
+    return null;
+  }
   // A claim issued before the physical lease still owns the scheduler's
   // attempt. Let it settle or expire without racing the foreground resume.
   if (plan.state === 'claimed') throw new PersonVmError('LEASE_CONFLICT');
@@ -504,6 +669,8 @@ async function readRetainedWake(
     plan.plan_id,
     plan.receipt_ids,
     plan.target_at,
+    lane,
+    lock,
   );
   if (!startup) throw new PersonVmError('AUTHORIZATION_DENIED');
   return startup;
@@ -528,7 +695,7 @@ async function audit(
   tx: TransactionSql,
   row: PlanRow,
   request: string,
-  action: 'prepare' | 'claim' | 'settle',
+  action: 'prepare' | 'claim' | 'settle' | 'rescope',
   result: 'started' | 'succeeded' | 'failed' | 'denied',
   reason: string | null = null,
 ) {
@@ -536,6 +703,115 @@ async function audit(
     (person_id,organization_id,vm_id,request_id,action,result,error_code,lease_epoch)
     values (${row.person_id},${row.organization_id},${row.vm_id},${request},
       ${'scheduled-wake.' + action},${result},${reason},${row.lease_epoch})`;
+}
+
+/** Revocation invalidates the old plan as a unit. On the account lane only,
+ * project a fresh authorization for still-current roots on the exact stopped
+ * disk. Keep the original snapshots and invalidate audit as historical proof. */
+async function rescopeRevokedAccountWake(
+  tx: TransactionSql,
+  owner?: { binding: PersonVmBinding; token: string },
+) {
+  const scope = owner
+    ? tx`vm.person_id=${owner.binding.personId} and vm.organization_id=${owner.binding.organizationId}
+      and vm.vm_id=${owner.binding.vmId} and vm.instance_id=${owner.binding.instanceId}
+      and vm.lease_epoch=${owner.binding.leaseEpoch}
+      and vm.lease_owner=${owner.token} and vm.lease_expires_at>clock_timestamp()`
+    : tx`vm.lease_owner is null and p.wake_at<=clock_timestamp()`;
+  const [prior] = await tx<(PlanRow & { revoked_at: Date })[]>`
+    select p.* from person_virtual_machines vm
+    cross join lateral (${wakeReceipt(tx)}) receipt
+    join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
+    where vm.phase in ('stopped','cold') and vm.disk_retained and vm.native_created
+      and vm.egress_receipt is null and jsonb_array_length(vm.holds)=0
+      and receipt.result='succeeded'
+      and p.state='blocked' and p.reason='STALE_PLAN' and p.revoked_at is not null
+      and ${scope} and ${matchesWakeLane(tx, 'account')}
+    order by p.wake_at,p.person_id limit 1 for update of p skip locked for share of vm skip locked`;
+  if (!prior?.target_at || !prior.wake_at) return;
+  const binding = planBinding(prior);
+  const snapshots = await readNativeScheduleSnapshotReceipts(
+    tx,
+    binding,
+    prior.receipt_ids,
+  );
+  if (!snapshots) throw new PersonVmError('ACTIVITY_UNKNOWN');
+  const active = (snapshot: (typeof snapshots)[number]) =>
+    snapshot.batch.items.filter(({ status }) => status === 'active');
+  const current = await readAccountScheduleWakeRoster(
+    tx,
+    binding,
+    snapshots.flatMap((snapshot) =>
+      active(snapshot).map(({ sessionId }) => sessionId),
+    ),
+    true,
+    true,
+  );
+  const invalidated = await tx<{ id: string }[]>`
+    select original.receipt_id id from allrice_native_schedule_observation_receipts original
+      where original.receipt_id=any(${prior.receipt_ids}::uuid[])
+        and exists (
+          select 1 from allrice_native_schedule_observation_receipts revision
+          where revision.organization_id=original.organization_id and revision.workspace_id=original.workspace_id
+            and revision.person_id=original.person_id and revision.vm_id=original.vm_id
+            and revision.employee_instance_id=original.employee_instance_id
+            and exists(select 1 from jsonb_array_elements_text(revision.input_payload->'invalidateReceiptIds') as item(id)
+              where lower(item.id)=original.receipt_id::text)
+        )`;
+  const rejected = new Set(invalidated.map(({ id }) => id));
+  const allowed = snapshots.filter((snapshot) => {
+    const { origin, receiptId } = snapshot;
+    const proof = current?.proofs.get(origin.employeeInstanceId);
+    return (
+      !rejected.has(receiptId) &&
+      proof !== undefined &&
+      origin.bindingRef.endsWith(':' + proof) &&
+      active(snapshot).every(({ sessionId }) => {
+        const root = current?.roots.get(sessionId);
+        return (
+          root?.employeeInstanceId === origin.employeeInstanceId &&
+          root.workspaceId === origin.workspaceId &&
+          root.employeeVersionId === origin.employeeVersionId &&
+          root.employeeRevision === origin.employeeRevision
+        );
+      })
+    );
+  });
+  const ids = allowed.map(({ receiptId }) => receiptId).sort();
+  if (!ids.length) {
+    await tx`update person_vm_scheduled_wakes set reason='CURRENT_AUTHORITY_DENIED',
+      updated_at=clock_timestamp() where plan_id=${prior.plan_id}`;
+    await audit(
+      tx,
+      prior,
+      prior.plan_id,
+      'rescope',
+      'denied',
+      'CURRENT_AUTHORITY_DENIED',
+    );
+    return;
+  }
+  const target = allowed
+    .flatMap(active)
+    .reduce(
+      (earliest, { scheduledAt }) =>
+        Math.min(earliest, Date.parse(scheduledAt)),
+      Infinity,
+    );
+  if (!Number.isFinite(target)) throw new PersonVmError('ACTIVITY_UNKNOWN');
+  const lead = prior.target_at.getTime() - prior.wake_at.getTime();
+  await tx`update person_vm_scheduled_wakes set receipt_ids=${ids}::uuid[],
+    target_at=${new Date(target)},wake_at=${new Date(target - lead)},attempts=0,retry_at=null,
+    state='waiting',reason=null,revoked_at=null,updated_at=clock_timestamp()
+    where plan_id=${prior.plan_id}`;
+  await audit(
+    tx,
+    prior,
+    prior.plan_id,
+    'rescope',
+    'succeeded',
+    'CURRENT_ROOTS_CONFIRMED',
+  );
 }
 
 export async function withOwnedPersonVmAuthorityTransaction<T>(
@@ -599,8 +875,83 @@ export function withBoundedPersonVmWakeAuthorityRead<T>(
 
 /** Stores host boot intent. The eventual boot caller must hold the ordinary VM
  * lifecycle lease and establish current authority independently of this store. */
-export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
+export function createPostgresPersonVmScheduledWakeStore(
+  sql: Sql,
+  lane?: WakeLane,
+) {
   return {
+    /** Transfer only a stopped VM's durable plan and receipts. A claim or a
+     * joined stop awaiting publication still belongs to the old scheduler. */
+    async readUpgradeHandoff(signal: AbortSignal, minimumLeadMs?: number) {
+      return withBoundedPersonVmWakeAuthorityRead(
+        sql,
+        signal,
+        async (tx, active) => {
+          const rows = await tx<
+            {
+              vm_id: string;
+              instance_id: string;
+              lease_epoch: string;
+              plan_id: string;
+              receipt_ids: string[];
+              target_at: Date | null;
+              wake_at: Date | null;
+              retry_at: Date | null;
+              attempts: number;
+              stopped_instance_id: string | null;
+              stopped_lease_epoch: string | null;
+              transferable: boolean;
+              eligible: boolean;
+            }[]
+          >`
+          select p.vm_id,p.instance_id,p.lease_epoch,p.plan_id,p.receipt_ids,
+            p.target_at,p.wake_at,p.retry_at,p.attempts,
+            vm.instance_id stopped_instance_id,vm.lease_epoch stopped_lease_epoch,
+            (p.state='waiting' or (p.state='blocked' and p.reason='STALE_PLAN'
+              and ${matchesWakeLane(tx, 'account')}))
+              and vm.phase in ('stopped','cold')
+              and vm.egress_receipt is null and vm.lease_owner is null
+              and receipt.result='succeeded' as transferable,
+            (${minimumLeadMs ?? null}::bigint is null or
+              p.target_at > clock_timestamp() + ${minimumLeadMs ?? 0}::bigint * interval '1 millisecond')
+              and ${matchesWakeLane(tx, lane)} as eligible
+          from person_vm_scheduled_wakes p
+          left join person_virtual_machines vm on vm.person_id=p.person_id
+            and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
+            and vm.disk_retained
+          left join lateral (${wakeReceipt(tx, true)}) receipt on ${wakePlanMatchesReceipt(tx)}
+          left join lateral (
+            select a.result from person_vm_audit a
+            where a.person_id=p.person_id and a.organization_id=p.organization_id
+              and a.vm_id=p.vm_id and a.lease_epoch=p.lease_epoch and a.request_id=p.plan_id
+              and a.action in ('stop.idle-dispatch','stop.upgrade-dispatch')
+            order by a.id desc limit 1
+          ) dispatch on p.state='waiting'
+          where p.state in ('claimed','unknown')
+            or (p.state='waiting' and p.revoked_at is null
+              and (receipt.result='succeeded' or dispatch.result in ('started','succeeded')))
+            or (p.state='blocked' and p.reason='STALE_PLAN' and p.revoked_at is not null
+              and receipt.result='succeeded' and ${matchesWakeLane(tx, 'account')})
+          order by p.person_id
+        `;
+          active.throwIfAborted();
+          if (
+            rows.some(
+              ({ transferable, eligible }) => !transferable || !eligible,
+            )
+          )
+            throw new PersonVmError('ACTIVITY_UNKNOWN');
+          const evidence = JSON.stringify(rows, (field, value) =>
+            field === 'eligible' ? undefined : value,
+          );
+          return {
+            count: rows.length,
+            digest:
+              'sha256:' + createHash('sha256').update(evidence).digest('hex'),
+          };
+        },
+      );
+    },
     /** Includes joined native stops awaiting lifecycle publication. Release
      * must leave their recovery and wake with the current Worker. */
     async nextCommittedWakeAt(signal: AbortSignal): Promise<Date | null> {
@@ -698,9 +1049,28 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
     /** Expiry permits reclaim of intent only. The boot port checks the claim
      * again under the VM lease before touching the exact stopped source.
      * Start from the VM's committed stop so abandoned preparations stay in
-     * the audit history without becoming candidates on every tick. */
+     * the audit history without becoming candidates on every tick. Try the
+     * person advisory lock in due order before the limit. The sorted row-lock
+     * stream skips busy rows without taking advisory locks on the entire queue. */
     claim(leaseMs: number): Promise<ScheduledWakeClaim | null> {
       return sql.begin(async (tx) => {
+        if (lane === 'account') {
+          await tx`set local lock_timeout = '500ms'`;
+          await tx`set local statement_timeout = '2s'`;
+          await assertDEntryCutoverAdmission(tx, 'account');
+          try {
+            await tx.savepoint((scope) => rescopeRevokedAccountWake(scope));
+          } catch (error) {
+            // A concurrent authority update for one account leaves its plan
+            // intact and may not prevent the normal due claim below.
+            if (
+              !(error instanceof Error) ||
+              !('code' in error) ||
+              !['55P03', '57014', '40001', '40P01'].includes(String(error.code))
+            )
+              throw error;
+          }
+        }
         const claimId = randomUUID();
         const [row] = await tx<
           (PlanRow & { stopped_instance: string; stopped_epoch: string })[]
@@ -709,19 +1079,25 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
             claim_until=now()+${leaseMs}::double precision * interval '1 millisecond',
             retry_at=null,attempts=w.attempts+1,reason=null,updated_at=now()
           from (
-            select p.plan_id, vm.instance_id, vm.lease_epoch from person_virtual_machines vm
-            cross join lateral (${wakeReceipt(tx)}) receipt
-            join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
-            where vm.phase in ('stopped','cold') and vm.disk_retained
-              and p.revoked_at is null and receipt.result='succeeded'
-              and vm.egress_receipt is null and vm.lease_owner is null
-              and jsonb_array_length(vm.holds)=0
-              and coalesce(p.retry_at,p.wake_at)<=now()
-              and (p.state='waiting' or (p.state='claimed' and p.claim_until<=now()))
-            order by coalesce(p.retry_at,p.wake_at),p.person_id
-            limit 1 for update of p skip locked
+            select eligible.plan_id, eligible.instance_id, eligible.lease_epoch
+            from (
+              select p.plan_id, p.person_id, vm.instance_id, vm.lease_epoch
+              from person_virtual_machines vm
+              cross join lateral (${wakeReceipt(tx)}) receipt
+              join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
+              where vm.phase in ('stopped','cold') and vm.disk_retained
+                and p.revoked_at is null and receipt.result='succeeded'
+                and vm.egress_receipt is null and vm.lease_owner is null
+                and jsonb_array_length(vm.holds)=0
+                and ${matchesWakeLane(tx, lane)}
+                and coalesce(p.retry_at,p.wake_at)<=now()
+                and (p.state='waiting' or (p.state='claimed' and p.claim_until<=now()))
+              order by coalesce(p.retry_at,p.wake_at),p.person_id
+              for update of p skip locked
+            ) as eligible
+            where pg_try_advisory_xact_lock(hashtextextended('person-vm:' || eligible.person_id::text,0))
+            limit 1
           ) as due where w.plan_id=due.plan_id
-            and pg_try_advisory_xact_lock(hashtextextended('person-vm:' || w.person_id::text,0))
           returning w.*,due.instance_id as stopped_instance,due.lease_epoch as stopped_epoch`;
         if (!row?.target_at) return null;
         await audit(tx, row, claimId, 'claim', 'started');
@@ -796,21 +1172,38 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
       return !!row;
     },
 
-    readClaimStartup(claim: ScheduledWakeClaim) {
-      return sql.begin('isolation level repeatable read read only', (tx) =>
-        readClaimStartup(tx, claim),
-      );
+    readClaimStartup(claim: ScheduledWakeClaim, transaction?: TransactionSql) {
+      const read = (tx: TransactionSql) =>
+        readClaimStartup(tx, claim, false, lane);
+      return transaction
+        ? read(transaction)
+        : sql.begin('isolation level repeatable read read only', read);
     },
 
     async readClaimRoster(claim: ScheduledWakeClaim) {
       return (await this.readClaimStartup(claim))?.roster ?? null;
     },
 
-    async readRetainedWake(binding: PersonVmBinding, signal: AbortSignal) {
+    async readRetainedWake(
+      binding: PersonVmBinding,
+      signal: AbortSignal,
+      ownerToken?: string,
+      withTransaction?: LeaseTransaction,
+    ) {
       signal.throwIfAborted();
+      if (lane === 'account' && ownerToken) {
+        if (!withTransaction) throw new PersonVmError('LEASE_LOST');
+        return withTransaction(async (tx) => {
+          await assertDEntryCutoverAdmission(tx, 'account', signal);
+          await rescopeRevokedAccountWake(tx, { binding, token: ownerToken });
+          const startup = await readRetainedWake(tx, binding, false, lane);
+          signal.throwIfAborted();
+          return startup;
+        });
+      }
       const startup = await sql.begin(
         'isolation level repeatable read read only',
-        (tx) => readRetainedWake(tx, binding),
+        (tx) => readRetainedWake(tx, binding, false, lane),
       );
       signal.throwIfAborted();
       return startup;
@@ -821,41 +1214,49 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
       digest: string,
       ownerToken: string,
       signal: AbortSignal,
+      withTransaction?: LeaseTransaction,
     ) {
+      const claim = async (tx: TransactionSql, active: AbortSignal) => {
+        if (lane === 'account')
+          await assertDEntryCutoverAdmission(tx, 'account', active);
+        const startup = await readRetainedWake(tx, binding, true, lane);
+        active.throwIfAborted();
+        if (startup?.digest !== digest)
+          throw new PersonVmError('AUTHORIZATION_DENIED');
+        const claimId = randomUUID();
+        const [row] = await tx<
+          (PlanRow & { previous_retry_at: Date | null })[]
+        >`
+          update person_vm_scheduled_wakes p
+          set state='claimed',claim_id=${claimId},
+            claim_until=clock_timestamp()+${PERSON_VM_WAKE_CLAIM_MS}::double precision * interval '1 millisecond',
+            retry_at=null,attempts=p.attempts+1,reason=null,updated_at=now()
+          from person_virtual_machines vm, person_vm_scheduled_wakes previous
+          where p.plan_id=${startup.planId} and p.state='waiting' and p.revoked_at is null
+            and previous.plan_id=p.plan_id
+            and vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
+            and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
+            and vm.lease_epoch=${binding.leaseEpoch} and vm.phase in ('stopped','cold')
+            and vm.lease_owner=${ownerToken} and vm.lease_expires_at>clock_timestamp()
+            and vm.disk_retained and vm.native_created and vm.egress_receipt is null
+            and jsonb_array_length(vm.holds)=0
+          returning p.*, previous.retry_at as previous_retry_at`;
+        if (!row?.target_at) throw new PersonVmError('LEASE_LOST');
+        await audit(tx, row, claimId, 'claim', 'started');
+        return {
+          ...claimForBinding(row, binding, claimId),
+          retryAtBeforeClaim: row.previous_retry_at,
+        };
+      };
+      if (lane === 'account') {
+        if (!withTransaction) throw new PersonVmError('LEASE_LOST');
+        return withTransaction((tx) => claim(tx, signal));
+      }
       return withOwnedPersonVmAuthorityTransaction(
         sql,
         'isolation level repeatable read',
         signal,
-        async (tx, active) => {
-          const startup = await readRetainedWake(tx, binding, true);
-          active.throwIfAborted();
-          if (startup?.digest !== digest)
-            throw new PersonVmError('AUTHORIZATION_DENIED');
-          const claimId = randomUUID();
-          const [row] = await tx<
-            (PlanRow & { previous_retry_at: Date | null })[]
-          >`
-            update person_vm_scheduled_wakes p
-            set state='claimed',claim_id=${claimId},
-              claim_until=clock_timestamp()+${PERSON_VM_WAKE_CLAIM_MS}::double precision * interval '1 millisecond',
-              retry_at=null,attempts=p.attempts+1,reason=null,updated_at=now()
-            from person_virtual_machines vm, person_vm_scheduled_wakes previous
-            where p.plan_id=${startup.planId} and p.state='waiting' and p.revoked_at is null
-              and previous.plan_id=p.plan_id
-              and vm.person_id=${binding.personId} and vm.organization_id=${binding.organizationId}
-              and vm.vm_id=${binding.vmId} and vm.instance_id=${binding.instanceId}
-              and vm.lease_epoch=${binding.leaseEpoch} and vm.phase in ('stopped','cold')
-              and vm.lease_owner=${ownerToken} and vm.lease_expires_at>clock_timestamp()
-              and vm.disk_retained and vm.native_created and vm.egress_receipt is null
-              and jsonb_array_length(vm.holds)=0
-            returning p.*, previous.retry_at as previous_retry_at`;
-          if (!row?.target_at) throw new PersonVmError('LEASE_LOST');
-          await audit(tx, row, claimId, 'claim', 'started');
-          return {
-            ...claimForBinding(row, binding, claimId),
-            retryAtBeforeClaim: row.previous_retry_at,
-          };
-        },
+        claim,
       );
     },
 
@@ -865,18 +1266,24 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
       claim: ScheduledWakeClaim,
       signal: AbortSignal,
       work: (startup: PersonVmWakeStartup, active: AbortSignal) => Promise<T>,
+      transaction?: TransactionSql,
     ): Promise<T | null> {
-      return withOwnedPersonVmAuthorityTransaction(
-        sql,
-        'isolation level repeatable read',
-        signal,
-        async (tx, active) => {
-          await assertDEntryCutoverAdmission(tx, 'legacy');
-          const startup = await readClaimStartup(tx, claim, true);
-          active.throwIfAborted();
-          return startup ? work(startup, active) : null;
-        },
-      );
+      const authorize = async (tx: TransactionSql, active: AbortSignal) => {
+        await assertDEntryCutoverAdmission(tx, lane ?? 'legacy', active);
+        const startup = await readClaimStartup(tx, claim, true, lane);
+        active.throwIfAborted();
+        return startup ? work(startup, active) : null;
+      };
+      return transaction
+        ? authorize(transaction, signal)
+        : withOwnedPersonVmAuthorityTransaction(
+            sql,
+            lane === 'account'
+              ? 'isolation level read committed'
+              : 'isolation level repeatable read',
+            signal,
+            authorize,
+          );
     },
 
     /** Keep the current employee facts and prepared stop plan pinned through
@@ -891,6 +1298,10 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
         tx: TransactionSql,
         active: AbortSignal,
       ) => Promise<void>,
+      account?: {
+        sessions: readonly string[];
+        proofs: ReadonlyMap<string, string>;
+      },
     ): Promise<boolean> {
       // Read deployments after taking the employee key lock so the next
       // statement also sees any deployments inserted before that lock.
@@ -899,12 +1310,28 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
         'isolation level read committed',
         signal,
         async (tx, active) => {
-          const roster = await readCompletePersonVmWakeRoster(
-            tx,
-            binding,
-            expected.entries,
-            true,
-          );
+          const accountRoster =
+            account &&
+            (await readAccountScheduleWakeRoster(
+              tx,
+              binding,
+              account.sessions,
+              true,
+            ));
+          if (
+            account &&
+            (!accountRoster ||
+              !isDeepStrictEqual(accountRoster.proofs, account.proofs))
+          )
+            return false;
+          const roster =
+            accountRoster?.roster ??
+            (await readCompletePersonVmWakeRoster(
+              tx,
+              binding,
+              expected.entries,
+              true,
+            ));
           if (roster?.digest !== expected.digest) return false;
           const [plan] = await tx<
             { receipt_ids: string[]; wake_at: Date | null }[]
@@ -936,8 +1363,11 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
       );
     },
 
-    releaseUnusedClaim(claim: ScheduledWakeClaim): Promise<boolean> {
-      return sql.begin(async (tx) => {
+    releaseUnusedClaim(
+      claim: ScheduledWakeClaim,
+      transaction?: TransactionSql,
+    ): Promise<boolean> {
+      const release = async (tx: TransactionSql) => {
         const stopped = await stoppedWakeExists(tx, claim);
         const [row] = await tx<
           (PlanRow & { reason: string })[]
@@ -963,14 +1393,16 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
           row.reason,
         );
         return true;
-      });
+      };
+      return transaction ? release(transaction) : sql.begin(release);
     },
 
     settle(
       claim: ScheduledWakeClaim,
       result: ScheduledWakeOutcome,
+      transaction?: TransactionSql,
     ): Promise<boolean> {
-      return sql.begin(async (tx) => {
+      const settle = async (tx: TransactionSql) => {
         let outcome = result;
         if (
           (outcome.state === 'waiting' ||
@@ -1009,7 +1441,8 @@ export function createPostgresPersonVmScheduledWakeStore(sql: Sql) {
           row.reason,
         );
         return true;
-      });
+      };
+      return transaction ? settle(transaction) : sql.begin(settle);
     },
   };
 }

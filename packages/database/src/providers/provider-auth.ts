@@ -223,6 +223,19 @@ export async function claimCodexAuthorizationFlow(workerId: string) {
   });
 }
 
+/** Return only a claim whose owner has not dispatched its device request. */
+export async function releaseUnstartedCodexAuthorization(
+  flowId: string,
+  workerId: string,
+) {
+  const sql = getDatabase();
+  await sql`update allrice_provider_authorization_flows
+    set state='pending', claimed_by=null, detail_code='worker_admission_paused', updated_at=now()
+    where id=${UuidSchema.parse(flowId)} and claimed_by=${UuidSchema.parse(workerId)}
+      and state='running' and detail_code='worker_starting_device_authorization'
+      and expires_at>clock_timestamp()`;
+}
+
 export async function publishCodexAuthorizationChallenge(input: {
   flowId: string;
   workerId: string;

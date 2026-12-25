@@ -1,7 +1,6 @@
 import { isPlatformAdmin } from './platform-authority.ts';
 import type postgres from 'postgres';
 import {
-  EmployeeManifestSchema,
   McpEmployeeAuthorizationSchema,
   McpEmployeeBindingInputSchema,
   McpEmployeeTargetSchema,
@@ -19,6 +18,13 @@ import {
   type TenantManagementOptions,
 } from './tenant-management-scope.ts';
 import { createMcpStore } from './mcp-connections.ts';
+import { mcpEmployeeEligibility } from './mcp-employee-eligibility.ts';
+import {
+  installedMcpEndpoint,
+  mcpDeploymentAllows,
+} from './mcp-installation.ts';
+
+export { mcpEmployeeEligibility } from './mcp-employee-eligibility.ts';
 
 type Database = ReturnType<typeof getDatabase>;
 type Tx = postgres.TransactionSql;
@@ -39,39 +45,6 @@ type Binding = {
   enabled: boolean;
   grant_revision: number;
 };
-
-/** Tenant grants only narrow an immutable pre-authorized policy. Explicit
- * denials are never removed and the published package is never rewritten. */
-export function mcpEmployeeEligibility(
-  manifest: unknown,
-  transport: 'streamable_http' | 'local_stdio' = 'streamable_http',
-): string[] {
-  const parsed = EmployeeManifestSchema.safeParse(manifest);
-  if (!parsed.success || parsed.data.schemaVersion !== 2)
-    return ['需要发布新版员工策略'];
-  const value = parsed.data,
-    reasons: string[] = [];
-  const requiredTools =
-    transport === 'local_stdio'
-      ? ['local.mcp.discover', 'local.mcp.call']
-      : ['cloud.mcp.call'];
-  for (const tool of requiredTools)
-    if (!value.capabilityBindings.toolNames.includes(tool))
-      reasons.push(`员工版本未声明 ${tool}`);
-  const requiredCapabilities =
-    transport === 'local_stdio'
-      ? (['secret:use', 'storage:write'] as const)
-      : (['secret:use', 'network:outbound'] as const);
-  for (const capability of requiredCapabilities) {
-    if (value.securityPolicy.deniedCapabilities.includes(capability))
-      reasons.push(`员工策略明确禁止 ${capability}`);
-    else if (!value.capabilities.includes(capability))
-      reasons.push(`员工版本未许可 ${capability}`);
-  }
-  if (!value.securityPolicy.connectorIdentityModes.includes('service'))
-    reasons.push('员工版本未许可 Service Connector 身份');
-  return reasons;
-}
 
 async function currentMember(
   tx: Database | Tx,
@@ -152,7 +125,8 @@ export function createEmployeeMcpBindingStore(
         const bindings = await tx<
           Binding[]
         >`select b.* from allrice_employee_mcp_bindings b join allrice_mcp_binding_config c on c.binding_id=b.connector_binding_id where b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId} and c.transport=${transport}
-          and (${transport}<>'local_stdio' or exists(select 1 from allrice_local_mcp_config l where l.binding_id=b.connector_binding_id and l.owner_id=${ownerId(scope)}))`;
+          and (${transport}<>'local_stdio' or exists(select 1 from allrice_local_mcp_config l where l.binding_id=b.connector_binding_id and l.owner_id=${ownerId(scope)}))
+          ${transport === 'streamable_http' ? tx`and ${installedMcpEndpoint(tx, tx`c.endpoint`)}` : tx``}`;
         return versions.map((v) => {
           const reasons = mcpEmployeeEligibility(v.manifest, transport);
           if (v.status !== 'active') reasons.push('员工已归档');
@@ -184,7 +158,7 @@ export function createEmployeeMcpBindingStore(
           await tx`select id,manifest from allrice_employee_versions where id=${change.employeeVersionId} and employee_id=${change.employeeId} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} for share`;
         if (!version) throw new McpError('MCP_DENIED');
         const [connection] =
-          await tx`select b.id,b.enabled,d.enabled as definition_enabled from allrice_connector_bindings b join allrice_mcp_binding_config c on c.binding_id=b.id and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id join allrice_connector_definitions d on d.id=b.connector_id and d.organization_id=b.organization_id and d.workspace_id=b.workspace_id where b.id=${change.connectionId} and b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId} and c.transport=${transport} and b.identity_mode='service' for share of b,c,d`;
+          await tx`select b.id,b.enabled,c.endpoint,d.enabled as definition_enabled from allrice_connector_bindings b join allrice_mcp_binding_config c on c.binding_id=b.id and c.organization_id=b.organization_id and c.workspace_id=b.workspace_id join allrice_connector_definitions d on d.id=b.connector_id and d.organization_id=b.organization_id and d.workspace_id=b.workspace_id where b.id=${change.connectionId} and b.organization_id=${scope.organizationId} and b.workspace_id=${scope.workspaceId} and c.transport=${transport} and b.identity_mode='service' for share of b,c,d`;
         if (!connection) throw new McpError('MCP_DENIED');
         if (transport === 'local_stdio') {
           const [owned] =
@@ -192,6 +166,11 @@ export function createEmployeeMcpBindingStore(
           if (!owned) throw new McpError('MCP_DENIED');
         }
         if (change.enabled) {
+          if (
+            transport === 'streamable_http' &&
+            !mcpDeploymentAllows(connection.endpoint)
+          )
+            throw new McpError('MCP_DENIED');
           const [assignment] =
             await tx`select id from allrice_employee_assignments where employee_id=${change.employeeId} and employee_version_id=${change.employeeVersionId} and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and active and (${transport}<>'local_stdio' or user_id=${ownerId(scope)}) limit 1 for share`;
           if (
@@ -229,11 +208,16 @@ export function createEmployeeMcpBindingStore(
       employeeId: string,
       employeeVersionId: string,
       transaction?: Tx,
+      connectionId?: string,
     ): Promise<FrozenMcpTool[]> {
       if (transport !== 'streamable_http') throw new McpError('MCP_DENIED');
       const scope = McpScopeSchema.parse(scopeInput),
         eid = UuidSchema.parse(employeeId),
-        vid = UuidSchema.parse(employeeVersionId);
+        vid = UuidSchema.parse(employeeVersionId),
+        target =
+          connectionId === undefined
+            ? undefined
+            : UuidSchema.parse(connectionId);
       const readAuthorizations = async (tx: Tx): Promise<Binding[]> => {
         await currentMember(tx, scope, false);
         // A caller transaction may already hold assignment locks. Its late
@@ -254,11 +238,15 @@ export function createEmployeeMcpBindingStore(
             from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id
             where c.organization_id=${scope.organizationId} and c.workspace_id=${scope.workspaceId}
               and c.managed_by=${scope.actorId} and b.enabled and c.discovery_state='ready'
+              ${target ? tx`and c.binding_id=${target}` : tx``}
+              and ${installedMcpEndpoint(tx, tx`c.endpoint`)}
               and not exists(select 1 from allrice_mcp_member_connections x where x.binding_id=c.binding_id and x.user_id=${scope.actorId} and not x.connected)
+            order by c.binding_id
             on conflict(organization_id,workspace_id,employee_id,employee_version_id,connector_binding_id) do nothing`;
         const rows = await tx<
           Binding[]
-        >`select * from allrice_employee_mcp_bindings where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and employee_id=${eid} and employee_version_id=${vid} and enabled for share`;
+        >`select * from allrice_employee_mcp_bindings where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and employee_id=${eid} and employee_version_id=${vid} and enabled
+          ${target ? tx`and connector_binding_id=${target}` : tx``} order by id for share`;
         return [...rows];
       };
       const authorizations = transaction

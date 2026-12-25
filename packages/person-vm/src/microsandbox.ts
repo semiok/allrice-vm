@@ -10,7 +10,6 @@ import {
   open,
   readdir,
   readlink,
-  realpath,
   symlink,
   unlink,
   writeFile,
@@ -26,6 +25,10 @@ import {
 import type { PersonVmIdleStopDispatch } from './admission-contract.ts';
 import { privateDirectory } from './encrypted-disk.ts';
 import { finalizePersonVmResignSystemDisk } from './resign-switchover.ts';
+import {
+  personVmSandboxName,
+  readRetainedLegacyPersonVmRootDisk,
+} from './retained-root-disk.ts';
 import {
   checkedPublicImageCache,
   recordPublicImageCacheReceiptFallback,
@@ -195,111 +198,6 @@ const DARWIN_SOCKET_PATH_CAPACITY = 104;
 const VM_ID_PATH_BYTES = 36; // Host-generated canonical UUID, kept in full.
 const GUEST_WORK_DIRECTORY = '/work';
 
-function personVmSandboxName(vmId: string, webUpgrade = false) {
-  return 'allrice-' + vmId + (webUpgrade ? '-web' : '');
-}
-
-// Microsandbox v0.7.16 chooses the managed flat root through this journal.
-// Only the single ordinary raw disk created by the production provider is
-// eligible here. A different layout or unresolved rollover needs its own proof.
-type LegacyFlatRoot = {
-  schema?: unknown;
-  volume_id?: unknown;
-  layout?: unknown;
-  device_id?: unknown;
-  published_generation?: unknown;
-  layers?: {
-    layer_id?: unknown;
-    path?: unknown;
-    format?: unknown;
-    integrity_root?: unknown;
-  }[];
-};
-
-/** Read only the owned legacy sandbox's flat filesystem on the caller's
- * verified offline mount. The journal does not authorize arbitrary paths. */
-export async function readRetainedLegacyPersonVmRootDisk(
-  mount: string,
-  originalMount: string,
-  scope: Pick<PersonVmBinding, 'vmId' | 'personId' | 'organizationId'>,
-  signal: AbortSignal,
-) {
-  signal.throwIfAborted();
-  const native = join(mount, 'microsandbox');
-  if ((await realpath(native)) !== native)
-    throw new PersonVmAccountAttestationFailed();
-  const upgrade = await readWebUpgrade(native, scope);
-  if (upgrade === 'pending') throw new PersonVmAccountAttestationFailed();
-  const sandbox = personVmSandboxName(
-    UuidSchema.parse(scope.vmId),
-    upgrade === 'complete',
-  );
-  const relative = join('microsandbox', 'sandboxes', sandbox);
-  const root = join(mount, relative, 'rootfs.raw');
-  const statePath = join(mount, relative, 'root-disk.json');
-  if (
-    (await realpath(root)) !== root ||
-    (await realpath(statePath)) !== statePath
-  )
-    throw new PersonVmAccountAttestationFailed();
-  const fd = await open(
-    statePath,
-    constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
-  );
-  try {
-    const [state, raw, volume] = await Promise.all([
-      fd.stat(),
-      lstat(root),
-      lstat(mount),
-    ]);
-    const owner = process.getuid?.();
-    if (
-      owner === undefined ||
-      [state, raw].some(
-        (file) =>
-          !file.isFile() ||
-          file.uid !== owner ||
-          file.dev !== volume.dev ||
-          file.nlink !== 1 ||
-          (file.mode & 0o022) !== 0,
-      ) ||
-      (state.mode & 0o7777) !== 0o600 ||
-      state.size > 64 * 1024
-    )
-      throw new PersonVmAccountAttestationFailed();
-    const value: LegacyFlatRoot | null = JSON.parse(
-      await fd.readFile({ signal, encoding: 'utf8' }),
-    );
-    const layer =
-      Array.isArray(value?.layers) && value.layers.length === 1
-        ? value.layers[0]
-        : null;
-    if (
-      !value ||
-      Object.keys(value).length !== 6 ||
-      value.schema !== 'microsandbox.runtime-root-disk/1' ||
-      typeof value.volume_id !== 'string' ||
-      !/^vol_[a-f0-9]{32}$/.test(value.volume_id) ||
-      value.layout !== 'flat-root' ||
-      value.device_id !== 'vda' ||
-      typeof value.published_generation !== 'number' ||
-      !Number.isSafeInteger(value.published_generation) ||
-      value.published_generation < 0 ||
-      !layer ||
-      Object.keys(layer).length !== 4 ||
-      typeof layer.layer_id !== 'string' ||
-      !/^layer_[a-f0-9]{32}$/.test(layer.layer_id) ||
-      layer.format !== 'raw' ||
-      layer.integrity_root !== null ||
-      layer.path !== join(originalMount, relative, 'rootfs.raw')
-    )
-      throw new PersonVmAccountAttestationFailed();
-    return root;
-  } finally {
-    await fd.close();
-  }
-}
-
 type NativePaths = {
   home: string;
   config: string;
@@ -307,7 +205,7 @@ type NativePaths = {
   upgrade?: PersonVmWebEndpointReceipt['upgrade'];
 };
 
-type RetainedMicrosandboxConfiguration = Readonly<{
+export type RetainedMicrosandboxConfiguration = Readonly<{
   binary: string;
   libkrunfw: string;
   agentd: string;
@@ -315,7 +213,7 @@ type RetainedMicrosandboxConfiguration = Readonly<{
   rootDiskGiB: number;
 }>;
 
-function configurationBytes(
+export function retainedMicrosandboxConfigurationBytes(
   options: RetainedMicrosandboxConfiguration,
   home: string,
   target: string,
@@ -403,7 +301,7 @@ export async function readRetainedMicrosandboxConfiguration(
     constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
   );
   try {
-    const expected = configurationBytes(
+    const expected = retainedMicrosandboxConfigurationBytes(
       options,
       home,
       target,
@@ -415,7 +313,7 @@ export async function readRetainedMicrosandboxConfiguration(
       (stat.mode & 0o777) !== 0o600 ||
       stat.size >
         Buffer.byteLength(
-          configurationBytes(
+          retainedMicrosandboxConfigurationBytes(
             options,
             home,
             target,
@@ -442,7 +340,13 @@ export async function readRetainedMicrosandboxConfiguration(
       const memory = PersonVmLaunchMemoryMiBSchema.safeParse(previous);
       if (
         !memory.success ||
-        saved !== configurationBytes(options, home, target, memory.data)
+        saved !==
+          retainedMicrosandboxConfigurationBytes(
+            options,
+            home,
+            target,
+            memory.data,
+          )
       )
         throw new PersonVmAccountAttestationFailed();
     }
@@ -618,6 +522,7 @@ export interface PersonVmNativePort extends PersonVmGuestBootstrapPort {
     signal: AbortSignal,
     egress?: PersonVmEgressReceipt,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ): Promise<NativeStartFence | void>;
   stop(
     binding: PersonVmBinding,
@@ -671,6 +576,7 @@ type MicrosandboxPersonVmOptions = {
     resolveProfile?(organizationId: string): PersonVmLaunchProfile;
     artifactRoot: string;
     probeSha256: string;
+    industryArtifactRoot?: string;
     /** Original digest-bound OCI bytes when no verified public cache is selected. */
     imageProof?: LaunchImageProof;
     /** Optional on the legacy launch path, required for the A2 account layout. */
@@ -680,7 +586,7 @@ type MicrosandboxPersonVmOptions = {
   readonlyDshRuntimeDisk?: ReadonlyDshRuntimeDisk;
   readonlyCommandMemoryDirectory?: ReadonlyCommandMemoryDirectory;
   publicImageCache?: PublicImageCache;
-  finalizedJournalHighWater?: number;
+  finalizedJournalHighWater?: number | (() => number | undefined);
   seededPublicCache?(vmId: string, signal: AbortSignal): Promise<boolean>;
   /** Read the StockProof-bound PublicImageCacheSeed under the active VM
    * startup lease and invoke `verify` inside that short lease fence before
@@ -775,6 +681,7 @@ function checkMicrosandboxPersonVmConfiguration(
     resolveVolumes = createReadonlyVolumeResolver(
       options.launch.artifactRoot,
       options.launch.probeSha256,
+      options.launch.industryArtifactRoot,
     );
     if (
       launch.imageRef !== options.image ||
@@ -879,17 +786,22 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     return this.runWithPaths(paths, args, signal, readNonzeroExit);
   }
-  private dispatchStart(
+  private async dispatchStart(
     binding: PersonVmBinding,
     args: string[],
     signal: AbortSignal,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ) {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
-    signal.throwIfAborted();
-    onDispatch?.();
-    return this.runWithPaths(paths, args, signal);
+    const launch = async (active: AbortSignal) => {
+      active.throwIfAborted();
+      onDispatch?.();
+      await this.runWithPaths(paths, args, active);
+    };
+    if (authorize) await authorize(signal, launch);
+    else await launch(signal);
   }
   private runWithPaths(
     paths: NativePaths,
@@ -1539,7 +1451,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const config = join(mount, 'msb-config.json');
     await writeFile(
       config,
-      configurationBytes(this.options, home, target, memoryMiB),
+      retainedMicrosandboxConfigurationBytes(
+        this.options,
+        home,
+        target,
+        memoryMiB,
+      ),
       {
         mode: 0o600,
       },
@@ -2216,6 +2133,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     web?: PersonVmWebEndpointReceipt,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ): Promise<NativeStartFence | void> {
     const timing = this.options.onStartupTiming;
     const policy = this.options.restartMemory;
@@ -2253,6 +2171,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               ['start', this.name(binding)],
               active,
               onDispatch,
+              authorize,
             ),
           ),
         (durationMs) => ({ phase: 'msbStart', durationMs }),
@@ -2359,7 +2278,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await measurePersonVmStartupTiming(
       () =>
         this.withWorkDisk(binding, stopped.artifact, active, (custody) =>
-          this.dispatchStart(binding, ['start', name], custody, onDispatch),
+          this.dispatchStart(
+            binding,
+            ['start', name],
+            custody,
+            onDispatch,
+            authorize,
+          ),
         ),
       (durationMs) => ({ phase: 'msbStart', durationMs }),
       timing,
@@ -2387,7 +2312,8 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     artifact: Awaited<ReturnType<MicrosandboxPersonVm['artifact']>>,
   ) {
-    const highWater = this.options.finalizedJournalHighWater;
+    const recorded = this.options.finalizedJournalHighWater;
+    const highWater = typeof recorded === 'function' ? recorded() : recorded;
     const paths = this.homes.get(binding.vmId);
     const backing = artifact?.launch?.workDisk?.accountImageReceipt;
     if (!highWater || highWater < 2 || !paths || !backing || !artifact?.seal)
@@ -2480,18 +2406,32 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     egress?: PersonVmEgressReceipt,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ) {
     if (receipt.upgrade === 'pending') {
       if (!egress) throw new PersonVmError('EGRESS_UNAVAILABLE');
-      return this.restoreWebUpgrade(receipt, egress, signal, onDispatch);
+      return this.restoreWebUpgrade(
+        receipt,
+        egress,
+        signal,
+        onDispatch,
+        authorize,
+      );
     }
-    return this.startNative(receipt.binding, signal, receipt, onDispatch);
+    return this.startNative(
+      receipt.binding,
+      signal,
+      receipt,
+      onDispatch,
+      authorize,
+    );
   }
   private async restoreWebUpgrade(
     web: PersonVmWebEndpointReceipt,
     egress: PersonVmEgressReceipt,
     signal: AbortSignal,
     onDispatch?: () => void,
+    authorize?: PersonVmIdleStopDispatch,
   ) {
     const timing = this.options.onStartupTiming;
     const { binding } = web;
@@ -2605,6 +2545,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               ],
               custody,
               onDispatch,
+              authorize,
             ),
           ),
         (durationMs) => ({ phase: 'msbStart', durationMs }),
@@ -2639,7 +2580,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         ),
       );
       assertWebEndpointInspection(inspection, target, web, false);
-      capacity = await this.startNative(binding, signal, web, onDispatch);
+      capacity = await this.startNative(
+        binding,
+        signal,
+        web,
+        onDispatch,
+        authorize,
+      );
     } else throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     await capacity?.assertCurrent();
     (capacity?.signal ?? signal).throwIfAborted();

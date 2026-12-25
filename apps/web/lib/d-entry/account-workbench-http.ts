@@ -118,7 +118,7 @@ import { dEntryErrorResponse, identityDenialResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
   const context = await requireRequestContext(request);
-  const token = (await cookies()).get(sessionCookieName)?.value;
+  const token = (await cookies()).get(sessionCookieName())?.value;
   if (!token || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   return {
@@ -445,7 +445,7 @@ export async function primeAccountEntry(
     | { workspaceId: string; phase: 'prepare' }
     | z.infer<typeof accountPreparationRequest>,
 ) {
-  const token = (await cookies()).get(sessionCookieName)?.value;
+  const token = (await cookies()).get(sessionCookieName())?.value;
   if (!token || !context.sessionId || context.actor.type !== 'user') return;
   try {
     const response = await requestAccountWorkbench(
@@ -614,7 +614,7 @@ function markAccountEntryAttempt(response: Response, token: string) {
   // The marker can settle an error only for the cookie session that issued it.
   response.headers.append(
     'set-cookie',
-    `${entryAttemptCookie}=${entryProof(token, 'attempt')}; Path=/; HttpOnly; SameSite=Lax${sessionCookieOptions.secure ? '; Secure' : ''}`,
+    `${entryAttemptCookie}=${entryProof(token, 'attempt')}; Path=/; HttpOnly; SameSite=Lax${sessionCookieOptions().secure ? '; Secure' : ''}`,
   );
   return response;
 }

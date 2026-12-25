@@ -7,6 +7,7 @@ import {
   type EmployeeKernelRequest,
   type WorkAutomation,
   type EmployeeResolvedContent,
+  type FrozenMcpTool,
 } from '@allrice/contracts';
 import type { resolveEmployeeExecution } from '@allrice/database';
 import { HandlerError } from './errors.js';
@@ -138,6 +139,7 @@ export function assembleEmployeeKernel(input: {
   userMessageId: string;
   assistantMessageId: string;
   resolved: ResolvedEmployeeExecution;
+  authorizedMcpTools?: readonly FrozenMcpTool[];
   workAutomation?: WorkAutomation;
   companyMaterials?: {
     assetId: string;
@@ -190,10 +192,7 @@ export function assembleEmployeeKernel(input: {
   // Durable v1/v2 snapshots may still say `codex`, but new execution has one
   // production harness only. Codex subscription access is a DSH Provider.
   const runtimeHarness = 'dsh';
-  const mcpTools =
-    input.resolved.executionSnapshot?.schemaVersion === 2
-      ? (input.resolved.executionSnapshot.mcpTools ?? [])
-      : [];
+  const mcpTools = input.authorizedMcpTools ?? [];
   const localMcp =
     input.resolved.executionSnapshot?.schemaVersion === 2
       ? input.resolved.executionSnapshot.localMcp

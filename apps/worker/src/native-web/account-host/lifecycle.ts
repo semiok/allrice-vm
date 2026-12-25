@@ -858,7 +858,7 @@ export function createAccountHostLifecycle(
       } else await assertExact(entry, signal, true, undefined, options);
       return entry.guest === guest && !guest.revoked?.aborted ? guest : null;
     },
-    async readIdleSample(host, signal, frozen) {
+    async readIdleSample(host, signal, frozen, scheduledHandoff) {
       const entry = entries.get(host.personId);
       const owner = entry?.owner;
       if (!entry || !owner || !sameDEntryAccountHost(entry.host, host))
@@ -913,6 +913,7 @@ export function createAccountHostLifecycle(
       return {
         revision,
         busy: activity.work.size > 0,
+        ...(scheduledHandoff && { catalog }),
         quiet:
           activity.complete &&
           !activity.work.size &&
@@ -921,7 +922,8 @@ export function createAccountHostLifecycle(
           !teamBefore.metadataPending &&
           !teamAfter.metadataPending &&
           teamBefore.revision === teamAfter.revision &&
-          !catalog.some(({ status }) => status === 'active') &&
+          (scheduledHandoff ||
+            !catalog.some(({ status }) => status === 'active')) &&
           entry.owner === owner &&
           offset + owner.nativeActivityRevision() === revision,
       };

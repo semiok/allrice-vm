@@ -47,6 +47,10 @@ export async function createMcpExecutionFixture(
       version: string;
       session: string;
       connectionId: string;
+      context: RequestContext;
+      worker: string;
+      store: ReturnType<typeof createMcpStore>;
+      employeeBindings: ReturnType<typeof createEmployeeMcpBindingStore>;
     }) => Promise<void>;
   } = {},
 ) {
@@ -184,6 +188,10 @@ export async function createMcpExecutionFixture(
       version,
       session,
       connectionId: connection.id,
+      context,
+      worker,
+      store,
+      employeeBindings,
     });
     const employeeGrant =
       options.bind === false

@@ -418,6 +418,7 @@ suite(
       const dispatch = vi.fn(prewarm);
       const watch = vi.fn(dEntryHttpDefaults.watch);
       const isCurrent = vi.fn(dEntryHttpDefaults.prewarm.isCurrent!);
+      const startPrewarm = vi.fn(dEntryHttpDefaults.prewarm.prewarm);
       const releaseGates: (() => void)[] = [];
       function gate() {
         const entered = deferred<void>();
@@ -428,6 +429,7 @@ suite(
       function pauseDispatch() {
         const { entered, resume } = gate();
         const finished = deferred<boolean>();
+        const publishBy = deferred<AbortSignal>();
         dispatch.mockImplementationOnce(async (...args) => {
           entered.resolve();
           await resume.promise;
@@ -438,9 +440,11 @@ suite(
           } catch (error) {
             finished.resolve(false);
             throw error;
+          } finally {
+            publishBy.resolve(AbortSignal.timeout(1_000));
           }
         });
-        return { entered, resume, finished };
+        return { entered, resume, finished, publishBy: publishBy.promise };
       }
       function pauseCreate(when: 'before' | 'after') {
         const { entered, resume } = gate();
@@ -512,7 +516,11 @@ suite(
       const entry = await nativeEntryServer(undefined, {
         ...dEntryHttpDefaults,
         watch,
-        prewarm: { ...dEntryHttpDefaults.prewarm, isCurrent },
+        prewarm: {
+          ...dEntryHttpDefaults.prewarm,
+          isCurrent,
+          prewarm: startPrewarm,
+        },
       });
       const headers = (loginToken: string) => ({
         authorization: `Bearer ${loginToken}`,
@@ -534,6 +542,30 @@ suite(
         return DEntryNativePrewarmAcceptedSchema.parse(await response.json())
           .ticket.operationId;
       }
+      function nextPrewarmCompletion() {
+        const index = startPrewarm.mock.calls.length;
+        return () =>
+          vi.waitFor(
+            () => {
+              const result = startPrewarm.mock.settledResults[index];
+              if (!result || result.type === 'incomplete')
+                throw Error(`Prewarm operation ${index + 1} did not finish`);
+            },
+            { timeout: 5_000, interval: 20 },
+          );
+      }
+      function nextColdPublication() {
+        const startup = pauseDispatch();
+        startup.resume.resolve();
+        return () => vi.waitFor(() => startup.publishBy, { timeout: 5_000 });
+      }
+      async function openColdTicket(loginToken = login.token) {
+        // Start the status deadline when physical startup finishes. The editor
+        // proof and HTTP publication still share the original one-second budget.
+        const publication = nextColdPublication();
+        const operationId = await openTicket(loginToken);
+        return { operationId, deadline: await publication() };
+      }
       async function status(
         operationId: string,
         loginToken = login.token,
@@ -551,13 +583,19 @@ suite(
         return { status: response.status, json: await response.json() };
       }
       async function ready(
-        operationId: string,
+        ticket: string | { operationId: string; deadline: AbortSignal },
         loginToken = login.token,
         timeout?: number,
       ) {
-        // Synchronize with asynchronous publication under the original login
-        // and ticket. Callers that test a deadline pass their own budget.
-        const deadline = AbortSignal.timeout(timeout ?? 5_000);
+        // Plain tickets allow asynchronous publication. Cold tickets carry
+        // the budget anchored to physical startup completion.
+        const { operationId, deadline } =
+          typeof ticket === 'string'
+            ? {
+                operationId: ticket,
+                deadline: AbortSignal.timeout(timeout ?? 5_000),
+              }
+            : ticket;
         let stage = 'status';
         let observed: Awaited<ReturnType<typeof status>> | undefined;
         try {
@@ -630,9 +668,25 @@ suite(
         failImageCreation = false;
         failRuntimeStart = false;
         for (const release of releaseGates) release();
-        try {
-          await entry.close();
-          await runtime.close();
+        const failures: unknown[] = [];
+        async function cleanup(operation: () => unknown) {
+          try {
+            await operation();
+          } catch (error) {
+            failures.push(error);
+          }
+        }
+        await cleanup(() => entry.close());
+        await cleanup(() => runtime.close());
+        if (failures.length === 0) await cleanup(purgeRetainedDisk);
+        await cleanup(uninstallData);
+        await cleanup(() => current.close());
+        service = originalService;
+        store = originalStore;
+        if (failures.length)
+          throw new AggregateError(failures, 'Prewarm fixture cleanup failed');
+
+        async function purgeRetainedDisk() {
           const persisted = await store.read(personId);
           if (persisted?.diskRetained) {
             if (predecessor && persisted.phase === 'starting') {
@@ -659,11 +713,6 @@ suite(
             await purge(persisted.vmId);
             nativeStates.delete(persisted.vmId);
           }
-        } finally {
-          uninstallData();
-          await current.close();
-          service = originalService;
-          store = originalStore;
         }
       }
       return {
@@ -681,6 +730,9 @@ suite(
         pauseAfterLeaseClaim,
         open,
         openTicket,
+        openColdTicket,
+        nextPrewarmCompletion,
+        nextColdPublication,
         status,
         ready,
         row,
@@ -707,6 +759,7 @@ suite(
             scenario === 'pending reopen' ? f.pauseDispatch() : undefined;
           if (pending) expect((await f.create()).phase).toBe('stopped');
           else failImageCreation = true;
+          const completeOriginal = f.nextPrewarmCompletion();
           const originalTicket = await f.openTicket();
           if (pending) {
             await pending.entered.promise;
@@ -715,6 +768,7 @@ suite(
               json: { state: 'starting' },
             });
           } else {
+            await completeOriginal();
             await vi.waitFor(async () =>
               expect(await f.status(originalTicket)).toEqual(failedTicket),
             );
@@ -735,12 +789,16 @@ suite(
           expect(await f.status(originalTicket)).toEqual(expiredTicket);
           replacement.resume.resolve();
           expect(await replacement.finished.promise).toBe(true);
-          const binding = await f.ready(replacementTicket);
+          const binding = await f.ready({
+            operationId: replacementTicket,
+            deadline: await replacement.publishBy,
+          });
           expect(binding.vmId).not.toBe(predecessor.vmId);
           expect(binding.leaseEpoch).toBe(1);
           if (pending) {
             pending.resume.resolve();
             expect(await pending.finished.promise).toBe(false);
+            await completeOriginal();
           }
           expect(await f.status(originalTicket)).toEqual(expiredTicket);
           expect(f.dispatch).toHaveBeenCalledTimes(2);
@@ -756,6 +814,7 @@ suite(
       const f = await prewarmDeletionTarget();
       try {
         const paused = f.pauseCreate('after');
+        const completeOriginal = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const predecessor = await f.row();
@@ -785,8 +844,8 @@ suite(
         expect(await f.status(original)).toEqual(expiredTicket);
         await f.purge(predecessor.vmId);
         expect(await f.deletionFence()).toBe(fence);
-        const replacement = await f.openTicket();
-        expect(replacement).not.toBe(original);
+        const replacement = await f.openColdTicket();
+        expect(replacement.operationId).not.toBe(original);
         expect(await f.ready(replacement)).toMatchObject({
           vmId: expect.not.stringContaining(predecessor.vmId),
           leaseEpoch: 1,
@@ -794,6 +853,7 @@ suite(
         expect(await f.deletionFence()).toBe(fence);
         expect(await f.status(original)).toEqual(expiredTicket);
         paused.resume.resolve();
+        await completeOriginal();
         expect(await f.status(original)).toEqual(expiredTicket);
         expect(f.proof).toHaveBeenCalledOnce();
       } finally {
@@ -805,24 +865,28 @@ suite(
       const f = await prewarmDeletionTarget();
       try {
         const paused = f.pauseDispatch();
+        const completeOriginal = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const independent = (await createSession(f.personId)).token;
         failImageCreation = true;
-        const failed = await f.openTicket(independent);
+        const failed = await f.openColdTicket(independent);
         await vi.waitFor(async () =>
-          expect(await f.status(failed, independent)).toEqual(failedTicket),
+          expect(await f.status(failed.operationId, independent)).toEqual(
+            failedTicket,
+          ),
         );
         failImageCreation = false;
         const predecessor = await f.row();
         await f.purge(predecessor.vmId);
         // No GET ever looked at the original ticket or saw the tombstone.
-        const replacement = await f.openTicket(independent);
+        const replacement = await f.openColdTicket(independent);
         const binding = await f.ready(replacement, independent);
         expect(binding.leaseEpoch).toBe(1);
         expect(binding.vmId).not.toBe(predecessor.vmId);
         paused.resume.resolve();
         expect(await paused.finished.promise).toBe(false);
+        await completeOriginal();
         expect(await f.status(original)).toEqual(expiredTicket);
         expect(f.proof).toHaveBeenCalledOnce();
       } finally {
@@ -835,6 +899,7 @@ suite(
       try {
         const prior = await f.create();
         const paused = f.pauseDispatch();
+        const completeOriginal = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const retain = {
@@ -854,8 +919,8 @@ suite(
         expect(fence).toBeTruthy();
         expect((await post(token, retain)).status).toBe(200);
         expect(await f.deletionFence()).toBe(fence);
-        const restored = await f.openTicket();
-        expect(restored).not.toBe(original);
+        const restored = await f.openColdTicket();
+        expect(restored.operationId).not.toBe(original);
         expect(await f.ready(restored)).toMatchObject({
           vmId: prior.vmId,
           leaseEpoch: 1,
@@ -863,6 +928,7 @@ suite(
         expect(await f.deletionFence()).toBe(fence);
         paused.resume.resolve();
         expect(await paused.finished.promise).toBe(false);
+        await completeOriginal();
         expect(await f.status(original)).toEqual(expiredTicket);
         expect(f.proof).toHaveBeenCalledOnce();
       } finally {
@@ -875,6 +941,7 @@ suite(
       try {
         const diskAttemptsBefore = diskCreateAttempts;
         const paused = f.pauseDispatch();
+        const complete = f.nextPrewarmCompletion();
         const original = await f.openTicket();
         await paused.entered.promise;
         const prior = await f.create();
@@ -882,6 +949,7 @@ suite(
         failRuntimeStart = true;
         paused.resume.resolve();
         expect(await paused.finished.promise).toBe(false);
+        await complete();
         expect(await f.row()).toMatchObject({
           vmId: prior.vmId,
           leaseEpoch: 1,
@@ -907,6 +975,7 @@ suite(
         const f = await prewarmDeletionTarget();
         try {
           const paused = f.pauseCreate(stage);
+          const completeOlder = f.nextPrewarmCompletion();
           const older = await f.openTicket();
           const entered = new AbortController();
           try {
@@ -962,6 +1031,7 @@ suite(
           const healthy = await f.leaseRowVersion();
           expect(healthy.lease_owner).toBeNull();
           paused.resume.resolve();
+          await completeOlder();
           await vi.waitFor(async () => {
             expect(await f.status(older)).toEqual(
               stage === 'after' ? failedTicket : expiredTicket,
@@ -988,6 +1058,7 @@ suite(
       try {
         expect(await store.read(f.personId)).toBeNull();
         const paused = f.pauseCreate('after');
+        const publication = f.nextColdPublication();
         const original = await f.openTicket();
         await paused.entered.promise;
         const reserved = await f.row();
@@ -1010,7 +1081,12 @@ suite(
         expect(f.dispatch).toHaveBeenCalledOnce();
         expect(f.proof).not.toHaveBeenCalled();
         paused.resume.resolve();
-        expect(await f.ready(original)).toMatchObject({
+        expect(
+          await f.ready({
+            operationId: original,
+            deadline: await publication(),
+          }),
+        ).toMatchObject({
           vmId: reserved.vmId,
           leaseEpoch: 1,
           instanceId: expect.any(String),
@@ -1114,7 +1190,7 @@ suite(
             }),
           ]);
           expect(await store.read(f.personId)).toBeNull();
-          const starter = await f.openTicket(independent);
+          const starter = await f.openColdTicket(independent);
           const binding = await f.ready(starter, independent);
           const healthy = await f.leaseRowVersion();
           expect(healthy.lease_owner).toBeNull();
@@ -1127,7 +1203,7 @@ suite(
           });
           const hot = await f.openTicket();
           await proving.promise;
-          expect(hot).not.toBe(starter);
+          expect(hot).not.toBe(starter.operationId);
           expect(await f.status(hot)).toEqual({
             status: 200,
             json: { state: 'starting' },
@@ -1148,7 +1224,9 @@ suite(
           expect(await f.leaseRowVersion()).toEqual(healthy);
           resume.resolve();
           expect(await f.ready(hot)).toEqual(binding);
-          expect(await f.ready(starter, independent)).toEqual(binding);
+          expect(await f.ready(starter.operationId, independent)).toEqual(
+            binding,
+          );
           expect(f.dispatch).toHaveBeenCalledTimes(2);
           const [, employee, input] = f.dispatch.mock.calls[1]!;
           expect(employee).toEqual(f.identity);
@@ -1305,7 +1383,7 @@ suite(
           ),
       );
       try {
-        const binding = await f.ready(await f.openTicket());
+        const binding = await f.ready(await f.openColdTicket());
         const healthy = await f.leaseRowVersion();
         const watch = f.watch.getMockImplementation()!;
         f.watch.mockImplementationOnce(async (...args) => {
@@ -1386,7 +1464,7 @@ suite(
         let releaseStop: (() => void) | undefined;
         let stopping: Promise<void> | undefined;
         try {
-          const binding = await f.ready(await f.openTicket());
+          const binding = await f.ready(await f.openColdTicket());
           const prove = f.proof.getMockImplementation()!;
           f.proof.mockImplementationOnce(async (...args) => {
             await finishProof.promise;
@@ -1540,7 +1618,7 @@ suite(
             return;
           }
 
-          const prior = await f.ready(await f.openTicket());
+          const prior = await f.ready(await f.openColdTicket());
           nativeStates.set(prior.vmId, 'stopped');
           // Emulate a prior worker loss before it published running. Its exact
           // stopped instance, retained disk and port receipt are from real startup.
@@ -1631,15 +1709,32 @@ suite(
           expiredTicket,
         );
         expect(f.dispatch).not.toHaveBeenCalled();
+        const replacement = f.pauseDispatch();
         const next = await f.openTicket();
-        expect(await f.ready(next)).toMatchObject({
+        const startupWait = { timeout: 5_000 };
+        await vi.waitFor(() => replacement.entered.promise, startupWait);
+        expect(await f.status(next)).toEqual({
+          status: 200,
+          json: { state: 'starting' },
+        });
+        replacement.resume.resolve();
+        expect(
+          await vi.waitFor(() => replacement.finished.promise, startupWait),
+        ).toBe(true);
+        expect(
+          await f.ready({
+            operationId: next,
+            deadline: await replacement.publishBy,
+          }),
+        ).toMatchObject({
           vmId: expect.not.stringContaining(prior.vmId),
           leaseEpoch: 1,
         });
+        expect(f.dispatch).toHaveBeenCalledOnce();
       } finally {
         await f.close();
       }
-    });
+    }, 15_000);
     it('retains the complete image when an administrator is revoked or detach cannot be confirmed', async () => {
       const owner = await createTarget();
       const personId = owner.actor.id;

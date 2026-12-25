@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto';
 import {
   chmod,
+  copyFile,
   link,
   lstat,
   mkdir,
@@ -31,6 +32,7 @@ import {
   type PublicImageCacheVerifyFallbackReason,
 } from './image-cache.ts';
 import { MicrosandboxPersonVm } from './microsandbox.ts';
+import { rebindRestoredDiskInventory } from './restore-disk-inventory.ts';
 import { DiskPoolLedger } from './disk-pool-ledger.ts';
 import { PersonVmDiskPool } from './disk-pool.ts';
 import {
@@ -2128,3 +2130,159 @@ describe('PR6 OCI cache seed receipt and 7-class adversarial fallback suite', ()
     expect(fileAsDirFallbacks).toEqual(['file-stat-mismatch']);
   });
 });
+
+it.skipIf(
+  process.platform !== 'darwin' ||
+    process.env.ALLRICE_RUN_APFS_DISK_POOL !== '1',
+)(
+  'replays outer restore identity publication for real warm and cold encrypted APFS images',
+  { tags: ['manual:ALLRICE_RUN_APFS_DISK_POOL'], timeout: 90_000 },
+  async () => {
+    const f = await fixture();
+    const options = {
+      root: join(f.root, 'target-disks'),
+      keyRoot: join(f.root, 'target-keys'),
+      capacityGiB: 1,
+    };
+    const sourceKeys = new FilePersonVmKeyStore(join(f.root, 'source-keys'));
+    const source = new ApfsPersonVmDisk({
+      capacityGiB: 1,
+      root: join(f.root, 'source-disks'),
+      keys: sourceKeys,
+    });
+    const targetKeys = new FilePersonVmKeyStore(options.keyRoot);
+    const target = new ApfsPersonVmDisk({ ...options, keys: targetKeys });
+    const signal = AbortSignal.timeout(80_000);
+    const files = ['warm', 'cold'].map((tier) => ({
+      vmId: randomUUID(),
+      tier: tier as 'warm' | 'cold',
+    }));
+    const sourceUuid = randomUUID();
+    const journalRoot = join(f.root, 'restore-journal');
+    await mkdir(journalRoot, { mode: 0o700 });
+    for (const disk of files) {
+      const warm = { ...disk, tier: 'warm' as const };
+      await source.create(warm, signal);
+      const mount = await source.attach(warm, signal);
+      try {
+        await writeFile(join(mount, 'original'), disk.vmId);
+      } finally {
+        await source.detach(warm, signal);
+      }
+      if (disk.tier === 'cold') await source.move(warm, 'cold', signal);
+      const before = source.poolFiles(disk);
+      const after = target.poolFiles(disk);
+      for (const path of [
+        after.image,
+        after.manifest,
+        targetKeys.filePath(disk.vmId),
+      ])
+        await mkdir(dirname(path), { recursive: true, mode: 0o700 });
+      await copyFile(before.image, after.image);
+      await copyFile(
+        sourceKeys.filePath(disk.vmId),
+        targetKeys.filePath(disk.vmId),
+      );
+      const stat = await lstat(before.image, { bigint: true });
+      await writeFile(
+        after.manifest,
+        JSON.stringify({
+          vmId: disk.vmId,
+          version: 2,
+          volumeUuid: sourceUuid,
+          inode: stat.ino.toString(),
+        }),
+        { mode: 0o600 },
+      );
+    }
+    const assertStopped = async () => {};
+    const prepare = vi.fn<
+      Parameters<typeof rebindRestoredDiskInventory>[4]['prepareFormal']
+    >(async (disk, plan) => {
+      expect(plan.original.volumeUuid).toBe(sourceUuid);
+      expect(plan.imageReceipt.volumeUuid).not.toBe(sourceUuid);
+      expect(plan.original.inode).not.toBe(plan.imageReceipt.inode);
+      await plan.withOriginalMount(async (mount) => {
+        expect(await readFile(join(mount, 'original'), 'utf8')).toBe(disk.vmId);
+      });
+    });
+    const restore = {
+      operationId: randomUUID(),
+      journalRoot,
+      prepareFormal: prepare,
+    };
+    async function assertOfflineAfterTest() {
+      try {
+        for (const disk of files) {
+          await target.verifyOffline(disk, AbortSignal.timeout(10_000));
+          await source.verifyOffline(disk, AbortSignal.timeout(10_000));
+        }
+      } catch (cause) {
+        roots.splice(roots.indexOf(f.root), 1);
+        throw Error('Isolated APFS restore cleanup unconfirmed: ' + f.root, {
+          cause,
+        });
+      }
+    }
+    const verify = () =>
+      rebindRestoredDiskInventory(options, files, signal, assertStopped, {
+        ...restore,
+        verifyOnly: true,
+      });
+    try {
+      faults.afterRename = (_from, to) => {
+        if (to === target.poolFiles(files[0]!).manifest) {
+          faults.afterRename = undefined;
+          throw Error('between outer identity publications');
+        }
+      };
+      await expect(
+        rebindRestoredDiskInventory(
+          options,
+          files,
+          signal,
+          assertStopped,
+          restore,
+        ),
+      ).rejects.toThrow('between outer identity publications');
+      await expect(verify()).rejects.toMatchObject({
+        code: 'CLEANUP_INCOMPLETE',
+      });
+      expect(prepare).toHaveBeenCalledTimes(2);
+      const resumed = await rebindRestoredDiskInventory(
+        options,
+        files,
+        signal,
+        assertStopped,
+        restore,
+      );
+      await verify();
+      expect(prepare).toHaveBeenCalledTimes(2);
+      for (const disk of files) {
+        expect(await target.inspect(disk.vmId, signal)).toMatchObject({
+          state: 'ready',
+          disk,
+        });
+        const proof = resumed.formal.get(disk.vmId)!;
+        expect(proof.original.volumeUuid).toBe(sourceUuid);
+        expect(
+          JSON.parse(await readFile(target.poolFiles(disk).manifest, 'utf8')),
+        ).toMatchObject(proof.imageReceipt);
+      }
+      const { image } = target.poolFiles(files[0]!);
+      const original = image + '.original';
+      await rename(image, original);
+      try {
+        await copyFile(original, image);
+        await expect(verify()).rejects.toMatchObject({
+          code: 'CLEANUP_INCOMPLETE',
+        });
+      } finally {
+        await rename(original, image);
+      }
+    } finally {
+      faults.afterRename = undefined;
+      await assertOfflineAfterTest();
+    }
+  },
+);

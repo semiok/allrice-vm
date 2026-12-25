@@ -319,6 +319,53 @@ export function createPostgresNativeScheduleObservationLedger(db: Sql) {
     });
   }
   return {
+    /** Prepared stop uses one bounded transaction for the complete snapshot set. */
+    commitSnapshots(
+      inputs: readonly NativeScheduleSnapshotReceiptInput[],
+      signal: AbortSignal,
+    ) {
+      return joined(signal, async (query) => {
+        const expected = inputs.map((input) => prepare(input, 'snapshot'));
+        const ids = expected.map(({ operation }) =>
+          operation.receiptId.toLowerCase(),
+        );
+        if (
+          new Set(ids).size !== ids.length ||
+          expected.some(
+            ({ operation }) => operation.invalidateReceiptIds.length,
+          )
+        )
+          throw new LedgerError('invalid_input');
+        return withDedicatedCallerTransaction(
+          db,
+          async (tx) => {
+            await query(tx`set local statement_timeout = '2s'`);
+            await query(tx`set local lock_timeout = '500ms'`);
+            await query(tx`
+            insert into allrice_native_schedule_observation_receipts
+              (receipt_id,organization_id,workspace_id,person_id,vm_id,employee_instance_id,input_digest,input_payload)
+            select (operation->>'receiptId')::uuid,(origin->>'organizationId')::uuid,
+              (origin->>'workspaceId')::uuid,(origin->>'personId')::uuid,(origin->>'vmId')::uuid,
+              (origin->>'employeeInstanceId')::uuid,item->>'inputDigest',operation
+            from jsonb_array_elements(${tx.json(JSON.parse(canonical(expected)))}::jsonb) as item
+            cross join lateral (select item->'operation' as operation) as o
+            cross join lateral (select operation->'origin' as origin) as scope
+            order by operation->>'receiptId'
+            on conflict(receipt_id) do nothing`);
+            const rows = await query(tx<Row[]>`
+            select receipt_id,input_digest,input_payload,received_at
+            from allrice_native_schedule_observation_receipts where receipt_id=any(${ids}::uuid[])`);
+            const byId = new Map(rows.map((row) => [row.receipt_id, row]));
+            return expected.map((item, index) => {
+              const row = byId.get(ids[index]!);
+              if (!row) throw new LedgerError('receipt_conflict');
+              return exact(row, item);
+            });
+          },
+          signal,
+        );
+      });
+    },
     commitBatch(
       input: NativeScheduleSnapshotReceiptInput,
       signal?: AbortSignal,

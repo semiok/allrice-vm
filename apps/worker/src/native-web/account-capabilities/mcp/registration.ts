@@ -762,29 +762,32 @@ export function registerAccountMcp(input: {
         );
       }
 
-      const visible = declared.filter(({ name }) =>
-        toolCurrent(name, current.services),
-      );
+      const foreground = !requestOptions.purpose;
+      const visible = foreground
+        ? declared.filter(({ name }) => toolCurrent(name, current.services))
+        : [];
       const required = projected.pins;
-      const survivingHistory = historical(requestOptions).filter(({ name }) =>
-        isAccountMcpTool(name),
-      );
+      const survivingHistory = foreground
+        ? historical(requestOptions).filter(({ name }) =>
+            isAccountMcpTool(name),
+          )
+        : [];
 
       return {
         sources: (outgoing: GenerateOptions) =>
           history.project(outgoing, allowed).pins,
         offered(outgoing: GenerateOptions) {
+          if (outgoing.purpose) return [];
           const pins = new Map<string, AccountMcpPin>();
-          if (!outgoing.purpose)
-            for (const mount of mounted) {
-              if (mount.pin.appKey !== 'feishu')
-                pins.set(accountMcpPinKey(mount.pin), mount.pin);
-              else
-                for (const feishuTool of mount.tools ?? []) {
-                  const pin = { ...mount.pin, feishuTool };
-                  pins.set(accountMcpPinKey(pin), pin);
-                }
-            }
+          for (const mount of mounted) {
+            if (mount.pin.appKey !== 'feishu')
+              pins.set(accountMcpPinKey(mount.pin), mount.pin);
+            else
+              for (const feishuTool of mount.tools ?? []) {
+                const pin = { ...mount.pin, feishuTool };
+                pins.set(accountMcpPinKey(pin), pin);
+              }
+          }
           for (const { name } of [
             ...(outgoing.tools ?? []),
             ...historical(outgoing),
@@ -809,18 +812,18 @@ export function registerAccountMcp(input: {
         },
         project(outgoing: GenerateOptions) {
           const { request: projected } = history.project(outgoing, allowed);
+          const visibleTool = ({ name }: { name: string }) =>
+            outgoing.purpose
+              ? !isAccountMcpTool(name)
+              : toolCurrent(name, current.services);
           const tools = projected.tools?.filter(({ name }) =>
-            toolCurrent(name, current.services),
+            visibleTool({ name }),
           );
           const request =
             tools?.length !== projected.tools?.length
               ? { ...projected, tools }
               : projected;
-          if (
-            !historical(request).some(
-              ({ name }) => !toolCurrent(name, current.services),
-            )
-          )
+          if (!historical(request).some((tool) => !visibleTool(tool)))
             return request;
 
           // The provider can receive a complete current schema set when the
@@ -833,7 +836,7 @@ export function registerAccountMcp(input: {
           if (
             !required.length &&
             !visible.length &&
-            !mounted.length &&
+            !(foreground && mounted.length) &&
             !survivingHistory.some(({ name }) =>
               toolCurrent(name, current.services),
             )

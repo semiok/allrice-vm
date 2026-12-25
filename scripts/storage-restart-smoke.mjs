@@ -24,7 +24,10 @@ async function request(path, init = {}, expectedStatus = 200) {
 
 const loggedIn = await request('/api/v1/auth/login', {
   method: 'POST',
-  headers: { 'content-type': 'application/json' },
+  headers: {
+    'content-type': 'application/json',
+    origin: new URL(baseUrl).origin,
+  },
   body: JSON.stringify({
     email: state.inviteeEmail,
     password: state.inviteePassword,

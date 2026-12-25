@@ -19,12 +19,17 @@ import {
   authenticationRequiredProblem,
 } from '../../../../../lib/api-error-response';
 import { identityErrorResponse } from '../../../../../lib/identity/responses';
+import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import {
   portalAuthEnabled,
   isUnifiedPortalHost,
   resolvePortal,
   portalAccountKind,
 } from '../../../../../lib/portal/config';
+import {
+  deploymentPortal,
+  productionPortalOrigin,
+} from '../../../../../server/portal-hosts.mjs';
 import {
   createPortalSession,
   portalSessionCookieName,
@@ -36,7 +41,7 @@ export const runtime = 'nodejs';
 
 async function replaceBrowserSession() {
   const store = await cookies();
-  const previous = store.get(sessionCookieName)?.value;
+  const previous = store.get(sessionCookieName())?.value;
   // Replacing a browser login must also fence live pages in its other tabs.
   const revokedLoginSessionId = previous
     ? await revokeSession(previous)
@@ -46,7 +51,36 @@ async function replaceBrowserSession() {
 
 export async function POST(request: Request) {
   try {
-    const accountKind = portalAccountKind(request.headers.get('host'));
+    const host = request.headers.get('host');
+    if (deploymentPortal() && !productionPortalOrigin(host))
+      return apiProblem({
+        status: 421,
+        code: 'AUTHORIZATION_DENIED',
+        message: 'Unknown AllRice portal host',
+        retryable: false,
+      });
+    if (!sameOriginBrowserWrite(request))
+      return apiProblem({
+        status: 403,
+        code: 'AUTHORIZATION_DENIED',
+        message: '请求来源无效',
+        retryable: false,
+      });
+    if (
+      request.headers
+        .get('content-type')
+        ?.split(';')[0]
+        ?.trim()
+        .toLowerCase() !== 'application/json'
+    )
+      return apiProblem({
+        status: 415,
+        code: 'VALIDATION_FAILED',
+        message: '登录请求必须使用 application/json',
+        retryable: false,
+      });
+    const adminView = new URL(request.url).searchParams.get('view') === 'admin';
+    const accountKind = portalAccountKind(host, adminView);
     if (
       portalAuthEnabled() &&
       !isUnifiedPortalHost(request.headers.get('host'))
@@ -93,8 +127,8 @@ export async function POST(request: Request) {
       });
       const { store: cookieStore, revokedLoginSessionId } =
         await replaceBrowserSession();
-      cookieStore.set(sessionCookieName, databaseSession.token, {
-        ...sessionCookieOptions,
+      cookieStore.set(sessionCookieName(), databaseSession.token, {
+        ...sessionCookieOptions(),
         sameSite: 'lax',
         expires: new Date(databaseSession.expiresAt),
       });
@@ -111,12 +145,12 @@ export async function POST(request: Request) {
       });
     }
     const result = await login(await request.json(), undefined, accountKind);
-    const admin = await isPlatformAdmin({
-      actor: { type: 'user', id: result.user.id },
-    });
+    const admin = accountKind
+      ? accountKind === 'platform_admin'
+      : await isPlatformAdmin({ actor: { type: 'user', id: result.user.id } });
     const { store, revokedLoginSessionId } = await replaceBrowserSession();
-    store.set(sessionCookieName, result.session.token, {
-      ...sessionCookieOptions,
+    store.set(sessionCookieName(), result.session.token, {
+      ...sessionCookieOptions(),
       expires: new Date(result.session.expiresAt),
     });
     return Response.json({

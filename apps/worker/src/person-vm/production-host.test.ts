@@ -607,7 +607,9 @@ it('resumes startup and wake if a drain recovery makes a wake eligible', async (
     dispatchUpgradeStop: vi.fn(),
     prepareStopWithWake: vi.fn(),
     prepareUpgradeStop: vi.fn(),
+    prepareAccountUpgradeStop: vi.fn(),
     readyForRecovery: vi.fn(() => false),
+    recoveryReadyForMs: vi.fn(() => 0),
   };
   io.upgradeWake.mockReturnValueOnce(wake);
   const list = vi
@@ -632,8 +634,11 @@ it('resumes startup and wake if a drain recovery makes a wake eligible', async (
   expect(reopen).toHaveBeenCalledTimes(1);
   expect(wake.resume).toHaveBeenCalledTimes(1);
   expect(host.recoveryState()).toBe('host-ready');
+  expect(host.wakeReadyForMs()).toBe(0);
   wake.readyForRecovery.mockReturnValue(true);
+  wake.recoveryReadyForMs.mockReturnValue(12_000);
   expect(host.recoveryState()).toBe('wake-ready');
+  expect(host.wakeReadyForMs()).toBe(12_000);
   await expect(host.assertWorkerShutdownSafe(signal())).rejects.toMatchObject({
     code: 'RUNTIME_NOT_READY',
   });
@@ -657,7 +662,9 @@ it('requires an exact explicit shutdown claim and leaves every committed wake wi
     dispatchUpgradeStop: vi.fn(),
     prepareStopWithWake: vi.fn(),
     prepareUpgradeStop: vi.fn(),
+    prepareAccountUpgradeStop: vi.fn(),
     readyForRecovery: vi.fn(() => false),
+    recoveryReadyForMs: vi.fn(() => 0),
   };
   io.upgradeWake.mockReturnValueOnce(wake);
   const list = vi
@@ -714,7 +721,9 @@ it('joins the claimed wake before fencing its next epoch on ordinary shutdown', 
     dispatchUpgradeStop: vi.fn(),
     prepareStopWithWake: vi.fn(),
     prepareUpgradeStop: vi.fn(),
+    prepareAccountUpgradeStop: vi.fn(),
     readyForRecovery: vi.fn(() => false),
+    recoveryReadyForMs: vi.fn(() => 0),
   });
   vi.spyOn(
     PersonVmService.prototype,

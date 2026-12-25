@@ -3,6 +3,8 @@ import {
   builtInAdminHosts,
   builtInEmployeeHosts,
   canonicalHost,
+  deploymentPortal,
+  productionPortalOrigin,
   legacyEmployeeHosts,
   loopbackHosts,
   portalEntries,
@@ -96,7 +98,10 @@ const definitions: readonly PortalDefinition[] = [
 ] as const;
 
 export function portalAuthEnabled() {
-  return process.env.ALLRICE_PORTAL_AUTH_ENABLED === '1';
+  return (
+    deploymentPortal() !== null ||
+    process.env.ALLRICE_PORTAL_AUTH_ENABLED === '1'
+  );
 }
 
 /** A request's Host as the portal has always compared it: lowercase, without port
@@ -120,14 +125,38 @@ const listed = (entries: readonly PortalEntry[], host: string) => {
   return entries.some((entry) => entry.host === form);
 };
 
-/** Where this deployment's employees sign in: its first configured entry (with its
- * port), else the shared allrice.bplabs.xyz. */
-export const employeePortalAuthority = () =>
-  portalEntries().employee[0]?.authority ?? 'allrice.bplabs.xyz';
+export const employeePortalAuthority = () => {
+  const portal = deploymentPortal();
+  return portal
+    ? new URL(portal.employeeOrigin).host
+    : (portalEntries().employee[0]?.authority ?? builtInEmployeeHosts[0]!);
+};
 
-/** Where this deployment's platform admins sign in. */
-export const adminPortalAuthority = () =>
-  portalEntries().admin[0]?.authority ?? 'allrice-admin.bplabs.xyz';
+export const adminPortalAuthority = () => {
+  const portal = deploymentPortal();
+  return portal
+    ? new URL(portal.adminOrigin).host
+    : (portalEntries().admin[0]?.authority ?? builtInAdminHosts[0]!);
+};
+
+export function isSinglePortalHost(host: string | null | undefined) {
+  return (
+    deploymentPortal()?.mode === 'single' && !!productionPortalOrigin(host)
+  );
+}
+
+export function isAdminConsolePath(path: string) {
+  return /^\/runtime-console(\/|$)/.test(path);
+}
+
+export function isPlatformAdminPortalPath(path: string) {
+  return (
+    isAdminConsolePath(path) ||
+    (/^\/api\/v1\/admin(\/|$)/.test(path) &&
+      path !== '/api/v1/admin/local-mcp' &&
+      path !== '/api/v1/admin/local-browser')
+  );
+}
 
 // These take a normalized host; the exported checks below normalize once.
 const isEmployeeHost = (host: string) =>
@@ -140,16 +169,37 @@ const isUnifiedHost = (host: string) =>
 /** The shared employee entry: allrice.bplabs.xyz, plus the hosts a deployment lists
  * in ALLRICE_EMPLOYEE_PORTAL_HOSTS (its own domain; comma separated). */
 export function isEmployeePortalHost(host: string | null | undefined) {
+  const portal = deploymentPortal();
+  if (portal)
+    return (
+      portal.mode === 'split' &&
+      productionPortalOrigin(host) === portal.employeeOrigin
+    );
   return isEmployeeHost(normalizeHost(host));
 }
 
 /** The shared entry never selects a person or organization from its hostname. */
 export function isUnifiedPortalHost(host: string | null | undefined) {
+  if (deploymentPortal()) return productionPortalOrigin(host) !== null;
   return isUnifiedHost(normalizeHost(host));
 }
 
-export function resolvePortal(host: string | null | undefined) {
-  return portalForHost(normalizeHost(host));
+export function resolvePortal(
+  host: string | null | undefined,
+  adminView = false,
+) {
+  const portal = deploymentPortal();
+  if (!portal) return portalForHost(normalizeHost(host));
+  if (
+    productionPortalOrigin(host) !== portal.adminOrigin ||
+    (portal.mode === 'single' && !adminView)
+  )
+    return null;
+  return {
+    ...definitions[0]!,
+    hosts: [],
+    username: '',
+  };
 }
 
 function portalForHost(normalized: string) {
@@ -174,7 +224,14 @@ function portalForHost(normalized: string) {
 /** Public employee and admin entries accept only their own account kind.
  * Unconfigured localhost keeps the development harness usable with either role.
  */
-export function portalAccountKind(host: string | null | undefined) {
+export function portalAccountKind(
+  host: string | null | undefined,
+  adminView = false,
+) {
+  if (deploymentPortal()) {
+    if (!productionPortalOrigin(host)) return undefined;
+    return resolvePortal(host, adminView) ? 'platform_admin' : 'employee';
+  }
   const value = normalizeHost(host);
   if (isEmployeeHost(value)) return 'employee' as const;
   const portal = portalForHost(value);
@@ -199,6 +256,8 @@ export function portalPublicView(portal: PortalDefinition) {
 /** All companies share the same account portal; the login selects membership. A
  * deployment with its own employee domain links there instead of allrice.bplabs.xyz. */
 export function tenantTrialPortal(_organizationSlug: string, origin: string) {
+  const portal = deploymentPortal();
+  if (portal) return portal.employeeOrigin + '/';
   const source = new URL(origin);
   if (['localhost', '127.0.0.1', '[::1]'].includes(source.hostname))
     return `${source.origin}/`;
@@ -207,6 +266,7 @@ export function tenantTrialPortal(_organizationSlug: string, origin: string) {
 
 /** Deployment bootstrap only. Never expose these values through publicPortal. */
 export function legacyPortalMigrationAccounts() {
+  if (deploymentPortal()) return [];
   return definitions.map((portal) => ({
     email: portal.principal.email,
     username: portal.username,
@@ -228,14 +288,15 @@ export function legacyPortalNavigation(request: {
   method: string;
   headers: Headers;
 }) {
-  if (!['GET', 'HEAD'].includes(request.method)) return null;
+  if (deploymentPortal() || !['GET', 'HEAD'].includes(request.method))
+    return null;
   const host = normalizeHost(request.headers.get('host')),
     portal = portalForHost(host);
   if (!portal || !portal.hosts.includes(host)) return null;
   // The admin entry itself, and an alias this deployment lists as one of its own
   // entries, are served here rather than moved.
   if (
-    host === 'allrice-admin.bplabs.xyz' ||
+    host === builtInAdminHosts[0] ||
     listed(portalEntries().employee, host) ||
     listed(portalEntries().admin, host)
   )

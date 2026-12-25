@@ -84,3 +84,16 @@ export const mcpFailureCopy: Record<
       '未收到完整的执行结果，无法确认操作是否完成。请先到应用中核实；本次调用不会自动重试。',
   },
 };
+
+/** Corrective receipt for a connector that is already stopped. It contains
+ * neither remote output nor any of the connection's private metadata. */
+export function mcpConnectionUnavailableReceipt(reason: unknown) {
+  if (reason !== 'disconnected' && reason !== 'disabled') return undefined;
+  return {
+    connectionUnavailable: reason,
+    instruction:
+      reason === 'disconnected'
+        ? '用户已断开此应用，不得自动重新连接；仅用户在已连接应用中可以恢复。'
+        : '此应用连接已停用，不得自动重新连接；请在已连接应用中检查并恢复权限后再继续。',
+  };
+}

@@ -35,8 +35,8 @@ export async function POST(request: Request) {
     if (expectedSession !== null)
       return new Response(null, { status: 204, headers });
     const store = await cookies();
-    store.set(sessionCookieName, '', {
-      ...sessionCookieOptions,
+    store.set(sessionCookieName(), '', {
+      ...sessionCookieOptions(),
       expires: new Date(0),
     });
     store.set(portalSessionCookieName, '', {

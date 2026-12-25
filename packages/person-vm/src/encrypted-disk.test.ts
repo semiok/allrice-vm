@@ -1,20 +1,23 @@
 import { execFileSync } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
+import { zstdCompressSync } from 'node:zlib';
 import {
   lstat,
   link,
   copyFile,
+  mkdir,
   mkdtemp,
   readFile,
   realpath,
   rename,
   rm,
   symlink,
+  unlink,
   writeFile,
 } from 'node:fs/promises';
 import type * as fs from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { ApfsPersonVmDisk, FilePersonVmKeyStore } from './encrypted-disk.ts';
@@ -71,7 +74,11 @@ async function directory() {
 const hash = (value: Buffer) =>
   createHash('sha256').update(value).digest('hex');
 
-async function rebootFixture(version: 1 | 2, fsck?: CommandRunner) {
+async function rebootFixture(
+  version: 1 | 2,
+  fsck?: CommandRunner,
+  readonlyWorkDisk?: string,
+) {
   const root = await directory();
   const volume = join(root, 'volume');
   const keys = new FilePersonVmKeyStore(join(root, 'keys'));
@@ -100,8 +107,14 @@ async function rebootFixture(version: 1 | 2, fsck?: CommandRunner) {
           return JSON.stringify({ Properties: { Encrypted: encrypted } });
         attached = args.at(-1);
         attachArgs = args;
+        if (readonlyWorkDisk && args.includes('-readonly'))
+          await link(readonlyWorkDisk, join(attached!, ACCOUNT_WORK_DISK_NAME));
       }
-      if (args[0] === 'detach') attached = undefined;
+      if (args[0] === 'detach') {
+        if (readonlyWorkDisk && attached && attachArgs?.includes('-readonly'))
+          await unlink(join(attached, ACCOUNT_WORK_DISK_NAME));
+        attached = undefined;
+      }
       if (args[0] === 'info')
         return JSON.stringify({
           images: attached
@@ -238,6 +251,56 @@ it.skipIf(process.platform === 'darwin' && !ext4Tools)(
   },
 );
 
+it.skipIf(!ext4Tools).each(['.jsonl', '.jsonl.zstd'])(
+  'reads %s session bytes from a clean work disk through a read-only attach',
+  async (extension) => {
+    const root = await directory();
+    const work = join(root, 'work.ext4');
+    const files = join(root, 'files');
+    const journalPath = ['thread', 'session' + extension];
+    const target = join(
+      files,
+      '.allrice-host-private',
+      'dsh',
+      'sessions',
+      ...journalPath,
+    );
+    const plain = Buffer.from('{"type":"test","id":"session"}\n');
+    const bytes = extension === '.jsonl.zstd' ? zstdCompressSync(plain) : plain;
+    await mkdir(dirname(target), { recursive: true });
+    await writeFile(target, bytes);
+    execFileSync(
+      join(ext4Tools!, 'mke2fs'),
+      ['-q', '-F', '-t', 'ext4', '-d', files, work, '4096'],
+      { stdio: 'ignore' },
+    );
+    const before = hash(await readFile(work));
+    const f = await rebootFixture(2, undefined, work);
+    const assertStopped = vi.fn(async () => {});
+    await expect(
+      f.disk.inspectWorkDiskObject(f.ref, {
+        journalPath,
+        assertStopped,
+        signal: signal(),
+      }),
+    ).resolves.toEqual(bytes);
+    expect(assertStopped).toHaveBeenCalledTimes(2);
+    expect(f.lastAttach()).toContain('-readonly');
+    expect(hash(await readFile(work))).toBe(before);
+    await expect(lstat(f.lastAttach()!.at(-1)!)).rejects.toMatchObject({
+      code: 'ENOENT',
+    });
+    await expect(
+      f.disk.inspectWorkDiskObject(f.ref, {
+        journalPath: ['thread', 'session' + extension + '.tmp'],
+        assertStopped,
+        signal: signal(),
+      }),
+    ).rejects.toMatchObject({ code: 'PROVIDER_FAILED' });
+    expect(assertStopped).toHaveBeenCalledTimes(2);
+  },
+);
+
 it('rejects an ext4 error state and permits an explicit erase to detach it', async () => {
   const f = await rebootFixture(2);
   const mount = await f.disk.attach(f.ref, signal());
@@ -307,6 +370,50 @@ it('opens the exact retained image readonly and joins cleanup when inspection fa
   await expect(
     f.disk.withReleaseReadOnlyMount(f.ref, signal(), async () => {
       throw Error('an attached Writer image must not be read');
+    }),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(official);
+  await f.disk.detach(f.ref, signal());
+});
+
+it('opens a retained disk after recovering only its private resign mount', async () => {
+  const f = await rebootFixture(2);
+  const operation = randomUUID();
+  const mount = join(
+    f.root,
+    'volume',
+    '.resign-' + operation + '-' + f.ref.vmId,
+  );
+  await mkdir(mount, { mode: 0o700 });
+  f.setMounted(mount);
+  const opened: string[] = [];
+  await expect(
+    f.disk.withReleaseReadOnlyMount(f.ref, signal(), async () => 'read'),
+  ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+  await expect(
+    f.disk.withReleaseReadOnlyMount(
+      f.ref,
+      signal(),
+      async (point) => {
+        opened.push(point);
+        expect(f.lastAttach()).toContain('-readonly');
+        await expect(lstat(mount)).rejects.toMatchObject({ code: 'ENOENT' });
+        return 'read';
+      },
+      {
+        assertResignStopped: async () => {
+          expect(opened).toEqual([]);
+          expect((await lstat(mount)).isDirectory()).toBe(true);
+        },
+      },
+    ),
+  ).resolves.toBe('read');
+  expect(opened).toHaveLength(1);
+
+  const official = await f.disk.attach(f.ref, signal());
+  await expect(
+    f.disk.withReleaseReadOnlyMount(f.ref, signal(), async () => 'read', {
+      assertResignStopped: async () => {},
     }),
   ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
   expect(await f.disk.verifyAttachedMount(f.ref, signal())).toBe(official);

@@ -1,3 +1,4 @@
+import { installationAllows } from '@allrice/contracts/deployment';
 import {
   AdminUpdateIndustryPackInputSchema,
   IndustryPackIdSchema,
@@ -359,7 +360,11 @@ export function createSciencePackHandlers(
     | Readonly<Partial<Record<IndustryPackId, IndustryPackVolumeHealth>>>
     | undefined
   > {
-    if (!dependencies.probeVolumeHealth) return undefined;
+    if (
+      !dependencies.probeVolumeHealth ||
+      !installationAllows('materialsScience')
+    )
+      return undefined;
     // Probing happens strictly outside any PG transaction (D3).
     const health = await dependencies.probeVolumeHealth({
       organizationId,

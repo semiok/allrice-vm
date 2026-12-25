@@ -15,6 +15,7 @@ import {
   acknowledgeMcpRuntimeReceipt,
   claimMcpRuntimeOperation,
   lockMcpRuntimeConnections,
+  mcpDisclosureKey,
   mcpServiceScope,
   readMcpRuntimeDisclosure,
   readMcpRuntimeReceipt,
@@ -751,6 +752,54 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         ).toBe(0);
         await f.db`update allrice_user_mcp_connections set feishu_tool_grants=array['read_document']
           where person_id=${f.person.personId} and app_key='feishu'`;
+        const gmailSource = {
+          workspaceId: f.person.workspaceId,
+          employeeInstanceId: f.employee.id,
+          appKey: 'gmail' as const,
+          generation: 1,
+        };
+        const sources = [gmailSource, documentSource];
+        expect(await readMcpRuntimeDisclosure(f.db, f.person, sources)).toEqual(
+          new Set(sources.map(mcpDisclosureKey)),
+        );
+
+        vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+        vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+        vi.stubEnv(
+          'ALLRICE_INSTALLATION_CAPABILITIES',
+          'cloudMcp,feishu,composio',
+        );
+        vi.stubEnv('ALLRICE_COMPOSIO_API_KEY', configuration.hosted.apiKey);
+        vi.stubEnv(
+          'ALLRICE_COMPOSIO_ENTITY_SECRET',
+          configuration.hosted.entitySecret,
+        );
+        vi.stubEnv(
+          'ALLRICE_COMPOSIO_AUTH_CONFIG_GMAIL',
+          configuration.hosted.apps.gmail,
+        );
+        vi.stubEnv(
+          'ALLRICE_MCP_CREDENTIALS_KEY',
+          configuration.feishu.credentialsKey,
+        );
+        try {
+          expect(
+            await readMcpRuntimeDisclosure(f.db, f.person, sources),
+          ).toEqual(new Set(sources.map(mcpDisclosureKey)));
+          vi.stubEnv(
+            'ALLRICE_COMPOSIO_AUTH_CONFIG_GMAIL',
+            'fixture-gmail-rotated',
+          );
+          expect(
+            await readMcpRuntimeDisclosure(f.db, f.person, sources),
+          ).toEqual(new Set([mcpDisclosureKey(documentSource)]));
+          vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,feishu');
+          expect(
+            await readMcpRuntimeDisclosure(f.db, f.person, sources),
+          ).toEqual(new Set([mcpDisclosureKey(documentSource)]));
+        } finally {
+          vi.unstubAllEnvs();
+        }
         const catalogue = await f.rpc('allrice/catalog');
         expect(catalogue.result.services).toEqual(
           expect.arrayContaining([expect.objectContaining(pin)]),
@@ -2011,6 +2060,9 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             });
           }
           expect(provider).toHaveBeenCalledOnce();
+          await expect(
+            readMcpRuntimeReceipt(f.context, 'gmail', null, f.db),
+          ).resolves.toMatchObject({ id: receiptId, outcome: 'unknown' });
           const original = () =>
             readMcpRuntimeReceipt(f.context, 'gmail', receiptId, f.db);
           await expect(original()).resolves.toMatchObject({

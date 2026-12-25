@@ -32,6 +32,12 @@ describe('Worker capability facts', () => {
       version: result.version,
       state: 'configured',
     });
+    expect(result.components.find((c) => c.id === 'llm')).toEqual({
+      id: 'llm',
+      packageName: '@deepseek-ai/dsh-llm',
+      version: result.version,
+      state: 'configured',
+    });
     expect(result.components.find((c) => c.id === 'session-title')?.state).toBe(
       'configured',
     );
@@ -93,6 +99,21 @@ describe('Worker capability facts', () => {
     expect(JSON.stringify(result)).not.toMatch(
       /synthetic-secret|SYNTHETIC_FLAG|must not execute/,
     );
+  });
+  it('reports a missing shipped projection without exposing a local path', () => {
+    const profilePath = fixture(`
+- id: llm
+  name: './allrice-mcp-model-projection.mjs'
+`);
+    const result = readWorkerCapabilities(randomUUID(), { profilePath });
+    expect(result.profileStatus).toBe('read');
+    expect(result.components.find((c) => c.id === 'llm')).toEqual({
+      id: 'llm',
+      packageName: '@deepseek-ai/dsh-llm',
+      version: null,
+      state: 'missing',
+    });
+    expect(JSON.stringify(result)).not.toContain(directory);
   });
   it('reports an unreadable composition and a custom binary as unknown', () => {
     const profilePath = fixture('not-an-entry-list');

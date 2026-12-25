@@ -6,6 +6,10 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { mcpEmployeeEligibility } from './mcp-employee-bindings.ts';
+import {
+  installedMcpEndpoint,
+  mcpDeploymentConfigured,
+} from './mcp-installation.ts';
 
 /** Resolve the human owner from the live Run. Neither model arguments nor a
  * claimed admin role can create a connection for someone else. */
@@ -68,7 +72,7 @@ export async function requestManagedMcpLogin(
     select ${owner.organizationId},${owner.workspaceId!},${context.runId},c.binding_id,${owner.actor.id}
     from allrice_mcp_binding_config c where c.binding_id=${connectionId} and c.managed_by=${owner.actor.id}
       and c.organization_id=${owner.organizationId} and c.workspace_id=${owner.workspaceId!}
-      and c.discovery_code='MCP_AUTH_REQUIRED'
+      and c.discovery_code='MCP_AUTH_REQUIRED' and ${installedMcpEndpoint(db, db`c.endpoint`)}
     on conflict(run_id,binding_id) do update set answered_at=null returning id`;
   if (!request) throw new McpError('MCP_DENIED');
   return request.id;
@@ -81,6 +85,7 @@ export async function resumeManagedMcpConnections(
   limit = 20,
   db = getDatabase(),
 ) {
+  if (!mcpDeploymentConfigured()) return;
   const [table] =
     await db`select to_regclass(format('%I.allrice_mcp_connection_requests',current_schema())) is not null as available`;
   if (!table?.available) return;
@@ -95,16 +100,27 @@ export async function resumeManagedMcpConnections(
       thread_generation: number;
       active_turn_id: string;
       question_id: string;
+      memberships: {
+        id: string;
+        workspace_id: string | null;
+        role: 'admin' | 'member';
+      }[];
     }[]
   >`
-    select request.*,cr.session_id,cr.thread_generation,cr.active_turn_id,q.question_id
+    select request.*,cr.session_id,cr.thread_generation,cr.active_turn_id,q.question_id,membership.items as memberships
     from allrice_mcp_connection_requests request
     join allrice_mcp_binding_config c on c.binding_id=request.binding_id and c.managed_by=request.owner_id and c.discovery_state='ready'
     join allrice_connector_bindings b on b.id=c.binding_id and b.enabled
     join allrice_conversation_runtimes cr on cr.active_run_id=request.run_id and cr.state='running' and cr.owner_id=request.owner_id
     join allrice_runs r on r.id=request.run_id and r.state in ('running','waiting_approval')
     join allrice_task_questions q on q.run_id=request.run_id and q.pending
+    join lateral (
+      select jsonb_agg(jsonb_build_object('id',m.id,'workspace_id',m.workspace_id,'role',m.role) order by m.id) as items
+      from allrice_memberships m where m.organization_id=request.organization_id and m.user_id=request.owner_id
+        and m.active and m.role in ('admin','member') and (m.workspace_id is null or m.workspace_id=request.workspace_id)
+    ) membership on membership.items is not null
     where request.answered_at is null
+      and ${installedMcpEndpoint(db, db`c.endpoint`)}
       and not exists(select 1 from allrice_conversation_commands command where command.session_id=cr.session_id
         and command.expected_turn_id=cr.active_turn_id and command.expected_generation=cr.thread_generation and command.input_kind='ask_user' and command.state='pending')
       and not exists(select 1 from allrice_mcp_member_connections x where x.binding_id=c.binding_id and x.user_id=request.owner_id and not x.connected)
@@ -113,12 +129,6 @@ export async function resumeManagedMcpConnections(
         and e.payload->'nativePayload'->'questions'->0->>'id'='app-connect:'||request.id::text)
     order by request.created_at limit ${limit}`;
   for (const row of rows) {
-    const memberships = await db<
-      { id: string; workspace_id: string | null; role: 'admin' | 'member' }[]
-    >`
-      select id,workspace_id,role from allrice_memberships where organization_id=${row.organization_id} and user_id=${row.owner_id}
-        and active and role in ('admin','member') and (workspace_id is null or workspace_id=${row.workspace_id})`;
-    if (!memberships.length) continue;
     const context: RequestContext = {
       requestId: row.id,
       sessionId: row.id,
@@ -126,7 +136,7 @@ export async function resumeManagedMcpConnections(
       organizationId: row.organization_id,
       workspaceId: row.workspace_id,
       authenticatedAt: new Date().toISOString(),
-      memberships: memberships.map((m) => ({
+      memberships: row.memberships.map((m) => ({
         id: m.id,
         organizationId: row.organization_id,
         workspaceId: m.workspace_id,

@@ -24,6 +24,10 @@ import {
   type Envelope,
 } from './common.ts';
 import {
+  configuredMcpServiceApps,
+  mcpServicesDeploymentConfiguration,
+} from './deployment.ts';
+import {
   bplabsFeishuOrganizationId,
   type OrganizationFeishuSettings,
 } from './organization-apps.ts';
@@ -406,21 +410,34 @@ export async function readMcpRuntimeDisclosure(
 ) {
   const allowed = new Set<string>();
   if (!pins.length) return allowed;
-  const employees = [...new Set(pins.map((pin) => pin.employeeInstanceId))];
-  const sources = pins.map((pin, ordinal) => ({
+  const available = configuredMcpServiceApps();
+  const deployedPins = pins.filter(({ appKey }) => available.has(appKey));
+  if (!deployedPins.length) return allowed;
+  const employees = [
+    ...new Set(deployedPins.map((pin) => pin.employeeInstanceId)),
+  ];
+  const { hosted, feishu } = mcpServicesDeploymentConfiguration();
+  const fallbackFeishuAppId =
+    feishu.credentialsKey && feishu.secret ? (feishu.appId ?? null) : null;
+  const sources = deployedPins.map((pin, ordinal) => ({
     ordinal,
     workspace: pin.workspaceId,
     employee: pin.employeeInstanceId,
     app: pin.appKey,
     generation: pin.generation,
     app_id: pin.feishuAppId ?? null,
+    deployment_app_id:
+      pin.appKey === 'feishu'
+        ? fallbackFeishuAppId
+        : (hosted.apps[pin.appKey] ?? null),
     revision: pin.feishuRevision ?? null,
     feishu_tool: pin.feishuTool ?? null,
   }));
   const approved = await sql<{ ordinal: number }[]>`
     with sources as (
       select * from jsonb_to_recordset(${sql.json(sources)}) as
-        p(ordinal integer, workspace uuid, employee uuid, app text, generation integer, app_id text, revision integer, feishu_tool text)
+        p(ordinal integer, workspace uuid, employee uuid, app text, generation integer, app_id text,
+          deployment_app_id text, revision integer, feishu_tool text)
     )
     select p.ordinal from sources p
     join allrice_user_mcp_connections c on c.organization_id=${scope.organizationId}
@@ -431,15 +448,17 @@ export async function readMcpRuntimeDisclosure(
     where ${liveMcpServiceSubject(sql, scope, sql`p.workspace`)}
       and exists (select 1 ${ownedEmployee(sql, scope, employees, sql`p.workspace`)}
         and i.id=p.employee and ${excluded(sql, scope, sql`p.workspace`)})
-      and (p.app<>'feishu' or (
+      and (case when p.app<>'feishu' then c.oauth_app_revision=0
+        and (p.deployment_app_id is null or c.oauth_app_id=p.deployment_app_id)
+      else (
         c.oauth_app_id=p.app_id and c.oauth_app_revision=p.revision
         and p.feishu_tool=any(c.feishu_tool_grants)
         and (not c.refresh_unconfirmed or c.refresh_lease_until>clock_timestamp())
         and case when f.provider is null then p.revision=0
-          and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs'
+          and o.id=${bplabsFeishuOrganizationId} and o.slug='bplabs' and p.app_id=p.deployment_app_id
         else f.enabled and f.encrypted_app_secret is not null and f.app_id=p.app_id
-          and f.revision=p.revision end))`;
+          and f.revision=p.revision end) end)`;
   for (const { ordinal } of approved)
-    allowed.add(mcpDisclosureKey(pins[ordinal]!));
+    allowed.add(mcpDisclosureKey(deployedPins[ordinal]!));
   return allowed;
 }

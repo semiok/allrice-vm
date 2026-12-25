@@ -7,7 +7,7 @@ import {
 } from '@allrice/database';
 import {
   PersonVmError,
-  type ApfsPersonVmDisk,
+  type PersonVmStorageProvider,
   type MicrosandboxPersonVm,
   type PersonVmBinding,
   type PersonVmStartingScope,
@@ -54,7 +54,7 @@ export function dEntryNativeRunJournalSelection({
  * legacy workspace can write the journal, so this is not terminal authority. */
 export function createRetainedNativeRunReader(input: {
   store: Pick<PostgresPersonVmStore, 'withRetainedReadLease'>;
-  disk: Pick<ApfsPersonVmDisk, 'verifyAttachedMount'>;
+  disk: Pick<PersonVmStorageProvider['runtime'], 'verifyAttachedMount'>;
   native: Pick<MicrosandboxPersonVm, 'readAttachedProbe'>;
   hasLocalOwner(binding: PersonVmBinding): boolean;
   cliPath: string;
