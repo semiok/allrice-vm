@@ -298,9 +298,9 @@
     :global(
       [data-sidebar-right-panel]
         [data-dockkit-tab][aria-selected='true']
-        > [data-dockkit-tab-title]:has(
-          [data-allrice-browser-tab-title],
-          > [data-sidebar-right-tab]:not(:has(> *))
+        > [data-dockkit-tab-title]:is(
+          :has([data-allrice-browser-tab-title]),
+          :not(:has(> [data-sidebar-right-tab] > *))
         )
     ) {
     display: block;
