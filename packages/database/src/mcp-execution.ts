@@ -9,12 +9,16 @@ import {
   McpExecutionPayloadSchema,
   RuntimeActionBindingSchema,
   RuntimeOperationSnapshotSchema,
+  UuidSchema,
   runtimeContractEqual,
   type ExecutionContext,
   type RuntimeActionBinding,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { createMcpStore } from './mcp-connections.ts';
+import {
+  createMcpStore,
+  readAuthorizedMcpToolCatalog,
+} from './mcp-connections.ts';
 import { managedMcpRunContext } from './mcp-managed-connections.ts';
 import {
   assertEmployeeMcpAuthorization,
@@ -77,23 +81,11 @@ export function createMcpOperationLedger(
   );
 }
 
-/** Shared selection for metadata reads and execution. This only reads the
- * live Run and its exact frozen/current managed grant; it never creates an
- * operation, resolves a credential or contacts the remote service. */
-async function resolveMcpRuntimeTool(
-  input: {
-    context: ExecutionContext;
-    connectionId: string;
-    tool: string;
-  },
-  database: Database,
-) {
+async function readMcpRuntimeRun(ctx: ExecutionContext, database: Database) {
   if (!mcpExecutionEnabled())
     throw new RuntimePolicyError('runtime_policy_disabled');
-  const ctx = input.context,
-    owner = ctx.policySnapshot.subjectId;
+  const owner = ctx.policySnapshot.subjectId;
   if (!ctx.workspaceId) throw new RuntimePolicyError('mcp_binding_denied');
-  const args = input;
   const [run] = await database<
     {
       project_id: string | null;
@@ -102,6 +94,7 @@ async function resolveMcpRuntimeTool(
       policy_snapshot_id: string;
       policy: unknown;
       session_id: string;
+      employee_assignment_id: string;
       employee_version_id: string;
       employee_id: string;
       thread_generation: number;
@@ -109,7 +102,7 @@ async function resolveMcpRuntimeTool(
       lease_token: string;
     }[]
   >`
-    select r.project_id,r.execution_spec,e.execution_snapshot,r.policy_snapshot_id,p.payload as policy,e.session_id,e.employee_version_id,v.employee_id,c.thread_generation,j.timeout_at,j.lease_token::text
+    select r.project_id,r.execution_spec,e.execution_snapshot,r.policy_snapshot_id,p.payload as policy,e.session_id,e.employee_assignment_id,e.employee_version_id,v.employee_id,c.thread_generation,j.timeout_at,j.lease_token::text
     from allrice_runs r join allrice_employee_runs e on e.run_id=r.id and e.organization_id=r.organization_id and e.workspace_id=r.workspace_id and e.owner_id=r.owner_id
     join allrice_jobs j on j.run_id=r.id and j.id=${ctx.jobId} and j.organization_id=r.organization_id and j.workspace_id=r.workspace_id and j.owner_id=r.owner_id
     join allrice_employee_versions v on v.id=e.employee_version_id
@@ -121,33 +114,66 @@ async function resolveMcpRuntimeTool(
   if (!run || run.policy_snapshot_id !== ctx.policySnapshot.id)
     throw new RuntimePolicyError('mcp_run_or_worker_changed');
   const frozen = snapshotSchema.parse(run.execution_snapshot);
+  if (!frozen.capabilitySnapshot.bindings.toolNames.includes('cloud.mcp.call'))
+    throw new RuntimePolicyError('mcp_frozen_tool_not_allowed');
   const scope = {
     organizationId: ctx.organizationId,
     workspaceId: ctx.workspaceId,
     actorId: owner,
   };
-  let matches = frozen.mcpTools.filter(
-    (t) => t.connectionId === args.connectionId && t.name === args.tool,
+  return { run, scope, frozen };
+}
+
+async function mcpConnectionToolPins(
+  { run, scope, frozen }: Awaited<ReturnType<typeof readMcpRuntimeRun>>,
+  connectionId: string,
+  database: Database,
+) {
+  const [managed] =
+    await database`select binding_id from allrice_mcp_binding_config where binding_id=${connectionId}
+    and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and managed_by=${scope.actorId}`;
+  const pins = managed
+    ? await createEmployeeMcpBindingStore({ database }).freeze(
+        scope,
+        run.employee_id,
+        run.employee_version_id,
+      )
+    : frozen.mcpTools;
+  return pins.filter((tool) => tool.connectionId === connectionId);
+}
+
+/** Status exposes only the same tenant-authorized tool metadata as dispatch. */
+export async function readMcpModelConnectionTools(
+  input: { context: ExecutionContext; connectionId: string },
+  database: Database = getDatabase(),
+) {
+  const active = await readMcpRuntimeRun(input.context, database);
+  return readAuthorizedMcpToolCatalog(
+    {
+      scope: active.scope,
+      employeeAssignmentId: active.run.employee_assignment_id,
+      employeeVersionId: active.run.employee_version_id,
+      frozenTools: await mcpConnectionToolPins(
+        active,
+        UuidSchema.parse(input.connectionId),
+        database,
+      ),
+    },
+    database,
   );
-  if (frozen.capabilitySnapshot.bindings.toolNames.includes('cloud.mcp.call')) {
-    const [managed] =
-      await database`select binding_id from allrice_mcp_binding_config where binding_id=${args.connectionId}
-      and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and managed_by=${owner}`;
-    if (managed)
-      matches = (
-        await createEmployeeMcpBindingStore({ database }).freeze(
-          scope,
-          run.employee_id,
-          run.employee_version_id,
-        )
-      ).filter(
-        (t) => t.connectionId === args.connectionId && t.name === args.tool,
-      );
-  }
-  if (
-    !frozen.capabilitySnapshot.bindings.toolNames.includes('cloud.mcp.call') ||
-    matches.length !== 1
-  )
+}
+
+/** Shared selection for exact metadata reads and execution. */
+async function resolveMcpRuntimeTool(
+  input: { context: ExecutionContext; connectionId: string; tool: string },
+  database: Database,
+) {
+  const active = await readMcpRuntimeRun(input.context, database);
+  const { run, scope } = active;
+  const matches = (
+    await mcpConnectionToolPins(active, input.connectionId, database)
+  ).filter(({ name }) => name === input.tool);
+  if (matches.length !== 1)
     throw new RuntimePolicyError('mcp_frozen_tool_not_allowed');
   const tool = matches[0]!;
   const { endpoint } = await createMcpStore({ database }).assertAuthorized(

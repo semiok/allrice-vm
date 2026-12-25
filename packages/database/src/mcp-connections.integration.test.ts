@@ -286,6 +286,64 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
     }
   });
 
+  it('adopts the exact retained internationalized endpoint and validates the serialized length before writing', async () => {
+    const f = await fixture();
+    const store = createMcpStore({ database: db, memberManaged: true });
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+    vi.stubEnv('ALLRICE_MCP_CREDENTIAL_KEY', key);
+    try {
+      const legacy = 'https://bücher.example.test/mcp';
+      const input = {
+        workspaceId: f.scope.workspaceId,
+        name: 'International service',
+        endpoint: legacy,
+      };
+      const original = await store.create(f.context, input);
+      await db`update allrice_mcp_binding_config set endpoint=${legacy} where binding_id=${original.id}`;
+      await db`update allrice_connector_bindings set resource_scope=jsonb_set(resource_scope,'{endpoint}',to_jsonb(${legacy}::text)) where id=${original.id}`;
+      const canonical = new URL(legacy).href;
+      const adopted = await store.create(f.context, {
+        ...input,
+        endpoint: canonical,
+      });
+      expect(adopted).toMatchObject({
+        id: original.id,
+        endpoint: canonical,
+        revision: original.revision,
+      });
+      expect(
+        (
+          await store.memberConnection(
+            f.context,
+            f.scope.workspaceId,
+            original.id,
+          )
+        ).endpoint,
+      ).toBe(canonical);
+      await expect(
+        store.create(f.context, {
+          ...input,
+          endpoint: `https://service.example.test/${'文'.repeat(300)}`,
+        }),
+      ).rejects.toThrow();
+      const rows =
+        await db`select c.binding_id,c.endpoint,b.resource_scope->>'endpoint' as resource_endpoint
+        from allrice_mcp_binding_config c join allrice_connector_bindings b on b.id=c.binding_id
+        where c.workspace_id=${f.scope.workspaceId} and c.managed_by=${f.scope.actorId}`;
+      expect(rows).toEqual([
+        {
+          binding_id: original.id,
+          endpoint: canonical,
+          resource_endpoint: canonical,
+        },
+      ]);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('encrypts platform OAuth secrets, isolates member callbacks, and relays only live GitHub state to its saved tenant', async () => {
     const f = await fixture();
     const clientSecret = 'synthetic-platform-client-secret';

@@ -174,7 +174,7 @@
       "upstreamVersion": "0.3.0-rc.4",
       "kind": "protocol-extension",
       "path": "apps/worker/src/mcp/native-transport.ts",
-      "reason": "Official MCP SDK 2.2 owns connection/pagination. Its explicit injected fetch preserves AllRice current authorization, pinned egress and OAuth, with reconnect retries disabled. The exported DSH createMcpToolDefinition owns native tool output validation/materialization; frozen qualified names remain deterministic. No plugin fork or automatic write replay."
+      "reason": "Official MCP SDK 2.2 owns connection/pagination. Its explicit injected fetch preserves AllRice current authorization, pinned egress and OAuth, with reconnect retries disabled. The exported DSH createMcpToolDefinition owns native tool output validation/materialization; frozen qualified names remain deterministic. No plugin fork or automatic write replay. The Worker profile uses the public DSH LlmRuntime adapter seam in allrice-mcp-model-projection.mjs to project current Run-authorized catalog metadata at dispatch. The native provider, prepared route, retries and journal retain ownership."
     },
     {
       "id": "allrice-account-mcp-call-provenance-v1",

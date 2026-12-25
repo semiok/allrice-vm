@@ -1395,6 +1395,7 @@ export async function createAllRiceRuntime(
         },
         capabilities: {
           runAdmission: !!this.runAdmission,
+          mcpModelProjection: this.runAdmission?.mcpModelProjection === true,
           employeeDocumentsSchemaVersion: this.employeeDocumentsSchemaVersion,
           nativeAccounting: this.nativeAccounting ? 1 : 0,
           durableQuestions: true,

@@ -242,6 +242,7 @@ export class DshProtocolClient {
     requireDurableQuestions?: boolean;
     requireContentGuard?: boolean;
     requireRunAdmission?: boolean;
+    requireMcpModelProjection?: boolean;
     rootSystemInstructions?: string;
     documentMemory?: boolean;
     requireNativeAccounting?: boolean;
@@ -251,6 +252,7 @@ export class DshProtocolClient {
       requireTaskProgress,
       requireDurableQuestions,
       requireContentGuard,
+      requireMcpModelProjection,
       ...params
     } = input;
     const result = await this.request('initialize', {
@@ -264,6 +266,15 @@ export class DshProtocolClient {
       throw new HandlerError(
         'DSH_RUN_GUARD_UNAVAILABLE',
         'DSH Run admission is unavailable',
+        false,
+      );
+    if (
+      requireMcpModelProjection &&
+      record(result.capabilities)?.mcpModelProjection !== true
+    )
+      throw new HandlerError(
+        'DSH_MCP_MODEL_PROJECTION_UNAVAILABLE',
+        '当前执行包无法核验原会话的云端应用目录，请联系平台维护。',
         false,
       );
     if (
@@ -417,12 +428,14 @@ export class DshProtocolClient {
     runId: string,
     employeeDocuments?: EmployeeDocuments,
     brandMediaRelay?: BrandMediaRelay,
+    hasFrozenMcpCatalog?: true,
   ) {
     await this.request('run/begin', {
       sessionId,
       runId,
       employeeDocuments,
       brandMediaRelay,
+      hasFrozenMcpCatalog,
     });
     this.runId = runId;
   }

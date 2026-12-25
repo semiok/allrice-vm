@@ -11,6 +11,7 @@ import {
 import { MCP_APPS } from '@allrice/contracts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { createHash, randomBytes, randomUUID } from 'node:crypto';
+import { domainToUnicode } from 'node:url';
 import type postgres from 'postgres';
 import {
   CreateMcpConnectionInputSchema,
@@ -18,6 +19,7 @@ import {
   McpBearerSchema,
   McpConnectionSchema,
   McpDiscoveredToolSchema,
+  McpEndpointSchema,
   McpError,
   McpGrantInputSchema,
   McpScopeSchema,
@@ -513,7 +515,8 @@ export function createMcpStore(
       { requireGithubOAuth = false } = {},
     ) {
       const creation = CreateMcpConnectionInputSchema.parse(input);
-      const endpoint = new URL(creation.endpoint).href;
+      const url = new URL(creation.endpoint);
+      const endpoint = McpEndpointSchema.parse(url.href);
       if (!mcpDeploymentAllows(endpoint)) throw new McpError('MCP_UNAVAILABLE');
       const scope = adminScope(context, creation.workspaceId);
       const bindingId = randomUUID();
@@ -531,16 +534,36 @@ export function createMcpStore(
         if (requireGithubOAuth && !(await githubMcpOAuthReady(tx)))
           throw new GithubMcpOAuthUnavailable();
         if (options.memberManaged) {
-          const previousEndpoints = mcpDeploymentAllows(creation.endpoint)
-            ? [endpoint, creation.endpoint]
-            : [endpoint];
+          const previousEndpoints = [endpoint, creation.endpoint];
+          const unicodeHost = domainToUnicode(url.hostname);
+          if (unicodeHost && unicodeHost !== url.hostname) {
+            const unicodeEndpoint = `https://${unicodeHost}${url.pathname}`;
+            if (new URL(unicodeEndpoint).href === endpoint)
+              previousEndpoints.push(unicodeEndpoint);
+          }
           const [existing] = await tx<
-            { binding_id: string }[]
-          >`select binding_id from allrice_mcp_binding_config where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and managed_by=${scope.actorId}
+            { binding_id: string; endpoint: string }[]
+          >`select binding_id,endpoint from allrice_mcp_binding_config where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and managed_by=${scope.actorId}
             and endpoint=any(${previousEndpoints}::text[])
-            order by (endpoint=${creation.endpoint}) desc limit 1`;
+            order by (endpoint=${creation.endpoint} and ${mcpDeploymentAllows(creation.endpoint)}) desc,
+              (endpoint=${endpoint}) desc limit 1`;
           if (existing) {
             existingId = existing.binding_id;
+            if (!mcpDeploymentAllows(existing.endpoint)) {
+              // Exact URL round-trip under the existing owner and workspace lock.
+              // Preserve credentials, grants and receipts when adopting the spelling.
+              await tx`update allrice_mcp_binding_config set endpoint=${endpoint}
+                where binding_id=${existingId}`;
+              await tx`update allrice_connector_bindings
+                set resource_scope=jsonb_set(resource_scope,'{endpoint}',to_jsonb(${endpoint}::text))
+                where id=${existingId}`;
+              await audit(
+                tx,
+                scope,
+                existingId,
+                'mcp.connection.endpoint_canonicalize',
+              );
+            }
             return;
           }
         }

@@ -4,7 +4,10 @@ import { setTimeout as delay } from 'node:timers/promises';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { createMcpExecutionFixture } from './mcp-execution.fixture.ts';
-import { describeMcpRuntimeTool } from './mcp-execution.ts';
+import {
+  describeMcpRuntimeTool,
+  readMcpModelConnectionTools,
+} from './mcp-execution.ts';
 import * as McpConnections from './mcp-connections.ts';
 import {
   revokeRuntimeActionApproval,
@@ -260,6 +263,28 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       );
 
       vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+      const status = async () => {
+        const response = await executeRiceTool({
+          context: f.execution,
+          storageRoot: `/tmp/${schema}`,
+          call: {
+            id: randomUUID(),
+            name: 'cloud.mcp.call',
+            arguments: { action: 'status', connectionId: f.connection.id },
+          },
+          capabilities: f.snapshot.capabilitySnapshot.grantedCapabilities,
+          frozenMcpTools: f.mcpTools,
+        });
+        return JSON.parse(response.modelContent).connection;
+      };
+      expect((await status()).tools).toEqual(
+        ordinaryTools.map(({ name, description, inputSchema, risk }) => ({
+          name,
+          description,
+          inputSchema,
+          risk,
+        })),
+      );
       await f.employeeBindings.bind(f.context, {
         workspaceId: f.workspace,
         connectionId: f.connection.id,
@@ -271,6 +296,7 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       expect(
         await McpConnections.readAuthorizedMcpToolCatalog(readInput, db),
       ).toEqual([]);
+      expect((await status()).tools).toEqual([]);
       const [stored] =
         await db`select execution_snapshot from allrice_employee_runs where run_id=${f.run}`;
       expect(stored!.execution_snapshot).toEqual(f.snapshot);
@@ -414,6 +440,13 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     expect(ready.discoveryState).toBe('ready');
     expect(ready.tools.every((t) => t.allowed)).toBe(true);
     expect(JSON.stringify(ready)).not.toContain(f.service.state.token);
+    const managedCatalog = await readMcpModelConnectionTools(
+      { context: f.execution, connectionId: connection.id },
+      db,
+    );
+    expect(managedCatalog.map(({ name }) => name)).toEqual(
+      ready.tools.map(({ name }) => name),
+    );
     const tool = ready.tools.find(
       (t) => t.description === 'Append a synthetic record',
     )!;

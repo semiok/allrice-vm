@@ -1,6 +1,7 @@
 import {
   createMcpRuntimeOperation,
   describeMcpRuntimeTool,
+  readMcpModelConnectionTools,
   createMcpStore,
   managedMcpRunContext,
   requestManagedMcpLogin,
@@ -100,9 +101,32 @@ export const executeMcpTool: RiceToolHandler = async ({
     const requestId = needsLogin
       ? await requestManagedMcpLogin(input.context, connection.id)
       : undefined;
+    const tools =
+      connection.enabled &&
+      !connection.disconnected &&
+      connection.discoveryState === 'ready'
+        ? await readMcpModelConnectionTools({
+            context: input.context,
+            connectionId: connection.id,
+          })
+        : [];
     return {
       modelContent: JSON.stringify({
-        connection,
+        connection: {
+          id: connection.id,
+          name: connection.name,
+          endpoint: connection.endpoint,
+          enabled: connection.enabled,
+          disconnected: connection.disconnected,
+          discoveryState: connection.discoveryState,
+          discoveryCode: connection.discoveryCode,
+          tools: tools.map(({ name, description, inputSchema, risk }) => ({
+            name,
+            description,
+            inputSchema,
+            risk,
+          })),
+        },
         needsLogin,
         requestId,
         managePath: `/workspace/mcp?workspaceId=${workspaceId}&connectionId=${connection.id}`,
@@ -116,7 +140,9 @@ export const executeMcpTool: RiceToolHandler = async ({
           : needsLogin
             ? '请在连接表单中登录或填写凭据，不得在聊天中索取或传递密钥。'
             : connection.discoveryState === 'ready'
-              ? '使用返回的工具名称和参数 schema 调用 cloud.mcp.call；当前任务立即可用，无需重新发布员工。'
+              ? tools.length
+                ? '使用返回的工具名称和参数 schema 调用 cloud.mcp.call；当前任务立即可用，无需重新发布员工。'
+                : '应用已连通。当前任务没有获准使用的工具，请检查员工与应用授权。'
               : '连接尚未就绪，请依据 discoveryState 和 discoveryCode 说明当前进度或故障；可以使用 status 再检查，不得声称已连接。',
       }),
       summary: needsLogin ? '请完成应用登录' : `应用连接 · ${connection.name}`,

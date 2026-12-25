@@ -147,6 +147,7 @@ export * from './mcp-employee-bindings.ts';
 export {
   createMcpRuntimeOperation,
   describeMcpRuntimeTool,
+  readMcpModelConnectionTools,
   createMcpOperationLedger,
 } from './mcp-execution.ts';
 export {

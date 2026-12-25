@@ -655,25 +655,31 @@ export async function executeEmployeeRun({
       ...resolved.promptSnapshot.employeeDocuments,
       memory: '',
     };
-  const authorizedMcpTools =
+  const frozenMcpTools = modelExecutionSnapshot?.mcpTools ?? [];
+  const mcpCatalogInput = {
+    scope: {
+      organizationId: contentScope.organizationId,
+      workspaceId: contentScope.workspaceId,
+      actorId: contentScope.ownerId,
+    },
+    employeeAssignmentId: input.employeeAssignmentId,
+    employeeVersionId: input.employeeVersionId,
+    frozenTools: frozenMcpTools,
+  };
+  const readMcpTools =
     !changesetRun &&
     !repairTask &&
     !repositoryReviewTask &&
     modelExecutionSnapshot?.capabilitySnapshot.bindings.toolNames.includes(
       'cloud.mcp.call',
     ) &&
-    mcpExecutionEnabled()
-      ? await readAuthorizedMcpToolCatalog({
-          scope: {
-            organizationId: contentScope.organizationId,
-            workspaceId: contentScope.workspaceId,
-            actorId: contentScope.ownerId,
-          },
-          employeeAssignmentId: input.employeeAssignmentId,
-          employeeVersionId: input.employeeVersionId,
-          frozenTools: modelExecutionSnapshot.mcpTools ?? [],
-        })
-      : [];
+    frozenMcpTools.length
+      ? () =>
+          mcpExecutionEnabled()
+            ? readAuthorizedMcpToolCatalog(mcpCatalogInput)
+            : Promise.resolve([])
+      : undefined;
+  const authorizedMcpTools = (await readMcpTools?.()) ?? [];
   const kernelInput = {
     employeeAssignmentId: input.employeeAssignmentId,
     employeeVersionId: input.employeeVersionId,
@@ -1618,6 +1624,7 @@ export async function executeEmployeeRun({
           : {}),
         modelPreflight: async () =>
           preflightSubscription(subscriptionPreflightInput),
+        ...(readMcpTools ? { readMcpModelCatalog: readMcpTools } : {}),
         contentGuard:
           hasBrandMediaGrant && contentGuard
             ? {

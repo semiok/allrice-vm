@@ -65,6 +65,27 @@ export function installRunAdmission(host) {
     if (!identities.has(agent.id)) throw Error('RUN_SESSION_DENIED');
     return value;
   }
+  const mcpModelProjection =
+    typeof ctx.llm.setMcpModelAuthorization === 'function';
+  if (mcpModelProjection) {
+    ctx.llm.setMcpModelAuthorization(
+      async (options) => {
+        const agent = ctx.agents.get(options.sessionId);
+        const caller = live(agent);
+        if (!current().hasFrozenMcpCatalog) return '';
+        const receipt = await host.transport.request(
+          'allrice/mcp-model-catalog',
+          caller,
+          options.signal,
+        );
+        live(agent);
+        if (typeof receipt?.catalog !== 'string')
+          throw Error('MCP_MODEL_CATALOG_UNAVAILABLE');
+        return receipt.catalog;
+      },
+      () => host.nativeTools.has('cloud.mcp.call'),
+    );
+  }
   ctx.on(
     'subagent/start',
     (info) => {
@@ -136,7 +157,8 @@ export function installRunAdmission(host) {
     { prepend: true },
   );
   return {
-    async begin({ sessionId, runId, employeeDocuments }) {
+    mcpModelProjection,
+    async begin({ sessionId, runId, employeeDocuments, hasFrozenMcpCatalog }) {
       if (binding || typeof runId !== 'string' || !runId)
         throw Error('RUN_ALREADY_BOUND');
       const record = await host.ensureRoot(sessionId);
@@ -144,6 +166,7 @@ export function installRunAdmission(host) {
       binding = {
         record,
         runId,
+        hasFrozenMcpCatalog: hasFrozenMcpCatalog === true,
         waiting: 0,
         inputClosed: false,
         inputAbort: new AbortController(),

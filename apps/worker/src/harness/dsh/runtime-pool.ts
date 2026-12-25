@@ -58,7 +58,6 @@ import { dshHostCapabilityInstructions } from './tool-bridge.js';
 import {
   selectDshNativeTools,
   supportsMcpSchemaLookup,
-  mcpCatalogInstructions,
 } from './native-tools.js';
 
 export interface DshRuntime {
@@ -79,6 +78,7 @@ export interface DshRuntime {
   model: string;
   reasoningEffort: string;
   nativeTools: string[];
+  deferredMcpSchemas?: boolean;
   bootstrapCoverage?: boolean;
   startedAt: string;
   lastActivityAt: string;
@@ -880,23 +880,13 @@ export class DshRuntimePool {
         ),
       nativeIdentity?.args[0],
     );
-    const mcpToolCatalog = nativeTools.includes('cloud.mcp.call')
-      ? input.input.kernel.mcpToolCatalog
-      : undefined;
     const deferredMcpSchemas =
-      !!mcpToolCatalog?.length &&
+      nativeTools.includes('cloud.mcp.call') &&
       (await supportsMcpSchemaLookup(nativeIdentity?.args[0]));
-    const mcpInstructions = mcpCatalogInstructions(
-      mcpToolCatalog,
-      deferredMcpSchemas,
-    );
-    const systemInstructions = [input.systemInstructions, mcpInstructions]
-      .filter(Boolean)
-      .join('\n\n');
+    const systemInstructions = input.systemInstructions;
     const rootSystemInstructions = input.input.kernel.rootSystemInstructions
       ? [
           input.input.kernel.rootSystemInstructions,
-          mcpInstructions,
           dshHostCapabilityInstructions(input.input.tools),
         ]
           .filter(Boolean)
@@ -1202,6 +1192,7 @@ export class DshRuntimePool {
           model: input.snapshot.model,
           reasoningEffort: input.snapshot.reasoningEffort,
           nativeTools,
+          deferredMcpSchemas,
           startedAt,
           lastActivityAt: startedAt,
         };
@@ -1245,6 +1236,9 @@ export class DshRuntimePool {
         expectedVersion:
           nativeIdentity?.version ?? DSH_DISTRIBUTION_CURRENT_VERSION,
         requireRunAdmission: !!input.input.executionEnvironment.ALLRICE_RUN_ID,
+        requireMcpModelProjection:
+          !!input.input.executionEnvironment.ALLRICE_RUN_ID &&
+          (!!nativeIdentity || !!input.input.readMcpModelCatalog),
         rootSystemInstructions,
         documentMemory: input.input.documentMemory === true,
         employeeDocumentsSchemaVersion,

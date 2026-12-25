@@ -66,7 +66,10 @@ import {
 } from './dsh/run-timing.js';
 import { toolActivityDetail } from './dsh/tool-activity.js';
 import { retainDshCleanupFailure } from './dsh-client-cleanup.js';
-import { nativeSessionRecoveryFailure } from './dsh/native-tools.js';
+import {
+  mcpCatalogInstructions,
+  nativeSessionRecoveryFailure,
+} from './dsh/native-tools.js';
 import type {
   HarnessAdapter,
   HarnessExecutionInput,
@@ -547,6 +550,19 @@ export class DshHarnessAdapter implements HarnessAdapter {
           throw contentAuthorizationFailure;
         }
       }
+      if (method === 'allrice/mcp-model-catalog') {
+        assertCurrentRun();
+        const currentCatalog = runtime.nativeTools.includes('cloud.mcp.call')
+          ? await input.readMcpModelCatalog?.()
+          : undefined;
+        assertCurrentRun();
+        return {
+          catalog: mcpCatalogInstructions(
+            currentCatalog,
+            runtime.deferredMcpSchemas === true,
+          ),
+        };
+      }
       if (method === 'allrice/personal-skill-check') {
         if (!input.contentGuard) throw Error('personal_skill_guard_unbound');
         const pinParams = { ...params };
@@ -908,6 +924,7 @@ export class DshHarnessAdapter implements HarnessAdapter {
           runId,
           input.kernel.employeeDocuments,
           relay?.descriptor,
+          input.readMcpModelCatalog ? true : undefined,
         );
       let bootstrap = fresh ? input.kernel.bootstrapConversation : '';
       if (

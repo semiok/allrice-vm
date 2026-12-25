@@ -94,6 +94,7 @@ export interface HarnessExecutionInput {
   };
   nativeRunAuthority?: (generation: number) => () => Promise<unknown>;
   modelPreflight?: () => Promise<unknown>;
+  readMcpModelCatalog?: () => Promise<EmployeeKernelRequest['mcpToolCatalog']>;
   /** Current platform rollout switch, shared with Web through PostgreSQL. */
   nativeQuestionMode?: 'legacy' | 'timed';
   /** Owner preference frozen when this Run was enqueued. */

@@ -234,7 +234,6 @@ const allowedProfilePackages = new Set(
     'llm-pi-ai',
     'deepseek-auth',
     'llm-deepseek-api-key',
-    'llm',
     'session-store',
     'session-data-persisted',
     'session-title',
@@ -273,6 +272,15 @@ allowedProfilePackages.add('@deepseek-ai/cordis-plugin-timer');
 const profilePlugins = parse(profile, {
   customTags: [{ tag: 'tag:yaml.org,2002:js', resolve: (value) => value }],
 });
+const modelProjection = './allrice-mcp-model-projection.mjs';
+const llmEntries = profilePlugins.filter(({ id }) => id === 'llm');
+assert(
+  llmEntries.length === 1 &&
+    llmEntries[0].name === modelProjection &&
+    llmEntries[0].disabled !== true &&
+    llmEntries[0].config === undefined,
+  'the restricted model dispatcher must project the current MCP catalog',
+);
 const disabledComputerUse = new Map([
   ['ui-cua', '@deepseek-ai/dsh-cua'],
   ['cua-runtime', '@deepseek-ai/dsh-cua/runtime-group'],
@@ -290,6 +298,7 @@ for (const [id, name] of disabledComputerUse) {
 for (const plugin of profilePlugins)
   assert(
     allowedProfilePackages.has(plugin.name) ||
+      (plugin.id === 'llm' && plugin.name === modelProjection) ||
       (disabledComputerUse.get(plugin.id) === plugin.name &&
         plugin.disabled === true),
     `unapproved restricted plugin: ${plugin.name}`,
