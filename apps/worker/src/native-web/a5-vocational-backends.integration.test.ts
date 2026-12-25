@@ -226,12 +226,18 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       ownSchemaOnly: true,
       ownDatabase: true,
     });
+    if (!isolated.databaseUrl) throw Error('A5 needs a dedicated database');
+    vi.stubEnv('DATABASE_URL', isolated.databaseUrl);
     vi.spyOn(database, 'getDatabase').mockReturnValue(isolated.db);
   }, 120_000);
 
   afterAll(async () => {
     try {
-      await isolated?.close();
+      try {
+        await closeDEntryAuthorityFeeds();
+      } finally {
+        await isolated?.close();
+      }
     } finally {
       vi.restoreAllMocks();
       vi.unstubAllEnvs();
@@ -556,7 +562,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       const sidebarLogin = outcome === 'sidebar_login' || revokeHandoff;
       const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
-        DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
         ALLRICE_BROWSER_CONTROL_ENABLED: '1',
         ALLRICE_CLOUD_RUNNER_ENABLED: '1',
         ALLRICE_RUNTIME_POLICY_ENABLED: '1',
