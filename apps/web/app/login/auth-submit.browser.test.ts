@@ -327,7 +327,7 @@ suite('auth submission before and after hydration', () => {
       await Promise.all(
         tabs.map((tab) => tab.goto(origin + '/freeze-workbench')),
       );
-      type FreezeWindow = Window & {
+      type FreezeWindow = typeof window & {
         retireAccountDisabledLogin(id: string): Promise<boolean>;
       };
       await Promise.all(

@@ -14,6 +14,9 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   accountBrowserPresencePing,
+  accountDisabledCode,
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
   accountDisabledSocketCode,
   accountDirectorySchema,
   accountFramePrefix,
@@ -59,6 +62,7 @@ import {
   publishDEntryAccountOutput,
   publishDEntryAccountSocketOutput,
 } from '@allrice/database';
+import { accountDisabledReply } from '../lib/api-problem.ts';
 import { createPendingWork } from './pending-work.mjs';
 
 const accountRevocationPrefix = Buffer.from(
@@ -487,16 +491,29 @@ export function createDEntryNativeGateway({
       const browserClosed = new Promise((resolve) =>
         socket.once('close', resolve),
       );
-      const rejectHttp = (status) =>
-        Promise.race([
+      const rejectHttp = (status, frozenLogin) => {
+        const problem = frozenLogin && accountDisabledReply(frozenLogin);
+        const body = problem ? JSON.stringify(problem.body) : '';
+        const headers = problem
+          ? Object.entries(problem.headers)
+              .map(([name, value]) => name + ': ' + value + '\r\n')
+              .join('')
+          : '';
+        return Promise.race([
           new Promise((resolve) =>
             socket.end(
-              `HTTP/1.1 ${status} Unavailable\r\nConnection: close\r\nContent-Length: 0\r\n\r\n`,
+              `HTTP/1.1 ${status} Unavailable\r\nConnection: close\r\n` +
+                headers +
+                'Content-Length: ' +
+                Buffer.byteLength(body) +
+                '\r\n\r\n' +
+                body,
               resolve,
             ),
           ),
           browserClosed,
         ]);
+      };
       const stop = (reason) =>
         abort.abort(reason instanceof Error ? reason : undefined);
       socket.once('close', stop);
@@ -631,7 +648,15 @@ export function createDEntryNativeGateway({
             const status = [401, 403, 404].includes(response.status)
               ? response.status
               : 503;
-            await rejectHttp(status);
+            const frozenLogin =
+              status === 403 &&
+              response.headers.get(sessionRevocationReasonHeader) ===
+                accountDisabledCode
+                ? UuidSchema.safeParse(
+                    response.headers.get(accountEntrySessionHeader),
+                  ).data
+                : undefined;
+            await rejectHttp(status, frozenLogin);
             return;
           }
           const result = account ? undefined : await response.json();

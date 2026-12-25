@@ -278,25 +278,36 @@ integration('MET-161 company and employee account administration', () => {
        vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
       values(${unfinished},${b.organizationId},${b.defaultWorkspaceId},${e.userId},
         ${randomUUID()},${randomUUID()},${randomUUID()},${randomUUID()},1,${randomUUID()},'job','session')`;
+    const [before] = (await listOrganizationPeople(admin, a.organizationId))
+      .people;
     const answer = setOrganizationAccountStatus(
       admin,
       a.organizationId,
       e.userId,
-      { active: false },
+      {
+        active: false,
+        expectedVersion: before!.version,
+      },
     );
-    void answer.catch(() => {});
+    const prematureCommit = answer.then(() => {
+      throw Error('Account status committed before its writer joined');
+    });
+    void prematureCommit.catch(() => {});
     try {
-      await vi.waitFor(
-        async () => {
-          const scopes =
-            await fixture.db`select organization_id from allrice_d_entry_a2_revocation_freezes
-          where scope_kind='member' and subject_id=${e.userId} order by organization_id`;
-          expect(scopes.map(({ organization_id }) => organization_id)).toEqual(
-            [a.organizationId, b.organizationId].sort(),
-          );
-        },
-        { timeout: 1_500, interval: 20 },
-      );
+      await Promise.race([
+        prematureCommit,
+        vi.waitFor(
+          async () => {
+            const scopes =
+              await fixture.db`select organization_id from allrice_d_entry_a2_revocation_freezes
+            where scope_kind='member' and subject_id=${e.userId} order by organization_id`;
+            expect(
+              scopes.map(({ organization_id }) => organization_id),
+            ).toEqual([a.organizationId, b.organizationId].sort());
+          },
+          { timeout: 1_500, interval: 20 },
+        ),
+      ]);
       expect(await authenticateSession(login.token)).not.toBeNull();
       await fixture.db`update allrice_d_entry_a2_write_operations
         set finished_at=clock_timestamp(),completion_kind='guest-joined' where operation_id=${unfinished}`;
@@ -319,6 +330,84 @@ integration('MET-161 company and employee account administration', () => {
     } finally {
       await answer.catch(() => {});
     }
+  });
+
+  it('uses one PG connection and a fixed account freeze budget across 0/1/8/50 sessions and memberships', async () => {
+    const companyId = (await company()).organizationId;
+    const db = fixture.db;
+    await db`insert into allrice_d_entry_a2_write_operations
+      (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
+       vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+      select gen_random_uuid(),${companyId},gen_random_uuid(),gen_random_uuid(),
+        gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,gen_random_uuid(),
+        'budget-job','budget-session' from generate_series(1,4096)`;
+    await db`analyze allrice_d_entry_a2_write_operations`;
+    const counts: number[] = [];
+    const elapsedMs: number[] = [];
+    let productionQuery!: {
+      query: string;
+      params: Parameters<typeof db.unsafe>[1];
+    };
+    for (const size of [0, 1, 8, 50]) {
+      const target = await employee(companyId);
+      await db`with extra as (
+        insert into allrice_organizations (slug,name)
+        select 'ops-budget-'||gen_random_uuid()::text,'Scope fixture' from generate_series(1,${size}::int)
+        returning id
+      )
+      insert into allrice_memberships(organization_id,user_id,role,active)
+      select id,${target.userId},'member',true from extra`;
+      await db`insert into allrice_sessions(user_id,token_hash,expires_at)
+        select ${target.userId},replace(gen_random_uuid()::text||gen_random_uuid()::text,'-',''), now()+interval '1 day'
+        from generate_series(1,${size}::int)`;
+      const before = (
+        await listOrganizationPeople(admin, companyId)
+      ).people.find((person) => person.userId === target.userId)!;
+      const debug = db.options.debug;
+      const connections = new Set<number>();
+      let count = 0;
+      const started = performance.now();
+      db.options.debug = (connection, query, params) => {
+        count++;
+        connections.add(connection);
+        if (
+          query.includes(
+            'union select organization_id from allrice_d_entry_a2_write_operations',
+          )
+        )
+          productionQuery = { query, params };
+      };
+      try {
+        await setOrganizationAccountStatus(admin, companyId, target.userId, {
+          active: false,
+          expectedVersion: before.version,
+        });
+      } finally {
+        db.options.debug = debug;
+      }
+      counts.push(count);
+      elapsedMs.push(Math.round(performance.now() - started));
+      expect(connections.size).toBe(1);
+      const [marked] = await db<
+        { marked: number }[]
+      >`select count(*)::int as marked from allrice_sessions
+        where user_id=${target.userId} and revocation_reason='account_disabled'`;
+      expect(marked?.marked).toBe(size);
+    }
+    expect(counts).toEqual(Array(4).fill(counts[0]));
+    const plan = await db.unsafe<[{ 'QUERY PLAN': unknown }]>(
+      'explain (analyze,buffers,format json) ' + productionQuery.query,
+      productionQuery.params,
+    );
+    expect(JSON.stringify(plan)).toContain(
+      'allrice_d_entry_a2_write_account_open',
+    );
+    console.info('[account-freeze] PostgreSQL sample', {
+      sizes: [0, 1, 8, 50],
+      counts,
+      elapsedMs,
+      openWriteRows: 4096,
+    });
   });
 
   it('stores a scoped Feishu envelope and invalidates earlier OAuth bindings on rotation and toggles', async () => {

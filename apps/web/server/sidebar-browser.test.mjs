@@ -395,7 +395,7 @@ describe('sidebar browser Web host transport', () => {
             expiring.terminate();
           }
         }
-        expect(portalMethods).toEqual(Array(9).fill('HEAD'));
+        expect(portalMethods).toEqual(Array(10).fill('HEAD'));
       } finally {
         await gateway.close();
         for (const socket of carrier.clients) socket.terminate();

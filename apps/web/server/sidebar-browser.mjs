@@ -73,7 +73,7 @@ function inputAcknowledgment(frame) {
 // One commit witness per active Web feed and tick, independent of viewer count.
 // Stage only the latest frame before taking the witness. Frames that arrive
 // while the witness is pending must wait for the next batch.
-function createSidebarEgress(work, publishFrames) {
+function createSidebarEgress(work) {
   const signal = new AbortController();
   const staged = new Map();
   let timer, flushing;
@@ -98,7 +98,7 @@ function createSidebarEgress(work, publishFrames) {
             try {
               await observe(signal.signal);
               const denied = [];
-              await publishFrames(
+              await publishCurrentDEntryLogins(
                 frames.map(({ login }) => login),
                 signal.signal,
                 (current, check) => {
@@ -136,11 +136,7 @@ function createSidebarEgress(work, publishFrames) {
   };
 }
 
-export function createSidebarBrowserGateway({
-  port,
-  browserSession,
-  publishFrames = publishCurrentDEntryLogins,
-}) {
+export function createSidebarBrowserGateway({ port, browserSession }) {
   const wss = new WebSocketServer({
     noServer: true,
     perMessageDeflate: false,
@@ -148,7 +144,7 @@ export function createSidebarBrowserGateway({
   });
   const owners = new Set();
   const work = createPendingWork();
-  const egress = createSidebarEgress(work, publishFrames);
+  const egress = createSidebarEgress(work);
   let closing;
   return {
     matches: (req) => req.url?.split('?')[0] === sidebarBrowserSocketPath,

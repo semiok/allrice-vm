@@ -401,10 +401,10 @@ export async function setOrganizationAccountStatus(
         await tx`with live as materialized (
         select id from allrice_sessions where user_id=${userId} and revoked_at is null
         order by id for no key update
-      ), freeze as materialized (select clock_timestamp() as at)
-      update allrice_sessions s set revoked_at=freeze.at,
-        revocation_reason=case when expires_at>freeze.at then 'account_disabled' end
-      from live, freeze where s.id=live.id`;
+      ), revocation_time as materialized (select clock_timestamp() as at)
+      update allrice_sessions s set revoked_at=revocation_time.at,
+        revocation_reason=case when expires_at>revocation_time.at then 'account_disabled' end
+      from live, revocation_time where s.id=live.id`;
       }
       await tx`update allrice_users set status=${value.active ? 'active' : 'disabled'},updated_at=now() where id=${userId}`;
       await checkRoster?.();

@@ -1,6 +1,6 @@
 import type { RequestContext, RunEvent } from '@allrice/contracts';
 import { DataAccessError } from '@allrice/database';
-import { describe, expect, it, vi } from 'vitest';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   chatFlowRealtimeEnabled,
@@ -8,18 +8,21 @@ const {
   getRequestContext,
   getRunForRead,
   listRunEvents,
+  publishLogins,
 } = vi.hoisted(() => ({
   chatFlowRealtimeEnabled: vi.fn(),
   authenticate: vi.fn(),
   getRequestContext: vi.fn(),
   getRunForRead: vi.fn(),
   listRunEvents: vi.fn(),
+  publishLogins: vi.fn(),
 }));
 
 vi.mock(import('@allrice/database'), async (importOriginal) => ({
   ...(await importOriginal()),
   getRunForRead,
   listRunEvents,
+  publishCurrentDEntryLogins: publishLogins,
 }));
 
 vi.mock('../../../../../../lib/identity/session', () => ({
@@ -87,6 +90,11 @@ const replayedEvent: RunEvent = {
 };
 
 describe('GET /api/v1/runs/:id/events', () => {
+  beforeEach(() => {
+    publishLogins.mockImplementation(async (_, __, enqueue) =>
+      enqueue(new Set([ids.session])),
+    );
+  });
   it('replays a terminal event after Last-Event-ID using the v3 SSE contract', async () => {
     authenticate.mockResolvedValue(context);
     chatFlowRealtimeEnabled.mockReturnValue(false);

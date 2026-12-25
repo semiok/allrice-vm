@@ -561,7 +561,13 @@ async function releaseFreezes(
 }
 
 const drainWaitMs = 2_500;
-const mutationScopes = new WeakMap<TransactionSql, DEntryA2RevocationScope[]>();
+const mutationScopes = new WeakMap<
+  TransactionSql,
+  {
+    checked: DEntryA2RevocationScope[];
+    committed: ReadonlyMap<string, DEntryA2RevocationScope>;
+  }
+>();
 
 class PendingA2WriteDrain extends Error {
   constructor(readonly scopes: readonly DEntryA2RevocationScope[]) {
@@ -577,7 +583,12 @@ export async function requireDEntryA2RevocationDrain(
 ): Promise<void> {
   const pending = mutationScopes.get(tx);
   if (!pending) throw new Error('A2 write drain transaction required');
-  const scopes = 'kind' in scope ? [scope] : scope;
+  // A former membership can drop out of the open-write query after its last
+  // writer settles. Include its committed marker in the final ordered thaw.
+  const allScopes = new Map(pending.committed);
+  for (const current of 'kind' in scope ? [scope] : scope)
+    allScopes.set(scopeAddress(current), current);
+  const scopes = [...allScopes.values()];
   await orderRevocation(tx, scopes);
   const cutoff = await openWriteCutoff(tx, scopes);
   if (cutoff !== null) {
@@ -591,7 +602,7 @@ export async function requireDEntryA2RevocationDrain(
         cutoff=excluded.cutoff,retry_until=excluded.retry_until`;
     throw new PendingA2WriteDrain(scopes);
   }
-  pending.push(...scopes);
+  pending.checked.push(...scopes);
 }
 
 type DrainAttempt<T> =
@@ -617,7 +628,10 @@ export async function withDEntryA2RevocationDrain<T>(
       ({ value: outcome } = await run<DrainAttempt<T>>(async (tx) => {
         const scopes: DEntryA2RevocationScope[] = [];
         mutationFailure = undefined;
-        mutationScopes.set(tx, scopes);
+        mutationScopes.set(tx, {
+          checked: scopes,
+          committed: committedFreezes,
+        });
         try {
           const value = await mutate(tx);
           if (scopes.length) await releaseFreezes(tx, scopes);
