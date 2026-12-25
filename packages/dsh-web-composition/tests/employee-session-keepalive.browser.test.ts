@@ -1938,13 +1938,14 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           expect(
             await page.locator('[data-allrice-session-draft]').count(),
           ).toBe(0);
+          await history(9);
           expect(
             await page
               .locator(
                 `[data-conversation-session="${seeds[9]!.sessionId}"] [data-composer-input][contenteditable="true"]`,
               )
               .isVisible(),
-          ).toBe(true);
+          ).toBe(false);
           await show(9);
           await history(9);
         } finally {

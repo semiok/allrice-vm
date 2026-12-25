@@ -3364,47 +3364,54 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .toBe('paused');
             const paused = (await workspace())!;
             if (renameFirst) {
-              const releaseRename = deferred();
-              const readEmployee = employeeInstances.getEmployeeInstance;
-              let renamePid: number | undefined;
-              const holdRename = vi
-                .spyOn(employeeInstances, 'getEmployeeInstance')
-                .mockImplementation(async (context, id, sql) => {
-                  const employee = await readEmployee(context, id, sql);
-                  // Only the rename transaction sees this uncommitted revision.
-                  if (
-                    sql &&
-                    id === f.a.employeeInstanceId &&
-                    employee.revision === 2 &&
-                    renamePid === undefined
-                  ) {
-                    const [row] = await sql<
-                      { pid: number }[]
-                    >`select pg_backend_pid() as pid`;
-                    renamePid = row!.pid;
-                    await releaseRename.promise;
-                  }
-                  return employee;
-                });
-              const rename = renameSidebarEmployee(f);
-              void rename.catch(() => {});
+              const auditLocked = deferred();
+              const releaseAudit = deferred();
+              let auditPid: number | undefined;
+              const audit = db.begin(async (tx) => {
+                // Pause the real rename at its final audit write. It already
+                // owns the employee row and has updated the profile revision.
+                await tx`lock table allrice_audit_events in share mode`;
+                const [row] = await tx<
+                  { pid: number }[]
+                >`select pg_backend_pid() as pid`;
+                auditPid = row!.pid;
+                auditLocked.resolve();
+                await releaseAudit.promise;
+              });
+              void audit.catch(() => {});
+              let rename: Promise<void> | undefined;
               try {
+                await Promise.race([auditLocked.promise, audit]);
+                rename = renameSidebarEmployee(f);
+                void rename.catch(() => {});
+                let renamePid: number | undefined;
                 await expect
-                  .poll(() => renamePid, { timeout: 8000, interval: 10 })
+                  .poll(
+                    async () => {
+                      const [row] = await db<
+                        { pid: number }[]
+                      >`select pid from pg_stat_activity
+                    where ${auditPid!}=any(pg_blocking_pids(pid))
+                      and query like '%insert into allrice_audit_events%'`;
+                      return (renamePid = row?.pid);
+                    },
+                    { timeout: 4000, interval: 10 },
+                  )
                   .toBeTypeOf('number');
                 await expect
                   .poll(
                     async () => db`select 1 as waiting from pg_stat_activity
                   where ${renamePid!}=any(pg_blocking_pids(pid))
-                    and query like '%select i.workspace_id,i.id as instance_id,i.revision%'`,
-                    { timeout: 8000, interval: 10 },
+                    and query like '%allrice_employee_instances i%'`,
+                    { timeout: 3500, interval: 10 },
                   )
                   .not.toEqual([]);
               } finally {
-                releaseRename.resolve();
-                holdRename.mockRestore();
-                await rename;
+                releaseAudit.resolve();
+                await Promise.allSettled([audit, rename]);
               }
+              await audit;
+              await rename;
             } else if (!revokeHandoff) {
               const releaseEmployeeRead = deferred();
               const readEmployee = employeeInstances.getEmployeeInstance;

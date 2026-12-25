@@ -16,6 +16,7 @@ import {
   recordDEntryBrowserObservation,
   requestDEntryBrowserClose,
   requestRuntimeActionApproval,
+  stageDEntryNativeData,
   type createDEntryBrowserAction,
   type createDEntryBrowserRun,
   type DEntryDataAction,
@@ -69,25 +70,35 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function screenshotPublisher(
+async function stageScreenshot(
   authority: DEntryDataAction,
   storage: StoragePort,
   screenshot: Buffer,
+  db: DB,
 ) {
+  const content = {
+    bytes: screenshot,
+    fileName: 'browser-screenshot.png',
+    format: 'png' as const,
+    mediaType: 'image/png',
+  };
+  await stageDEntryNativeData(
+    authority,
+    'browser.workspace',
+    storage,
+    [{ part: 'screenshot', content }],
+    db,
+  );
   return async (tx: Parameters<typeof publishDEntryNativeData>[0]) => {
     const artifact = await publishDEntryNativeData(
       tx,
       authority,
       'browser.workspace',
       storage,
-      async () => ({
-        bytes: screenshot,
-        fileName: 'browser-screenshot.png',
-        format: 'png',
-        mediaType: 'image/png',
-      }),
+      async () => content,
       undefined,
       'screenshot',
+      true,
     );
     return artifact.object.id;
   };
@@ -269,22 +280,24 @@ export function openDEntryBrowserWorkspace(
           }
         } else {
           const frame = await driver.observe(fence);
+          const publish = await stageScreenshot(
+            {
+              runId: op.snapshot.binding.task.runId,
+              requestId: op.ctx.requestId,
+              claim: op.claim,
+              arguments: op.arguments,
+              signal: lifetime,
+            },
+            storage,
+            frame.screenshot,
+            db,
+          );
           observation = await recordDEntryBrowserObservation(
             op,
             leaseToken,
             frame.observation,
             db,
-            screenshotPublisher(
-              {
-                runId: op.snapshot.binding.task.runId,
-                requestId: op.ctx.requestId,
-                claim: op.claim,
-                arguments: op.arguments,
-                signal: lifetime,
-              },
-              storage,
-              frame.screenshot,
-            ),
+            publish,
           );
         }
         lifetime.throwIfAborted();
@@ -463,15 +476,16 @@ export async function actDEntryBrowserWorkspace(
         controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
       }
     }
+    const publish = screenshot
+      ? await stageScreenshot({ ...authority, signal }, storage, screenshot, db)
+      : undefined;
     committing = true;
     const latest = await finishDEntryBrowserAction(
       op,
       leaseToken,
       observation,
       db,
-      screenshot
-        ? screenshotPublisher({ ...authority, signal }, storage, screenshot)
-        : undefined,
+      publish,
     );
     await stopRenewal();
     stopRenewal = undefined;

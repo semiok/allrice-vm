@@ -359,6 +359,11 @@
   }
 
   .workbenchShell
+    :global(header[data-window-drag] > [data-conversation-header-leading]) {
+    align-self: start;
+  }
+
+  .workbenchShell
     :global(header[data-window-drag] [data-conversation-header-corner]) {
     margin-inline-end: 0;
   }
