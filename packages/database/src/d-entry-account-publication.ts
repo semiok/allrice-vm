@@ -838,8 +838,8 @@ export async function authorizeDEntryAccountPreviewTransaction(
 
 type AccountPublicationSourceScope = Pick<
   DEntryAccountPublication,
-  'organizationId' | 'workspaceId' | 'personId' | 'sources' | 'owner'
->;
+  'organizationId' | 'workspaceId' | 'personId' | 'owner'
+> & { sources: readonly DEntryAccountPublicationSource[] };
 
 export async function lockDEntryAccountPublicationSources(
   tx: TransactionSql,
