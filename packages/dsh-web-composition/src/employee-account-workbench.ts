@@ -94,7 +94,10 @@ import {
   type EmployeeSessionMuxBudget,
 } from './employee-session-keepalive';
 import { bindEmployeeSessionDisplay } from './employee-session-display';
-import { sessionHistoryDenied } from './employee-sidebar-history';
+import {
+  sessionHistoryDenied,
+  waitForSidebarRead,
+} from './employee-sidebar-history';
 import {
   beginAccountViewTiming,
   markAccountRootTiming,
@@ -403,6 +406,29 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     allriceEmployeeAccountSelection: EmployeeAccountSelection;
     allriceWorkbenchQueries?: EmployeeWorkbenchQueryHub;
+  }
+}
+
+async function waitForStartupHistory(
+  binding: SessionBinding,
+  signal: AbortSignal,
+) {
+  const ready = Promise.withResolvers<SessionBinding>();
+  const update = () => {
+    const state = binding.session.getSnapshot();
+    if (
+      state.removed ||
+      state.openState === 'open' ||
+      state.openState === 'error'
+    )
+      ready.resolve(binding);
+  };
+  const off = binding.session.subscribe(update);
+  try {
+    update();
+    return await waitForSidebarRead(ready.promise, signal);
+  } finally {
+    off();
   }
 }
 
@@ -2986,26 +3012,41 @@ export function bindEmployeeAccountWorkbench(
             };
             let reason: unknown;
             try {
-              const startupState =
+              const startupBinding =
                 attempt === 0 && currentStartup(root)
-                  ? native.sessions.binding(id)?.session.getSnapshot()
+                  ? native.sessions.binding(id)
                   : undefined;
+              const startupState = startupBinding?.session.getSnapshot();
               if (startupState?.openState === 'error' && startupState.openError)
                 throw startupState.openError;
               markAccountRootTiming(root.signal, 'retainStart');
-              reference = native.sessions.retain(id, {
-                source: 'allriceAccountOpening',
-                signal: preparing,
-              });
-              scope.addEventListener('abort', release, { once: true });
-              scope.throwIfAborted();
-              // Guide readiness is independent of native history.
-              if (attempt === 0 && preparingNew)
-                void guideCatalog?.prepare(root, scope)?.catch(() => {});
-              const [binding] = await Promise.all([
-                reference.ready,
-                preparingNew ? port.blankCreationIntent?.(root) : undefined,
-              ]);
+              let binding: SessionBinding;
+              if (
+                startupBinding &&
+                (native.sessions.retainInfo(id).getSnapshot().retainedBy
+                  .mainView ?? 0) > 0
+              ) {
+                // Stock retain publishes the catalog before calling open.
+                // Let that reference own the first read and share its result.
+                binding = await waitForStartupHistory(
+                  startupBinding,
+                  preparing,
+                );
+              } else {
+                reference = native.sessions.retain(id, {
+                  source: 'allriceAccountOpening',
+                  signal: preparing,
+                });
+                scope.addEventListener('abort', release, { once: true });
+                scope.throwIfAborted();
+                // Guide readiness is independent of native history.
+                if (attempt === 0 && preparingNew)
+                  void guideCatalog?.prepare(root, scope)?.catch(() => {});
+                [binding] = await Promise.all([
+                  reference.ready,
+                  preparingNew ? port.blankCreationIntent?.(root) : undefined,
+                ]);
+              }
               preparing.throwIfAborted();
               const state = binding.session.getSnapshot();
               if (state.removed)

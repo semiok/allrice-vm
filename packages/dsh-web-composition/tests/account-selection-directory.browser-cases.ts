@@ -376,6 +376,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const guideReads: string[] = [];
       let recovering = false;
       let historyOpened = false;
+      let historyFailureReleased = false;
       let deliverLateHistory: (() => void) | undefined;
       const catalogRequested = Promise.withResolvers<void>();
       const catalogRelease = Promise.withResolvers<void>();
@@ -413,8 +414,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 historyOpens.push(streamId);
                 historyRequested.resolve();
                 if (
-                  failure.startsWith('gateway/') ||
-                  failure === 'session/not-found'
+                  !historyFailureReleased &&
+                  (failure.startsWith('gateway/') ||
+                    failure === 'session/not-found')
                 ) {
                   missingDelivered = failure === 'session/not-found';
                   socket.send(
@@ -875,6 +877,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           historyCancels,
           lateHistory: () => deliverLateHistory,
           historyRequested: historyRequested.promise,
+          releaseHistoryFailure: () => {
+            historyFailureReleased = true;
+          },
           catalogRequested: catalogRequested.promise,
           releaseCatalog: () => catalogRelease.resolve(),
           recheckRequested: recheckRequested.promise,
@@ -931,6 +936,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           historyCancels,
           lateHistory,
           historyRequested,
+          releaseHistoryFailure,
         } = await open(undefined, result === 'denied', false, {
           startupFailure: failure,
         });
@@ -1035,14 +1041,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               historyOpens.slice(0, failure === 'timeout' ? 2 : 1),
             );
           if (result !== 'denied') expect(calls).toEqual([]);
-          if (failure === 'timeout') {
+          if (failure === 'timeout' || failure === 'gateway/internal') {
+            releaseHistoryFailure();
             await page
               .getByRole('button', { name: '重试', exact: true })
               .click();
             await editor.waitFor();
             await page.getByText('上次已打开的会话', { exact: true }).waitFor();
-            expect(historyOpens).toHaveLength(3);
-            expect(new Set(historyOpens).size).toBe(3);
+            expect(historyOpens).toHaveLength(attempts + 1);
+            expect(new Set(historyOpens).size).toBe(attempts + 1);
           }
         } finally {
           await page.close();
