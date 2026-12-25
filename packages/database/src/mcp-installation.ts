@@ -4,10 +4,18 @@ import {
   installationAllows,
 } from '@allrice/contracts/deployment';
 
+export function mcpDeploymentEnabled() {
+  return (
+    (deploymentProfile() === 'dev' &&
+      process.env.ALLRICE_CLOUD_MCP_ENABLED === undefined) ||
+    runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED')
+  );
+}
+
 export function mcpDeploymentConfigured() {
   return (
-    deploymentProfile() === 'dev' ||
-    (runtimeFeatureEnabled('ALLRICE_CLOUD_MCP_ENABLED') &&
+    mcpDeploymentEnabled() &&
+    (deploymentProfile() === 'dev' ||
       /^[a-f0-9]{64}$/i.test(process.env.ALLRICE_MCP_CREDENTIAL_KEY ?? ''))
   );
 }

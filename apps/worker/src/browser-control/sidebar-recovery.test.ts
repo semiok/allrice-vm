@@ -32,7 +32,7 @@ vi.mock('@allrice/database', () => ({
   ),
 }));
 
-it('recovers an exited browser process group after the healthy Worker releases ownership', async () => {
+it('recovers an exited browser process group even after sidebar admission is withdrawn', async () => {
   const root = await mkdtemp(join(tmpdir(), 'sidebar-stop-proof-'));
   vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
   vi.stubEnv('ALLRICE_EXECUTION_ROOT', root);
@@ -63,6 +63,9 @@ it('recovers an exited browser process group after the healthy Worker releases o
     expect(recordRecoveredDEntryBrowserStops).toHaveBeenLastCalledWith([]);
     child.kill();
     await stopped;
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', '');
+    vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '0');
 
     await recoverSidebarBrowserStops((id) => id === workspaceId);
     expect(recordRecoveredDEntryBrowserStops).toHaveBeenLastCalledWith([]);
@@ -74,6 +77,23 @@ it('recovers an exited browser process group after the healthy Worker releases o
   } finally {
     if (child.exitCode === null && child.signalCode === null) child.kill();
     await stopped.catch(() => {});
+    vi.unstubAllEnvs();
+    await rm(root, { recursive: true, force: true });
+  }
+});
+
+it('does not query the ledger when the deployment has no stop-proof directory', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'sidebar-no-stop-proof-'));
+  vi.stubEnv('ALLRICE_EXECUTION_ROOT', root);
+  const readMissing = vi.mocked(readMissingSidebarBrowserStopWorkspaces);
+  const recover = vi.mocked(recordRecoveredDEntryBrowserStops);
+  const readCalls = readMissing.mock.calls.length;
+  const recoverCalls = recover.mock.calls.length;
+  try {
+    await recoverSidebarBrowserStops(() => false);
+    expect(readMissing).toHaveBeenCalledTimes(readCalls);
+    expect(recover).toHaveBeenCalledTimes(recoverCalls);
+  } finally {
     vi.unstubAllEnvs();
     await rm(root, { recursive: true, force: true });
   }

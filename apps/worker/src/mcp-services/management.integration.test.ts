@@ -275,6 +275,55 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
       );
     }
 
+    it.each([
+      { profile: 'onprem', flag: '1', apiKey: undefined },
+      { profile: 'dev', flag: '0', apiKey: config.hosted.apiKey },
+    ])(
+      'blocks OAuth before provider I/O with installation profile $profile',
+      async ({ profile, flag, apiKey }) => {
+        vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', profile);
+        vi.stubEnv(
+          'ALLRICE_INSTALLATION_CAPABILITIES',
+          'cloudMcp,composio,github',
+        );
+        vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', flag);
+        vi.stubEnv('ALLRICE_COMPOSIO_API_KEY', apiKey);
+        vi.stubEnv(
+          'ALLRICE_COMPOSIO_ENTITY_SECRET',
+          config.hosted.entitySecret,
+        );
+        vi.stubEnv(
+          'ALLRICE_COMPOSIO_AUTH_CONFIG_GITHUB',
+          config.hosted.apps.github,
+        );
+        vi.stubEnv('ALLRICE_FEISHU_APP_ID', config.feishu.appId);
+        vi.stubEnv('ALLRICE_FEISHU_APP_SECRET', config.feishu.secret);
+        vi.stubEnv('ALLRICE_MCP_CREDENTIALS_KEY', key);
+        const before = mock.calls.length;
+        try {
+          const offline = createMcpServicesOAuth({
+            sql: db,
+            fetchProvider: mock.fetchProvider,
+          });
+          expect(await offline.feishuBinding(user)).toBeNull();
+          for (const app of ['github', 'feishu'] as const) {
+            await expect(
+              offline.connect(user, app, origin, signal()),
+            ).rejects.toMatchObject({
+              code: 'MCP_PROVIDER_NOT_CONFIGURED',
+            });
+          }
+          expect(mock.calls).toHaveLength(before);
+          expect(
+            await db`select app_key from allrice_user_mcp_oauth_attempts
+            where workspace_id=${user.workspaceId} and person_id=${user.actor.id}`,
+          ).toEqual([]);
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      },
+    );
+
     it('hides Feishu for unconfigured companies and never falls back through a disabled or unreadable row', async () => {
       expect(
         (await directory(user)).services.map(({ appKey }) => appKey),

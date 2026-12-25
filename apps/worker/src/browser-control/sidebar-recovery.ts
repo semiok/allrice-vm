@@ -15,7 +15,7 @@ import {
 import { resolve, join } from 'node:path';
 import { promisify } from 'node:util';
 import { z } from 'zod';
-import { sidebarBrowserEnabled, UuidSchema } from '@allrice/contracts';
+import { UuidSchema } from '@allrice/contracts';
 import {
   readMissingSidebarBrowserStopWorkspaces,
   recordRecoveredDEntryBrowserStops,
@@ -235,17 +235,14 @@ async function readStopProofBatch(root: string) {
   }
 }
 
-/** A lost DB receipt can be recovered from a proven exited process group on
- * the same node. A PID namespace change or absent launch proof stays charged. */
+/** Finish old stop receipts even after admission is disabled. A PID
+ * namespace change or absent launch proof stays charged. */
 export async function recoverSidebarBrowserStops(
   isOwned: (id: string) => boolean,
 ) {
-  if (!sidebarBrowserEnabled()) {
-    await closeStopProofScan();
-    return;
-  }
   const root = proofDirectory();
   const selected = await readStopProofBatch(root);
+  if (!selected.length) return;
   const now = Date.now();
   const candidates: {
     id: string;

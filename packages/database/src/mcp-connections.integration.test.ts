@@ -155,6 +155,9 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
         secretConfigured: true,
         ready: false,
       });
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'dev');
+      expect(await githubMcpOAuthReady(db)).toBe(false);
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'cloud');
       vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
       for (const capabilities of ['github', 'cloudMcp']) {
         vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', capabilities);

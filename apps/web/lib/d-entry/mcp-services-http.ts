@@ -17,6 +17,7 @@ import {
   acknowledgeMcpRuntimeReceipt,
   readMcpRuntimeReceipt,
   McpServiceError,
+  configuredMcpServiceApps,
   mcpServiceProblem,
   mcpServiceScope,
   projectMcpServiceDirectory,
@@ -217,18 +218,28 @@ function publishResource(
 export function getMcpServices(request: Request) {
   return publishResource(request, async (publish) => {
     const context = await authority(request);
-    const directory = await withQueuedDatabaseRead(request.signal, () =>
-      readMcpServiceDirectory(context),
-    );
-    const binding = directory.probeFeishu
+    const available = configuredMcpServiceApps();
+    if (!available.size) {
+      await publish(context, async () => ({ services: [] }));
+      return;
+    }
+    const directory = available.has('feishu')
+      ? await withQueuedDatabaseRead(request.signal, () =>
+          readMcpServiceDirectory(context),
+        )
+      : null;
+    const binding = directory?.probeFeishu
       ? await feishuBinding(request, context)
       : null;
-    await publish(context, async (tx) =>
-      projectMcpServiceDirectory(
+    await publish(context, async (tx) => {
+      const { services } = projectMcpServiceDirectory(
         await readMcpServiceDirectoryForPublication(context, tx),
         binding,
-      ),
-    );
+      );
+      return {
+        services: services.filter(({ appKey }) => available.has(appKey)),
+      };
+    });
   });
 }
 
@@ -245,6 +256,8 @@ async function employeeMatrix(
       : null;
     return publishResource(request, async (publish) => {
       const context = await authority(request);
+      if (!configuredMcpServiceApps().has(app))
+        throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
       const binding =
         app === 'feishu' ? await feishuBinding(request, context) : null;
       if (app === 'feishu' && !binding)
@@ -271,6 +284,8 @@ export async function connectMcpService(request: Request, route: AppRoute) {
     McpServiceConnectRequestSchema.parse(await bodyJson(request, true));
     return publishResource(request, async (publish) => {
       const context = await authority(request);
+      if (!configuredMcpServiceApps().has(appKey))
+        throw new McpServiceError('MCP_PROVIDER_NOT_CONFIGURED');
       const { attemptStateHash, ...result } = await requestMcpServicesWorker(
         request,
         context,
