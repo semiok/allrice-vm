@@ -738,9 +738,13 @@ export async function setupNativeWebFixture(
                  const { id, grantEpoch } = body.args;
                  const signal = request.signal;
                  if (body.command === 'read-thread-trajectory') {
-                   const { readThreadTrajectoryCommand } = await import(${JSON.stringify(accountModuleUrl('account-capabilities/thread-diagnostics/journal.js'))});
-                   const { expandAssistantStream, chunkHasVisibleText } = await import(${JSON.stringify(pathToFileURL(createRequire(cliPath).resolve('@deepseek-ai/dsh-llm')).href)});
-                   return Response.json({ value: await readThreadTrajectoryCommand(ctx.sessionPersistence, body.args, signal, { expand: expandAssistantStream, visible: chunkHasVisibleText }) });
+                   try {
+                     const { readThreadTrajectoryCommand } = await import(${JSON.stringify(accountModuleUrl('account-capabilities/thread-diagnostics/journal.js'))});
+                     const { expandAssistantStream, chunkHasVisibleText } = await import(${JSON.stringify(pathToFileURL(createRequire(cliPath).resolve('@deepseek-ai/dsh-llm')).href)});
+                     return Response.json({ value: await readThreadTrajectoryCommand(ctx.sessionPersistence, body.args, signal, { expand: expandAssistantStream, visible: chunkHasVisibleText }) });
+                   } catch (error) {
+                     return Response.json({ fixtureFailure: String(error).slice(0, 256) });
+                   }
                  }
                  if (body.command === 'read-ant-collab')
                    return Response.json({ value: await readAccountAntCollabStatus(
