@@ -20,6 +20,10 @@
       "types": "./dist/d-entry-model-disclosure-wire.d.ts",
       "default": "./dist/d-entry-model-disclosure-wire.js"
     },
+    "./mcp-services": {
+      "types": "./dist/mcp-services.d.ts",
+      "default": "./dist/mcp-services.js"
+    },
     "./team-task-plugin": {
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"

@@ -98,6 +98,9 @@ describe('official generator inputs and same-release artifact closure', () => {
               'packages/contracts/src/employee-application-plugin.ts',
             ),
           ],
+          '@allrice/contracts/mcp-services': [
+            join(scratch, 'packages/contracts/src/mcp-services.ts'),
+          ],
           '@allrice/d-entry-principal/types': [
             join(scratch, 'packages/d-entry-principal/src/types.ts'),
           ],

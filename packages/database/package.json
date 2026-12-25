@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./mcp-services": {
+      "types": "./dist/mcp-services/index.d.ts",
+      "default": "./dist/mcp-services/index.js"
+    },
     "./team-task-plugin": {
       "types": "./dist/team-task-plugin.d.ts",
       "default": "./dist/team-task-plugin.js"

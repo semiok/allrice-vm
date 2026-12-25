@@ -1,3 +1,4 @@
+import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
 import { portalEntries } from './server/portal-hosts.mjs';
 import {
@@ -712,7 +713,9 @@ export async function startAllRiceWeb({
   server.on('request', (req, res) => {
     const run = () =>
       handleLoginLanding(req, res, () =>
-        handleDEntryBrowserHttp(req, res, () => handle(req, res)),
+        handleMcpServicesHttpPublication(req, res, () =>
+          handleDEntryBrowserHttp(req, res, () => handle(req, res)),
+        ),
       );
     void (transportServer ? observePreviewHttp(req, res, run) : run()).catch(
       () => {

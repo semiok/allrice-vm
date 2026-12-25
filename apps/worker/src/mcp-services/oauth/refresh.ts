@@ -1,0 +1,109 @@
+import { addAbortListener } from 'node:events';
+import type { RequestContext } from '@allrice/contracts';
+import {
+  claimMcpFeishuRefresh,
+  expireMcpFeishuCredentials,
+  mcpDatabase,
+  McpServiceError,
+  mcpServiceScope,
+  readMcpConnection,
+  settleMcpFeishuRefresh,
+} from '@allrice/database/mcp-services';
+import {
+  decryptFeishuCredentials,
+  encryptFeishuCredentials,
+} from '../credentials.js';
+import type { OrganizationFeishuApp } from '../organization-feishu.js';
+import type { createFeishuOAuth } from './feishu.js';
+
+export async function refreshFeishuCredentials(
+  context: RequestContext,
+  binding: OrganizationFeishuApp,
+  provider: ReturnType<typeof createFeishuOAuth>,
+  signal: AbortSignal,
+  lifetime: AbortSignal,
+  sql = mcpDatabase(),
+) {
+  signal.throwIfAborted();
+  const scope = { ...mcpServiceScope(context), appKey: 'feishu' as const };
+  const row = await readMcpConnection(sql, scope);
+  if (
+    !row ||
+    row.status !== 'active' ||
+    !row.encrypted_credentials ||
+    row.oauth_app_id !== binding.appId ||
+    row.oauth_app_revision !== binding.revision
+  )
+    throw new McpServiceError('MCP_REAUTHORIZATION_REQUIRED');
+
+  const version = {
+    generation: row.connection_generation,
+    credentialRevision: row.credential_revision,
+    binding,
+  };
+  const read = decryptFeishuCredentials(
+    row.encrypted_credentials,
+    binding.key,
+    scope,
+    version,
+  );
+  const now = Date.now();
+  signal.throwIfAborted();
+  if (read.accessExpiresAt > now + 5_000 && !row.refresh_unconfirmed)
+    return read;
+  if (read.refreshExpiresAt <= now && !row.refresh_unconfirmed) {
+    await expireMcpFeishuCredentials(context, version, sql);
+    throw new McpServiceError('MCP_REAUTHORIZATION_REQUIRED');
+  }
+  signal.throwIfAborted();
+  const lease = await claimMcpFeishuRefresh(context, version, sql);
+
+  // Once claimed, the rotating token is owned by the Worker. Caller
+  // cancellation stops delivery, while the Worker still persists the result.
+  const settlement = (async () => {
+    let next;
+    try {
+      next = await provider.refresh(
+        binding,
+        read.refreshToken,
+        AbortSignal.any([lifetime, AbortSignal.timeout(15_000)]),
+      );
+    } catch {
+      // The durable lease remains fenced if the failure cannot be settled.
+      await settleMcpFeishuRefresh(context, lease, null, sql);
+      throw new McpServiceError('MCP_REAUTHORIZATION_REQUIRED');
+    }
+    const nextRevision = version.credentialRevision + 1;
+    const envelope = encryptFeishuCredentials(next, binding.key, scope, {
+      ...version,
+      credentialRevision: nextRevision,
+    });
+    try {
+      await settleMcpFeishuRefresh(context, lease, envelope, sql);
+    } catch (error) {
+      // The exact ciphertext witnesses a commit whose acknowledgement was lost.
+      const current = await readMcpConnection(sql, scope);
+      if (
+        current?.status !== 'active' ||
+        current.connection_generation !== version.generation ||
+        current.credential_revision !== nextRevision ||
+        current.oauth_app_id !== binding.appId ||
+        current.oauth_app_revision !== binding.revision ||
+        current.refresh_unconfirmed ||
+        current.encrypted_credentials?.iv !== envelope.iv
+      )
+        throw error;
+    }
+    return next;
+  })();
+
+  let listener!: ReturnType<typeof addAbortListener>;
+  const stopped = new Promise<never>((_resolve, reject) => {
+    listener = addAbortListener(signal, () => reject(signal.reason));
+  });
+  try {
+    return await Promise.race([settlement, stopped]);
+  } finally {
+    listener[Symbol.dispose]();
+  }
+}
