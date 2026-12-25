@@ -2,7 +2,7 @@ import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
 import { Context } from '@deepseek-ai/cordis';
-import { SessionId } from '@deepseek-ai/dsh-session';
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session';
 import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { afterEach, expect, it } from 'vitest';
@@ -90,7 +90,10 @@ it(
         'sessionPersistence',
       ) as SessionPersistence;
       const writer = await persistence.create({
-        ...JSON.parse(header!),
+        version: SESSION_FORMAT_VERSION,
+        createdAt: JSON.parse(header!).createdAt,
+        isSeeded: false,
+        delegationDepth: 0,
         cwd,
         id: SessionId(nativeSessionId),
       });
