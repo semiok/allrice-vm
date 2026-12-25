@@ -1,3 +1,5 @@
+import type * as ChildProcess from 'node:child_process';
+import type * as PersonVm from '@allrice/person-vm';
 import { createServer, type AddressInfo, type Server } from 'node:net';
 import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -13,11 +15,11 @@ const census = vi.hoisted(() => ({
   linux: vi.fn(),
 }));
 vi.mock('@allrice/person-vm', async (original) => ({
-  ...(await original<typeof import('@allrice/person-vm')>()),
+  ...(await original<typeof PersonVm>()),
   readLinuxProcesses: census.linux,
 }));
 vi.mock('node:child_process', async (original) => {
-  const actual = await original<typeof import('node:child_process')>();
+  const actual = await original<typeof ChildProcess>();
   const { promisify } = await import('node:util');
   const execute = promisify(actual.execFile);
   return {

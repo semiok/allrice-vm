@@ -33,19 +33,18 @@ export default class McpModelRuntime extends LlmRuntime {
   }
 
   registerAdapter(providers, adapter) {
-    const runtime = this;
     return super.registerAdapter(
       providers,
       new Proxy(adapter, {
-        get(target, key) {
+        get: (target, key) => {
           if (key === 'prepareCall') {
             return async (...args) => {
               const prepared = await target.prepareCall(...args);
               return {
                 ...prepared,
                 stream: (request) =>
-                  runtime.mcpModelAuthorization
-                    ? runtime.projectMcpRequest(request, prepared)
+                  this.mcpModelAuthorization
+                    ? this.projectMcpRequest(request, prepared)
                     : prepared.stream(request),
               };
             };
@@ -150,8 +149,8 @@ export default class McpModelRuntime extends LlmRuntime {
       yield* withMcpModelSendFence(open, async () => {
         const fresh = await readAuthority();
         const { validUntil, ...freshDisclosure } = fresh;
-        const { validUntil: _initialDeadline, ...initialDisclosure } =
-          authority;
+        const initialDisclosure = { ...authority };
+        delete initialDisclosure.validUntil;
         if (!isDeepStrictEqual(initialDisclosure, freshDisclosure))
           throw Error('MCP_MODEL_AUTHORITY_CHANGED');
         record();
