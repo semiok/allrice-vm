@@ -1593,7 +1593,7 @@ suite('4.1 single-document workbench entry', () => {
           });
         }
         return route.fulfill({
-          contentType: 'text/html',
+          contentType: 'text/html; charset=utf-8',
           body: posted.length
             ? '<h1>已创建员工</h1>'
             : '<!doctype html><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
