@@ -865,8 +865,9 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
     },
   ) {
     const { journalPath, assertStopped, signal } = input;
+    const filename = journalPath.at(-1);
     if (
-      !journalPath.length ||
+      !filename ||
       journalPath.length > 8 ||
       journalPath.some(
         (name) =>
@@ -874,7 +875,7 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
           name === '..' ||
           !/^[A-Za-z0-9_.%+@~-]{1,255}$/.test(name),
       ) ||
-      !journalPath.at(-1)!.endsWith('.jsonl')
+      !(filename.endsWith('.jsonl') || filename.endsWith('.jsonl.zstd'))
     )
       throw new PersonVmError('PROVIDER_FAILED');
     await assertStopped();
