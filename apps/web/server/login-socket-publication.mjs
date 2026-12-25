@@ -6,8 +6,14 @@ import {
   readAccountDisabledLogin,
 } from '@allrice/database';
 
-/** Hand off one prepared frame before releasing the login witness. Socket
- * completion/backpressure belongs to the consumer of the returned promise. */
+/**
+ * Hand off one prepared frame before releasing the login witness. The caller
+ * owns socket completion and backpressure.
+ * @param {Parameters<typeof publishDEntryScopedLoginOutput>[0] | { loginSessionId: string, personId: string, workspaceId?: never }} login
+ * @param {AbortSignal} signal
+ * @param {() => Promise<void>} send
+ * @returns {Promise<void>}
+ */
 export async function sendCurrentLoginFrame(login, signal, send) {
   let written;
   const write = () => {
