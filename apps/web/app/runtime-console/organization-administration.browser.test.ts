@@ -74,7 +74,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     origin: string,
     adminToken: string;
   const failures: string[] = [];
-  const writeReplies = new Map<
+  const fixtureReplies = new Map<
     string,
     (response: Response) => Promise<Response>
   >();
@@ -232,8 +232,9 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
                                     parts[7],
                                     action,
                                   );
-          const outgoing = await (writeReplies.get(url.pathname)?.(response) ??
-            response);
+          const outgoing = await (fixtureReplies.get(url.pathname)?.(
+            response,
+          ) ?? response);
           res.writeHead(outgoing.status, Object.fromEntries(outgoing.headers));
           res.end(Buffer.from(await outgoing.arrayBuffer()));
           return;
@@ -527,6 +528,8 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
       });
       const employee = await login({ username, password: `${username}@123` });
       const scope = `/api/v1/admin/organizations/${company.organizationId}`;
+      const peoplePath = `${scope}/people`;
+      const departmentPath = `${scope}/departments`;
       const passwordPath = `${scope}/people/${employee.user.id}/password`;
       const context = await browser.newContext();
       await context.addCookies([
@@ -540,26 +543,22 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
       const panel = page.getByRole('region', { name: '公司员工' });
       const row = panel.getByRole('row').filter({ hasText: username });
       const appsTab = page.getByRole('tab', { name: '应用与电脑' });
+      const step = { timeout: 4_000 };
       let writes = 0;
       try {
         await page.goto(origin);
         await page.getByLabel('管理公司').selectOption(company.organizationId);
-        await row.waitFor();
-        await page.route(
-          (url) => url.pathname === scope + '/people',
-          async (route) => {
-            peopleRead.resolve();
-            await denyPeople.promise;
-            await route.fulfill({
-              status: 401,
-              json: {
-                error: { code: 'AUTHENTICATION_REQUIRED' },
-              },
-            });
-          },
-          { times: 1 },
-        );
-        writeReplies.set(passwordPath, async (response) => {
+        await row.waitFor(step);
+        fixtureReplies.set(peoplePath, async (response) => {
+          expect(response.ok).toBe(true);
+          peopleRead.resolve();
+          await denyPeople.promise;
+          return Response.json(
+            { error: { code: 'AUTHENTICATION_REQUIRED' } },
+            { status: 401 },
+          );
+        });
+        fixtureReplies.set(passwordPath, async (response) => {
           expect(response.ok).toBe(true);
           writes++;
           resetCommitted.resolve();
@@ -574,26 +573,20 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
           );
         });
         if (order === 'read-first') {
-          await page.route(
-            '**' + scope + '/departments',
-            (route) =>
-              route.fulfill({
-                status: 503,
-                json: { code: 'DEPENDENCY_UNAVAILABLE' },
-              }),
-            { times: 1 },
+          fixtureReplies.set(departmentPath, async () =>
+            Response.json({ code: 'DEPENDENCY_UNAVAILABLE' }, { status: 503 }),
           );
-          await panel.getByRole('button', { name: '刷新员工' }).click();
+          await panel.getByRole('button', { name: '刷新员工' }).click(step);
           await peopleRead.promise;
           await panel
             .getByRole('alert')
             .filter({ hasText: '暂时无法读取员工列表' })
-            .waitFor();
+            .waitFor(step);
         }
-        await row.locator('summary').click();
+        await row.locator('summary').click(step);
         await row
           .getByRole('button', { name: '重置密码', exact: true })
-          .click();
+          .click(step);
         await resetCommitted.promise;
         expect(await authenticateSession(employee.session.token)).toBeNull();
         if (order === 'write-first') {
@@ -601,13 +594,13 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
           await panel
             .getByRole('status')
             .filter({ hasText: '并发改密员工 的密码已重置' })
-            .waitFor();
+            .waitFor(step);
         }
         denyPeople.resolve();
         await panel
           .getByRole('alert')
           .filter({ hasText: '登录已过期' })
-          .waitFor();
+          .waitFor(step);
         expect(await row.count()).toBe(0);
         if (order === 'read-first') {
           expect(await appsTab.isDisabled()).toBe(true);
@@ -615,25 +608,28 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
           await panel
             .getByRole('status')
             .filter({ hasText: '正在核对员工变更结果' })
-            .waitFor();
+            .waitFor(step);
         }
         deliverReceipt.resolve();
         await panel
           .getByRole('status')
           .filter({ hasText: '员工密码已重置，旧登录已退出。请刷新页面。' })
-          .waitFor();
+          .waitFor(step);
         expect(
           await panel.getByText('并发改密员工', { exact: false }).count(),
         ).toBe(0);
         expect(writes).toBe(1);
         await expect.poll(() => appsTab.isDisabled()).toBe(false);
       } finally {
-        writeReplies.delete(passwordPath);
+        fixtureReplies.delete(peoplePath);
+        fixtureReplies.delete(departmentPath);
+        fixtureReplies.delete(passwordPath);
         denyPeople.resolve();
         deliverReceipt.resolve();
         await context.close();
       }
     },
+    15_000,
   );
 
   it.each([1440, 390])(
