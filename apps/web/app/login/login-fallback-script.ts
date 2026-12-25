@@ -53,6 +53,7 @@ interface SerializedFallbackConfig {
 
 // Compact zero-dependency runtime (~2.1 KB brotli / ~2.6 KB gzip) with 1:1
 // parity against `loginDestination`, `safeNavigationQuery`, and `loginFailure`.
+// The shared copy table includes the frozen-account failure for hydration handoff.
 const FALLBACK_RUNTIME_SOURCE = [
   '(c=>{',
   'let d=document,w=window,l=location,U=URL,f=d.querySelector("form[data-allrice-login-form]");',
@@ -78,7 +79,6 @@ const FALLBACK_RUNTIME_SOURCE = [
   'nf=r=>{for(let fn of[...ls])fn(r)},',
   'ff=t=>{pn=0;if(hy){et=t;nf({ok:false,error:t});return}se(t);sy()},',
   'op=()=>{if(!pi)return;sp=!sp;pi.type=sp?"text":"password";A(pt,"aria-label",C[sp?6:7]);A(pt,"aria-pressed",sp?"true":"false");H(ps,!sp)},',
-  'rl=()=>l.reload(),',
   // Remove only the revoked login's session data and committed attachments.
   'J=(s,k)=>{try{return JSON.parse(s.getItem(k))}catch{}},cl=async r=>{let [k,v,c,g,b,a]=Y,p=k+":"+r+":",old,own=x=>x?.loginSessionId?.toLowerCase()===r;',
   'let s;try{s=w.sessionStorage}catch{}let x=J(s,v);if(own(x)&&id.test(x.id))old=v+":"+x.id;',
@@ -97,7 +97,7 @@ const FALLBACK_RUNTIME_SOURCE = [
   'if(!id.test(j?.sessionId))return ff(un);dst=new U(dst,l.origin);dst.searchParams.set(Y[9],j.sessionId);pn=2;l.assign(dst.href);nf({ok:true})}catch{ff(un)}},',
   'hn=()=>!!d.querySelector(\'script[src*="/_next/static/"],link[href*="/_next/static/"]\'),',
   'ic=r=>{if(!r)return 0;try{let u=new U(r,l.href);return u.origin===l.origin&&(u.pathname.startsWith(N)||(!hn()&&u.pathname!==l.pathname))}catch{return 0}},',
-  'ac=m=>{if(hy||md==="degraded"||md===m)return;let first=!md;md=m;clearTimeout(tm);A(f,B,m);if(first){sy();L(f,"submit",os);L(pt,"click",op);L(rb,"click",rl)}if(st&&ms){A(st,"data-state",m);ms.textContent=C[m==="degraded"?8:9];st.hidden=false}},',
+  'ac=m=>{if(hy||md==="degraded"||md===m)return;let first=!md;md=m;clearTimeout(tm);A(f,B,m);if(first){sy();L(f,"submit",os);L(pt,"click",op);L(rb,"click",()=>l.reload())}if(st&&ms){A(st,"data-state",m);ms.textContent=C[m==="degraded"?8:9];st.hidden=false}},',
   'oe=ev=>{let t=ev?.target,u=t?.tagName==="SCRIPT"?t.src:t?.tagName==="LINK"&&t.as==="script"?t.href:ev?.filename;if(!hy&&(ic(u)||ev?.error?.name===K))ac("degraded")},',
   'oj=ev=>{if(!hy&&ev?.reason?.name===K)ac("degraded")},',
   'sub=fn=>{ls.push(fn);return()=>{let i=ls.indexOf(fn);if(i>=0)ls.splice(i,1)}},',

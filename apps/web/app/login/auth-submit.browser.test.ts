@@ -6,7 +6,11 @@ import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import type { Browser } from '../../../worker/node_modules/playwright-core/index.js';
 import { buildLoginFallbackScript } from './login-fallback-script';
-import { loginLandingSessionParam } from '@allrice/contracts';
+import {
+  accountEntrySessionHeader,
+  loginLandingSessionParam,
+  sessionRevocationReasonHeader,
+} from '@allrice/contracts';
 import { handleLoginLanding } from '../../server.mjs';
 import { loginLandingScript } from '../../lib/portal/login-landing';
 import { LoginForm } from './login-form';
@@ -18,6 +22,7 @@ const suite =
     : describe.skip;
 const password = 'synthetic-test-password';
 const fixtureSession = 'd4a82dbb-d16d-4f71-98da-f0ff5bdb0ae5';
+const frozenCopy = '你的账号已冻结，请联系管理员';
 const assetLoaders = {
   '.svg': 'dataurl',
   '.woff2': 'dataurl',
@@ -44,7 +49,10 @@ suite('auth submission before and after hydration', () => {
           import { createElement } from 'react';
           import { hydrateRoot } from 'react-dom/client';
           import { LoginForm } from './app/login/login-form';
-          hydrateRoot(document.getElementById('root'), createElement(LoginForm));
+          import { retireAccountDisabledLogin } from './lib/d-entry/auth-revocation-boundary';
+          window.retireAccountDisabledLogin = retireAccountDisabledLogin;
+          const root = document.getElementById('root');
+          if (root) hydrateRoot(root, createElement(LoginForm));
         `,
         resolveDir: resolve('apps/web'),
         loader: 'tsx',
@@ -66,14 +74,53 @@ suite('auth submission before and after hydration', () => {
     server = createServer(async (request, response) => {
       const parsed = new URL(request.url!, 'http://127.0.0.1');
       const path = parsed.pathname;
+      if (path === '/freeze-workbench') {
+        response.writeHead(200, { 'content-type': 'text/html' });
+        response.end('<script src="/app.js" defer></script><p>Workbench</p>');
+        return;
+      }
+      if (path === '/api/v1/auth/session') {
+        const frozen = request.headers.cookie?.includes('fixture_login=frozen');
+        response.writeHead(frozen ? 403 : 200, {
+          'content-type': 'application/json',
+          ...(frozen && {
+            [accountEntrySessionHeader]: fixtureSession,
+            [sessionRevocationReasonHeader]: 'ACCOUNT_DISABLED',
+          }),
+        });
+        response.end(
+          JSON.stringify(
+            frozen
+              ? {
+                  error: { code: 'ACCOUNT_DISABLED' },
+                }
+              : {
+                  context: {
+                    sessionId: 'f9c22211-29c6-4734-9b59-ce98b507490d',
+                  },
+                },
+          ),
+        );
+        return;
+      }
       if (request.method === 'POST') {
         let body = '';
         for await (const chunk of request) body += chunk;
         submitted.push({ method: request.method, url: request.url!, body });
-        response.writeHead(200, { 'content-type': 'application/json' });
+        const disabled =
+          path === '/api/v1/auth/login' &&
+          JSON.parse(body).username === 'disabled-fixture';
+        response.writeHead(disabled ? 403 : 200, {
+          'content-type': 'application/json',
+        });
         response.end(
-          JSON.stringify({ homePath: '/', sessionId: fixtureSession }),
+          JSON.stringify(
+            disabled
+              ? { error: { code: 'ACCOUNT_DISABLED' } }
+              : { homePath: '/', sessionId: fixtureSession },
+          ),
         );
+
         return;
       }
       if (path === '/app.js') {
@@ -221,6 +268,111 @@ suite('auth submission before and after hydration', () => {
       }
     },
   );
+
+  it.each([false, true])(
+    'shows one native frozen toast for a login failure (fallback=%s)',
+    async (fallback) => {
+      const context = await browser.newContext();
+      const page = await context.newPage();
+      let hydrate!: () => void;
+      const allowHydration = new Promise<void>((resolve) => {
+        hydrate = resolve;
+      });
+      if (fallback)
+        await page.route('**/app.js', async (route) => {
+          await allowHydration;
+          await route.continue();
+        });
+      try {
+        await page.goto(origin + '/login', { waitUntil: 'commit' });
+        const form = page.locator('form');
+        await form.locator('[name=username]').fill('disabled-fixture');
+        await form.locator('[name=password]').fill(password);
+        await form.getByRole('button', { name: /^登录/ }).click();
+        if (fallback) {
+          await form
+            .getByRole('alert')
+            .filter({ hasText: frozenCopy })
+            .waitFor();
+          hydrate();
+        }
+        const toast = page
+          .getByRole('alert')
+          .filter({ hasText: frozenCopy })
+          .and(page.locator('body > div'));
+        await toast.waitFor();
+        expect(
+          await page.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+        ).toBe(1);
+        expect(new URL(page.url()).pathname).toBe('/login');
+        await page.reload();
+        await form.getByRole('button', { name: /^登录/ }).waitFor();
+        expect(
+          await page.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+        ).toBe(0);
+      } finally {
+        hydrate();
+        await context.close();
+      }
+    },
+  );
+
+  it('coalesces concurrent failures across tabs and ignores a freeze receipt after a cookie switch', async () => {
+    const context = await browser.newContext();
+    try {
+      await context.addCookies([
+        { name: 'fixture_login', value: 'frozen', url: origin },
+      ]);
+      const tabs = await Promise.all([context.newPage(), context.newPage()]);
+      await Promise.all(
+        tabs.map((tab) => tab.goto(origin + '/freeze-workbench')),
+      );
+      type FreezeWindow = Window & {
+        retireAccountDisabledLogin(id: string): Promise<boolean>;
+      };
+      await Promise.all(
+        tabs.map((tab) =>
+          tab.evaluate((id) => {
+            for (let n = 0; n < 10; n++)
+              void (window as FreezeWindow).retireAccountDisabledLogin(id);
+          }, fixtureSession),
+        ),
+      );
+      await Promise.all(tabs.map((tab) => tab.waitForURL(origin + '/login')));
+      await expect
+        .poll(async () =>
+          (
+            await Promise.all(
+              tabs.map((tab) =>
+                tab.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+              ),
+            )
+          ).reduce((a, b) => a + b, 0),
+        )
+        .toBe(1);
+      await Promise.all(tabs.map((tab) => tab.reload()));
+      expect(
+        await Promise.all(
+          tabs.map((tab) =>
+            tab.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+          ),
+        ),
+      ).toEqual([0, 0]);
+      await context.addCookies([
+        { name: 'fixture_login', value: 'replacement', url: origin },
+      ]);
+      await tabs[0]!.goto(origin + '/freeze-workbench');
+      expect(
+        await tabs[0]!.evaluate(
+          (id) => (window as FreezeWindow).retireAccountDisabledLogin(id),
+          fixtureSession,
+        ),
+      ).toBe(false);
+      expect(new URL(tabs[0]!.url()).pathname).toBe('/freeze-workbench');
+    } finally {
+      await context.close();
+    }
+  });
 
   it.each([
     { destination: '/automation', blocked: false, changed: '' },

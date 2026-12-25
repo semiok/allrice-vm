@@ -1,4 +1,10 @@
 import {
+  accountDisabledCode,
+  accountDisabledEvent,
+  accountDisabledSocketCode,
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
+  UuidSchema,
   sidebarBrowserSocketPath,
   sidebarBrowserView,
   sidebarBrowserViewerReplaced,
@@ -70,6 +76,19 @@ export function sidebarBrowserStatus(
       .then(async (response) => {
         if (signal.aborted) return;
         if (!response.ok) {
+          if (
+            response.status === 403 &&
+            response.headers.get(sessionRevocationReasonHeader) ===
+              accountDisabledCode
+          ) {
+            const login = UuidSchema.safeParse(
+              response.headers.get(accountEntrySessionHeader),
+            ).data;
+            if (login)
+              window.dispatchEvent(
+                new CustomEvent(accountDisabledEvent, { detail: login }),
+              );
+          }
           if ([401, 403, 404].includes(response.status))
             publish({ view: null, availability: 'denied' });
           else throw Error();
@@ -266,7 +285,14 @@ export function connectSidebarBrowser(
       ws.close();
     }
   };
-  ws.onclose = ({ code }) => {
+  ws.onclose = ({ code, reason }) => {
+    if (code === accountDisabledSocketCode) {
+      const login = UuidSchema.safeParse(reason).data;
+      if (login)
+        window.dispatchEvent(
+          new CustomEvent(accountDisabledEvent, { detail: login }),
+        );
+    }
     if (disposed) return;
     reset();
     events.disconnected(code === sidebarBrowserViewerReplaced);

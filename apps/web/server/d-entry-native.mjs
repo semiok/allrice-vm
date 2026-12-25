@@ -14,6 +14,7 @@ import {
 } from '@deepseek-ai/dsh-api-gateway/stream-protocol';
 import {
   accountBrowserPresencePing,
+  accountDisabledSocketCode,
   accountDirectorySchema,
   accountFramePrefix,
   accountFrameSchema,
@@ -47,6 +48,7 @@ import {
   accountPublicationPeerHeader,
   accountDirectoryPublicationSources,
   DataAccessError,
+  IdentityError,
   DEntryA2WriteFrozenError,
   DEntryAccountHostLeaseBusy,
   DEntryAccountModelPolicyBusy,
@@ -100,6 +102,8 @@ const accountDownlinkMaxQueuedFrames = 512;
 const accountDownlinkMaxQueuedBytes = 16 * 1024 * 1024;
 
 function accountAccessFailureCloseCode(error) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledSocketCode;
   if (
     !(error instanceof DataAccessError) ||
     error instanceof DEntryA2WriteFrozenError ||
@@ -2146,7 +2150,9 @@ export function createDEntryNativeGateway({
                   noteClose('downlink');
                   noteDownlinkFailure(error, false);
                   const accessClose = accountAccessFailureCloseCode(error);
-                  if (accountCloseCode === 4401 || accessClose === 4401)
+                  if (accessClose === accountDisabledSocketCode)
+                    closeAccountPeer(accountDisabledSocketCode);
+                  else if (accountCloseCode === 4401 || accessClose === 4401)
                     closeAccountPeer(4401);
                   else if (accountCloseCode === 4403 || accessClose === 4403)
                     closeAccountPeer(4403);

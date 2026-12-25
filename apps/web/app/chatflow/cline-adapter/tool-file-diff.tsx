@@ -7,7 +7,7 @@
  * Modified by AllRice: exact bytes/EOF (no added newline), deleted files,
  * bounded input, finite render-recovery with visible fallback, explicit theme,
  * responsive split/unified views and version-aware selection. No editor/approval.
- * See THIRD_PARTY_NOTICES.md and the repository LICENSE.
+ * See THIRD_PARTY_NOTICES.md and LICENSES/Apache-2.0.txt.
  */
 import { StatusNotice } from '../workbench-panel-alert';
 import { parseDiffFromFile } from '@pierre/diffs';

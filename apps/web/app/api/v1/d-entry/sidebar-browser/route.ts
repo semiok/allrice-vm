@@ -16,6 +16,7 @@ import {
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
+import { accountDisabledProblem } from '../../../../../lib/api-problem';
 import { bindRequestContext } from '../../../../../lib/identity/session';
 import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import {
@@ -46,7 +47,10 @@ async function selected(
     employeeInstanceId: params.get('employeeInstanceId'),
     threadId: params.get('threadId'),
   });
-  const context = await bindRequestContext(request)({
+  const context = await bindRequestContext(
+    request,
+    true,
+  )({
     organizationId,
     workspaceId: selection.workspaceId,
   });
@@ -56,6 +60,8 @@ async function selected(
 }
 
 function problem(error: unknown) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledProblem(error.loginSessionId);
   const status =
     error instanceof DataAccessError || error instanceof IdentityError
       ? error.code === 'authentication_required'

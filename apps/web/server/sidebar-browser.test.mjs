@@ -6,7 +6,10 @@ import { createServer } from 'node:http';
 import { URL, URLSearchParams } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sidebarBrowserViewerReplaced } from '@allrice/contracts';
+import {
+  accountDisabledSocketCode,
+  sidebarBrowserViewerReplaced,
+} from '@allrice/contracts';
 import { createSidebarBrowserGateway } from './sidebar-browser.mjs';
 import { HEAD } from '../app/api/v1/d-entry/sidebar-browser/route.ts';
 import { resolvePortal } from '../lib/portal/config.ts';
@@ -23,6 +26,8 @@ const fixture = vi.hoisted(() => ({
   expiresAt: Infinity,
   observe: undefined,
   accountKind: undefined,
+  publish: undefined,
+  frozenLogin: undefined,
 }));
 vi.mock('@allrice/contracts', async (original) => ({
   ...(await original()),
@@ -33,6 +38,13 @@ vi.mock('@allrice/database', async (original) => {
   return {
     ...(await original()),
     browserControlEnabled: () => true,
+    readAccountDisabledLogin: async () => fixture.frozenLogin,
+    publishCurrentDEntryLogins: async (logins, _signal, enqueue) =>
+      enqueue(
+        fixture.publish?.(logins) ??
+          new Set(logins.map(({ loginSessionId }) => loginSessionId)),
+        () => {},
+      ),
     readAuthenticatedStreamSession: async (_token, scope, kind) => {
       fixture.accountKind = kind;
       return scope.organizationId === fixture.tenant
@@ -69,7 +81,10 @@ const listening = async (server) => {
 const closeServer = (server) => new Promise((resolve) => server.close(resolve));
 
 describe('sidebar browser Web host transport', () => {
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    fixture.publish = fixture.frozenLogin = undefined;
+    vi.unstubAllEnvs();
+  });
 
   it.each([
     ['allrice.bplabs.xyz', 'employee'],
@@ -295,6 +310,32 @@ describe('sidebar browser Web host transport', () => {
         } finally {
           releaseScreen.resolve();
           fixture.observe = undefined;
+        }
+
+        const frozen = connect();
+        await once(frozen, 'open');
+        const queued = Promise.withResolvers();
+        const allowEgress = Promise.withResolvers();
+        fixture.observe = async () => {
+          queued.resolve();
+          await allowEgress.promise;
+        };
+        const deliveredAfterFreeze = [];
+        frozen.on('message', (message) => deliveredAfterFreeze.push(message));
+        try {
+          frozen.send(JSON.stringify({ kind: 'both' }));
+          await queued.promise;
+          fixture.frozenLogin = randomUUID();
+          fixture.publish = () => new Set();
+          const closed = once(frozen, 'close');
+          allowEgress.resolve();
+          const [code, reason] = await closed;
+          expect(code).toBe(accountDisabledSocketCode);
+          expect(reason.toString()).toBe(fixture.frozenLogin);
+          expect(deliveredAfterFreeze).toEqual([]);
+        } finally {
+          fixture.publish = fixture.frozenLogin = fixture.observe = undefined;
+          allowEgress.resolve();
         }
 
         const replaced = connect();

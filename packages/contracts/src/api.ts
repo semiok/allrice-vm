@@ -6,8 +6,15 @@ export const ApiVersionSchema = z.literal('v1');
 export const ContractVersion = 1 as const;
 export const dEntrySavedThreadUnavailable = 'SAVED_THREAD_DATA_UNAVAILABLE';
 
+export const accountDisabledCode = 'ACCOUNT_DISABLED';
+export const accountDisabledSocketCode = 4413;
+export const accountDisabledEvent = 'allrice:account-disabled';
+export const sessionRevocationReasonHeader =
+  'x-allrice-session-revocation-reason';
+
 export const ApiErrorCodeSchema = z.enum([
   'AUTHENTICATION_REQUIRED',
+  accountDisabledCode,
   'AUTHORIZATION_DENIED',
   'RESOURCE_NOT_FOUND',
   dEntrySavedThreadUnavailable,

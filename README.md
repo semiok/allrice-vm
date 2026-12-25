@@ -243,7 +243,7 @@ Start at [docs/README.md](docs/README.md). Every feature document records:
 
 ## License
 
-AllRice is licensed under the [Apache License 2.0](LICENSE). Third-party
-dependencies, Skills, assets and any future extracted files retain their own
-terms and attribution requirements. See the
-[license decision](docs/audits/allrice-license-decision.md).
+AllRice is distributed under the [AllRice Commercial Proprietary License](LICENSE).
+Third-party components and separately licensed materials retain their
+respective terms. See the [third-party notices](THIRD_PARTY_NOTICES.md) and
+the [license decision](docs/audits/allrice-license-decision.md).

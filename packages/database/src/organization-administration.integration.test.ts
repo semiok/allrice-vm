@@ -7,6 +7,8 @@ import {
   createSession,
   ensureBootstrapPortalPrincipal,
   login,
+  readAccountDisabledLogin,
+  revokeSession,
   changePassword,
 } from './identity.ts';
 import {
@@ -21,6 +23,18 @@ import {
   setOrganizationAccountStatus,
 } from './organization-administration.ts';
 import type { RequestContext } from '@allrice/contracts';
+
+import { publishCurrentDEntryLogins } from './d-entry-authority.ts';
+import {
+  readOrganizationFeishuApp,
+  updateOrganizationFeishuApp,
+} from './mcp-services/organization-app-administration.ts';
+import {
+  lockFeishuApp,
+  organizationFeishuSecretAAD,
+  readOrganizationFeishuSettings,
+} from './mcp-services/organization-apps.ts';
+import { encryptionKey, unseal } from './mcp-credentials.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -209,6 +223,12 @@ integration('MET-161 company and employee account administration', () => {
       username: e.username,
       password: 'changed-password',
     });
+    const loggedOut = await createSession(e.userId);
+    await revokeSession(loggedOut.token);
+    const expired = await createSession(e.userId);
+    await fixture.db`update allrice_sessions
+      set created_at=clock_timestamp()-interval '2 days',expires_at=clock_timestamp()-interval '1 day'
+      where id=${expired.id}`;
     const before = (await listOrganizationPeople(admin, c.organizationId))
       .people[0]!;
     const disabled = await setOrganizationAccountStatus(
@@ -218,9 +238,19 @@ integration('MET-161 company and employee account administration', () => {
       { active: false, expectedVersion: before.version },
     );
     expect(await authenticateSession(active.session.token)).toBeNull();
+    expect(
+      await readAccountDisabledLogin({ token: active.session.token }),
+    ).toBe(active.session.id);
+    for (const token of [old.session.token, loggedOut.token, expired.token])
+      expect(await readAccountDisabledLogin({ token })).toBeUndefined();
     await expect(
       login({ username: e.username, password: 'changed-password' }),
-    ).rejects.toMatchObject({ code: 'authentication_failed' });
+    ).rejects.toMatchObject({ code: 'account_disabled' });
+    for (const username of [e.username, 'missing-employee']) {
+      await expect(
+        login({ username, password: 'wrong-password' }),
+      ).rejects.toMatchObject({ code: 'authentication_failed' });
+    }
     await setOrganizationAccountStatus(admin, c.organizationId, e.userId, {
       active: true,
       expectedVersion: disabled.person.version,
@@ -234,6 +264,202 @@ integration('MET-161 company and employee account administration', () => {
       await fixture.db`select metadata from allrice_audit_events where resource_id=${e.userId}`;
     expect(events.length).toBeGreaterThan(2);
     expect(JSON.stringify(events)).not.toMatch(/@123|changed-password|scrypt/);
+  });
+  it('drains an account across organizations before committing and fences staged batches', async () => {
+    const a = await company(),
+      b = await company();
+    const e = await employee(a.organizationId),
+      other = await employee(b.organizationId);
+    const login = await createSession(e.userId);
+    const otherLogin = await createSession(other.userId);
+    const unfinished = randomUUID();
+    await fixture.db`insert into allrice_d_entry_a2_write_operations
+      (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
+       vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+      values(${unfinished},${b.organizationId},${b.defaultWorkspaceId},${e.userId},
+        ${randomUUID()},${randomUUID()},${randomUUID()},${randomUUID()},1,${randomUUID()},'job','session')`;
+    const answer = setOrganizationAccountStatus(
+      admin,
+      a.organizationId,
+      e.userId,
+      { active: false },
+    );
+    void answer.catch(() => {});
+    try {
+      await vi.waitFor(
+        async () => {
+          const scopes =
+            await fixture.db`select organization_id from allrice_d_entry_a2_revocation_freezes
+          where scope_kind='member' and subject_id=${e.userId} order by organization_id`;
+          expect(scopes.map(({ organization_id }) => organization_id)).toEqual(
+            [a.organizationId, b.organizationId].sort(),
+          );
+        },
+        { timeout: 1_500, interval: 20 },
+      );
+      expect(await authenticateSession(login.token)).not.toBeNull();
+      await fixture.db`update allrice_d_entry_a2_write_operations
+        set finished_at=clock_timestamp(),completion_kind='guest-joined' where operation_id=${unfinished}`;
+      await expect(answer).resolves.toMatchObject({
+        person: { status: 'disabled' },
+      });
+      const delivered: string[] = [];
+      await publishCurrentDEntryLogins(
+        [
+          { personId: e.userId, loginSessionId: login.id },
+          { personId: other.userId, loginSessionId: otherLogin.id },
+        ],
+        AbortSignal.timeout(1_500),
+        (current) => delivered.push(...current),
+      );
+      expect(delivered).toEqual([otherLogin.id]);
+      expect(
+        await fixture.db`select * from allrice_d_entry_a2_revocation_freezes where subject_id=${e.userId}`,
+      ).toHaveLength(0);
+    } finally {
+      await answer.catch(() => {});
+    }
+  });
+
+  it('stores a scoped Feishu envelope and invalidates earlier OAuth bindings on rotation and toggles', async () => {
+    const a = await company(),
+      b = await company(),
+      e = await employee(a.organizationId);
+    const credentialsKey = '29'.repeat(32);
+    const adminOptions = {
+      credentialsKey,
+      signal: AbortSignal.timeout(8_000),
+      verifyCredentials: vi.fn(async () => undefined),
+    };
+    const save = (
+      expectedRevision: number,
+      appSecret: string,
+      verifyCredentials = adminOptions.verifyCredentials,
+    ) =>
+      updateOrganizationFeishuApp(
+        admin,
+        a.organizationId,
+        {
+          action: 'credentials',
+          expectedRevision,
+          appId: 'cli_opscompany',
+          appSecret,
+        },
+        { ...adminOptions, verifyCredentials },
+      );
+    const toggle = (expectedRevision: number, enabled: boolean) =>
+      updateOrganizationFeishuApp(
+        admin,
+        a.organizationId,
+        {
+          action: 'enabled',
+          expectedRevision,
+          enabled,
+        },
+        adminOptions,
+      );
+    const member = (await authenticateSession(
+      (await createSession(e.userId)).token,
+    ))!;
+    await expect(
+      readOrganizationFeishuApp(member, b.organizationId),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    await expect(
+      updateOrganizationFeishuApp(
+        member,
+        a.organizationId,
+        {
+          action: 'credentials',
+          appId: 'cli_opscompany',
+          appSecret: 'fixture-first-secret',
+          expectedRevision: 0,
+        },
+        adminOptions,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(adminOptions.verifyCredentials).not.toHaveBeenCalled();
+    await expect(save(0, 'fixture-first-secret')).resolves.toEqual({
+      appId: 'cli_opscompany',
+      enabled: false,
+      revision: 1,
+    });
+    await expect(toggle(1, true)).resolves.toMatchObject({
+      enabled: true,
+      revision: 2,
+    });
+    const binding = { appId: 'cli_opscompany', revision: 2 };
+    await fixture.db.begin(async (tx) =>
+      lockFeishuApp(tx, a.organizationId, binding),
+    );
+    const raw = (
+      await readOrganizationFeishuSettings(fixture.db, a.organizationId)
+    ).app!;
+    expect(JSON.stringify(raw)).not.toContain('fixture-first-secret');
+    expect(
+      unseal(
+        raw.encrypted_app_secret,
+        encryptionKey(credentialsKey),
+        organizationFeishuSecretAAD(
+          a.organizationId,
+          binding.appId,
+          raw.revision,
+        ),
+        true,
+      ),
+    ).toBe('fixture-first-secret');
+    await expect(
+      readOrganizationFeishuApp(admin, b.organizationId),
+    ).resolves.toEqual({ appId: null, enabled: false, revision: 0 });
+    let validationStarted!: () => void;
+    let finishVerification!: () => void;
+    const validating = new Promise<void>((resolve) => {
+      validationStarted = resolve;
+    });
+    const verified = new Promise<void>((resolve) => {
+      finishVerification = resolve;
+    });
+    const rotation = save(
+      2,
+      'old-rotation-secret',
+      vi.fn(async () => {
+        validationStarted();
+        await verified;
+      }),
+    );
+    void rotation.catch(() => {});
+    await validating;
+    try {
+      await expect(toggle(2, false)).resolves.toMatchObject({
+        enabled: false,
+        revision: 3,
+      });
+    } finally {
+      finishVerification();
+    }
+    await expect(rotation).rejects.toMatchObject({
+      code: 'FEISHU_APP_CHANGED',
+    });
+    await expect(toggle(3, true)).resolves.toMatchObject({
+      enabled: true,
+      revision: 4,
+    });
+    await expect(
+      fixture.db.begin(async (tx) =>
+        lockFeishuApp(tx, a.organizationId, binding),
+      ),
+    ).rejects.toMatchObject({ code: 'MCP_PROVIDER_NOT_CONFIGURED' });
+    await expect(save(4, 'fixture-rotated-secret')).resolves.toEqual({
+      appId: 'cli_opscompany',
+      enabled: true,
+      revision: 5,
+    });
+    expect(
+      JSON.stringify(
+        await fixture.db`select metadata from allrice_audit_events where organization_id=${a.organizationId}`,
+      ),
+    ).not.toMatch(
+      /fixture-first-secret|fixture-rotated-secret|old-rotation-secret/,
+    );
   });
   it('creates per-account defaults, changes short credentials, and resets using the current account name', async () => {
     const c = await company();

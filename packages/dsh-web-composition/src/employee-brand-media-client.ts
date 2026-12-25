@@ -1,4 +1,8 @@
 import {
+  accountDisabledCode,
+  accountDisabledEvent,
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
   ApiErrorSchema,
   BrandMediaAiActionSchema,
   BrandMediaAiRunSchema,
@@ -103,6 +107,16 @@ export function createEmployeeBrandMediaClient(
     },
   );
 
+  function notifyAccountDisabled(frozen: unknown) {
+    if (
+      loginSessionId &&
+      frozen === loginSessionId &&
+      typeof window !== 'undefined'
+    )
+      window.dispatchEvent(
+        new CustomEvent(accountDisabledEvent, { detail: loginSessionId }),
+      );
+  }
   async function call(url: string, active: AbortSignal, body?: unknown) {
     active.throwIfAborted();
     const response = await fetcher(url, {
@@ -343,6 +357,7 @@ export function createEmployeeBrandMediaClient(
         throw new EmployeePluginUnavailableError();
       const reader = response.body.getReader();
       const consume = createSseDataConsumer('ready');
+      const consumeFreeze = createSseDataConsumer('account-disabled');
       const cancel = () => {
         void reader.cancel().catch(() => {});
       };
@@ -354,6 +369,11 @@ export function createEmployeeBrandMediaClient(
           const chunk = await reader.read();
           if (signal.aborted) return;
           if (chunk.done) break;
+          for (const payload of consumeFreeze(chunk.value)) {
+            const event = JSON.parse(payload);
+            if (event?.code === accountDisabledCode)
+              notifyAccountDisabled(event.loginSessionId);
+          }
           if (!ready && consume(chunk.value).includes('{}')) {
             ready = true;
             onReady();

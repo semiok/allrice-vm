@@ -1,3 +1,4 @@
+import { accountDisabledProblem } from '../api-problem';
 import { CodexSubscriptionError } from '@allrice/database';
 import {
   DataAccessError,
@@ -239,6 +240,8 @@ export function executionErrorResponse(error: unknown) {
   let message = 'Execution request validation failed';
   let retryable = false;
   if (error instanceof IdentityError) {
+    if (error.code === 'account_disabled')
+      return accountDisabledProblem(error.loginSessionId);
     if (error.code === 'authentication_failed') {
       status = 401;
       code = 'AUTHENTICATION_REQUIRED';

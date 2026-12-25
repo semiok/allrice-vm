@@ -1,0 +1,164 @@
+import {
+  OrganizationFeishuChangeSchema,
+  UuidSchema,
+  type OrganizationFeishuApp,
+  type RequestContext,
+} from '@allrice/contracts';
+import type { Sql, TransactionSql } from 'postgres';
+import { getDatabase } from '../core/client.ts';
+import { DataAccessError } from '../data-access-error.ts';
+import { encryptionKey, seal, unseal } from '../mcp-credentials.ts';
+import { requireCurrentPlatformAdmin } from '../platform-authority.ts';
+import {
+  organizationFeishuSecretAAD,
+  type OrganizationFeishuSettings,
+} from './organization-apps.ts';
+
+export class OrganizationFeishuAdministrationError extends Error {
+  constructor(
+    readonly code:
+      | 'FEISHU_CREDENTIALS_INVALID'
+      | 'FEISHU_VALIDATION_UNAVAILABLE'
+      | 'FEISHU_CREDENTIALS_UNAVAILABLE'
+      | 'FEISHU_APP_CHANGED'
+      | 'FEISHU_APP_NOT_CONFIGURED',
+  ) {
+    super(code);
+  }
+}
+
+async function readApp(
+  sql: Sql | TransactionSql,
+  organizationId: string,
+): Promise<OrganizationFeishuApp> {
+  const [row] = await sql<OrganizationFeishuApp[]>`
+    select case when a.encrypted_app_secret is not null then a.app_id end as "appId",
+      coalesce(a.enabled and a.app_id is not null and a.encrypted_app_secret is not null, false) as enabled,
+      coalesce(a.revision, 0) as revision
+    from allrice_organizations o
+    left join allrice_organization_oauth_apps a on a.organization_id=o.id and a.provider='feishu'
+    where o.id=${organizationId} and o.archived_at is null and o.slug<>'allrice-platform'`;
+  if (!row) throw new DataAccessError('not_found');
+  return row;
+}
+
+export async function readOrganizationFeishuApp(
+  context: RequestContext,
+  organizationId: string,
+) {
+  const sql = getDatabase();
+  await requireCurrentPlatformAdmin(context, sql, false);
+  return readApp(sql, UuidSchema.parse(organizationId));
+}
+
+export async function updateOrganizationFeishuApp(
+  context: RequestContext,
+  organizationIdInput: string,
+  input: unknown,
+  options: {
+    credentialsKey: string | undefined;
+    verifyCredentials: (credentials: {
+      appId: string;
+      appSecret: string;
+    }) => Promise<void>;
+    signal: AbortSignal;
+  },
+): Promise<OrganizationFeishuApp> {
+  const organizationId = UuidSchema.parse(organizationIdInput);
+  const value = OrganizationFeishuChangeSchema.parse(input);
+  const database = getDatabase();
+  const key = () => {
+    try {
+      return encryptionKey(options.credentialsKey);
+    } catch {
+      throw new OrganizationFeishuAdministrationError(
+        'FEISHU_CREDENTIALS_UNAVAILABLE',
+      );
+    }
+  };
+  const revision = value.expectedRevision + 1;
+  let prepared: ReturnType<typeof seal> | undefined;
+  if (value.action === 'credentials') {
+    const before = await readOrganizationFeishuApp(context, organizationId);
+    if (before.revision !== value.expectedRevision)
+      throw new OrganizationFeishuAdministrationError('FEISHU_APP_CHANGED');
+    const credentialKey = key();
+    // Provider I/O happens before a transaction. The verified pair is bound to
+    // the exact revision checked again under the organization and app locks.
+    await options.verifyCredentials(value);
+    prepared = seal(
+      value.appSecret,
+      credentialKey,
+      organizationFeishuSecretAAD(organizationId, value.appId, revision),
+      true,
+    );
+  }
+  options.signal.throwIfAborted();
+  return database.begin(async (tx) => {
+    await tx`set local lock_timeout='500ms'`;
+    const [organization] = await tx`select id from allrice_organizations
+      where id=${organizationId} and archived_at is null and slug<>'allrice-platform'
+      for no key update`;
+    // Recheck the issuer before exposing the target or its version.
+    const actor = await requireCurrentPlatformAdmin(context, tx);
+    if (!organization) throw new DataAccessError('not_found');
+    const [previous] = await tx<
+      NonNullable<OrganizationFeishuSettings['app']>[]
+    >`
+      select app_id, enabled, encrypted_app_secret, revision from allrice_organization_oauth_apps
+      where organization_id=${organizationId} and provider='feishu' for update`;
+    if ((previous?.revision ?? 0) !== value.expectedRevision)
+      throw new OrganizationFeishuAdministrationError('FEISHU_APP_CHANGED');
+    options.signal.throwIfAborted();
+    let appId, enabled, encrypted;
+    if (value.action === 'credentials') {
+      appId = value.appId;
+      enabled = previous?.enabled ?? false;
+      encrypted = prepared!;
+    } else {
+      if (!previous?.app_id || !previous.encrypted_app_secret)
+        throw new OrganizationFeishuAdministrationError(
+          'FEISHU_APP_NOT_CONFIGURED',
+        );
+      appId = previous.app_id;
+      enabled = value.enabled;
+      if (enabled === previous.enabled)
+        return { appId, enabled, revision: previous.revision };
+      const credentialKey = key();
+      try {
+        const secret = unseal(
+          previous.encrypted_app_secret,
+          credentialKey,
+          organizationFeishuSecretAAD(organizationId, appId, previous.revision),
+          true,
+        );
+        encrypted = seal(
+          secret,
+          credentialKey,
+          organizationFeishuSecretAAD(organizationId, appId, revision),
+          true,
+        );
+      } catch {
+        throw new OrganizationFeishuAdministrationError(
+          'FEISHU_CREDENTIALS_UNAVAILABLE',
+        );
+      }
+    }
+    if (previous) {
+      await tx`update allrice_organization_oauth_apps
+        set app_id=${appId}, encrypted_app_secret=${tx.json(encrypted)}, enabled=${enabled},
+          revision=${revision}, updated_by=${actor}, updated_at=clock_timestamp()
+        where organization_id=${organizationId} and provider='feishu'`;
+    } else {
+      await tx`insert into allrice_organization_oauth_apps
+        (organization_id,provider,app_id,encrypted_app_secret,enabled,revision,updated_by)
+        values (${organizationId},'feishu',${appId},${tx.json(encrypted)},${enabled},${revision},${actor})`;
+    }
+    await tx`insert into allrice_audit_events
+      (organization_id,actor_id,action,resource_type,resource_id,decision,reason,request_id,metadata)
+      values (${organizationId},${actor},'organization.feishu.updated','organization_oauth_app',
+        ${organizationId},'recorded','organization_feishu_configuration',${context.requestId},
+        ${tx.json({ action: value.action, enabled, revision })})`;
+    return { appId, enabled, revision };
+  });
+}

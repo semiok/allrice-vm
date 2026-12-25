@@ -51,7 +51,11 @@ import {
   matchesSkillDispatchFence,
   SkillAuthorityError,
 } from './d-entry-skill-fence.ts';
-import { hashOpaqueToken } from './identity.ts';
+import {
+  hashOpaqueToken,
+  IdentityError,
+  readAccountDisabledLogin,
+} from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-gate.ts';
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
@@ -420,6 +424,11 @@ async function lockBrowser(
       ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
   if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
+  if (!authorized.person_live || authorized.remaining === null) {
+    const disabled = await readAccountDisabledLogin({ token, personId }, tx);
+    if (disabled === loginSessionId)
+      throw new IdentityError('account_disabled', loginSessionId);
+  }
   if (!authorized.person_live) throw new DEntryAccountAuthorityRevoked();
   const { remaining, all_workspaces } = authorized;
   const bound = authorized.workspace_live && authorized.workspace_member;
@@ -516,7 +525,11 @@ export async function explainDEntryAccountBrowserDenial(
       return login;
     },
   ).catch((error: unknown) => {
-    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
+    if (
+      error instanceof DEntryAccountAuthorityRevoked ||
+      (error instanceof IdentityError && error.code === 'account_disabled')
+    )
+      throw error;
     if (portalExpired()) throw new DataAccessError('authentication_required');
     throw error;
   });
@@ -1853,7 +1866,11 @@ export async function publishDEntryAccountOutput(
     // facts already established for this frame to decide its close reason.
     if (confirmedDenial instanceof DEntryAccountAuthorityRevoked)
       throw confirmedDenial;
-    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
+    if (
+      error instanceof DEntryAccountAuthorityRevoked ||
+      (error instanceof IdentityError && error.code === 'account_disabled')
+    )
+      throw error;
     if (
       portalExpired() ||
       performance.now() >=

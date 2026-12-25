@@ -14,6 +14,21 @@ export function isBplabsFeishuOrganization(
   return organizationId === bplabsFeishuOrganizationId && slug === 'bplabs';
 }
 
+export function organizationFeishuSecretAAD(
+  organizationId: string,
+  appId: string,
+  revision: number,
+) {
+  return Buffer.from(
+    JSON.stringify([
+      'mcp-services/organization-feishu',
+      organizationId,
+      appId,
+      revision,
+    ]),
+  );
+}
+
 type OAuthAppRow = {
   enabled: boolean;
   app_id: string | null;

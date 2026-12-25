@@ -1,5 +1,14 @@
+import { accountDisabledCode } from '@allrice/contracts';
+
+export const accountDisabledLoginMessage = '你的账号已冻结，请联系管理员';
+
+export function isAccountDisabledLoginFailure(status: number, code: unknown) {
+  return status === 403 && code === accountDisabledCode;
+}
+
 export const loginUnavailable = '暂时登录不了，请稍后再试。';
 const loginErrorIndex: Record<string, number> = {
+  ['403:' + accountDisabledCode]: 11,
   '403:AUTHORIZATION_DENIED': 1,
   '401:AUTHENTICATION_REQUIRED': 2,
   '400:VALIDATION_FAILED': 2,
@@ -20,6 +29,8 @@ export function loginFailure(
   code: unknown,
   entry: { adminHost: string; employeeHost: string },
 ) {
+  if (isAccountDisabledLoginFailure(status, code))
+    return accountDisabledLoginMessage;
   const kind =
     status === 429
       ? 3
@@ -43,5 +54,6 @@ export function loginFallbackCopy(entry: {
     '部分页面资源加载失败，你仍可直接登录，或刷新页面重试。',
     '页面脚本加载较慢，已启用快速登录。',
     loginErrorIndex,
+    accountDisabledLoginMessage,
   ]);
 }

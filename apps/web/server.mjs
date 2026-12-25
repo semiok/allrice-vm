@@ -1,3 +1,4 @@
+import { accountDisabledReply } from './lib/api-problem.ts';
 import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
 import { portalEntries } from './server/portal-hosts.mjs';
@@ -295,6 +296,15 @@ export function handleDEntryBrowserHttp(
           accountAttachmentRequestIdHeader,
           attachmentRequestId,
         );
+      if (error instanceof IdentityError && error.code === 'account_disabled') {
+        const failure = accountDisabledReply(error.loginSessionId);
+        writeNative(() => {
+          response.statusMessage = undefined;
+          nativeHead(failure.status, failure.headers);
+          nativeEnd(JSON.stringify(failure.body));
+        });
+        return;
+      }
       let status =
         accountRenewal ||
         accountSelection ||
@@ -394,6 +404,8 @@ export function handleDEntryBrowserHttp(
         ).catch((cause) => {
           if (
             cause instanceof DEntryAccountBrowserRevoked ||
+            (cause instanceof IdentityError &&
+              cause.code === 'account_disabled') ||
             (cause instanceof DataAccessError &&
               cause.code === 'authentication_required')
           )

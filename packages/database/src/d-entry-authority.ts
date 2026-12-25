@@ -19,6 +19,8 @@ import {
   registerDatabaseCloseHook,
   withQueuedDatabaseRead,
 } from './core/client.ts';
+import { withDEntryAccountReadPublication } from './d-entry-account-host.ts';
+import { IdentityError, readAccountDisabledLogin } from './identity.ts';
 import { DataAccessError } from './data-access-error.ts';
 import {
   dEntryAuthorityChannel,
@@ -422,6 +424,38 @@ export function matchesDEntryA2AuthorityHint(
     default:
       return true;
   }
+}
+
+/** Publish an already-authorized batch in the same order as account freeze:
+ * person rows, then session rows. Callers stage protected data before this
+ * short transaction and only enqueue synchronously inside the grant. */
+export async function publishCurrentDEntryLogins(
+  logins: readonly { personId: string; loginSessionId: string }[],
+  signal: AbortSignal,
+  enqueue: (current: ReadonlySet<string>, check: () => void) => void,
+) {
+  if (!logins.length) return;
+  await withDEntryAccountReadPublication(
+    getDatabase(),
+    signal,
+    async (tx, publication) => {
+      const live = await tx<{ id: string }[]>`
+      with people as materialized (
+        select id from allrice_users
+        where id=any(${[...new Set(logins.map((login) => login.personId))]}::uuid[]) and status='active'
+        order by id for share
+      )
+      select s.id from unnest(
+        ${logins.map((login) => login.loginSessionId)}::uuid[], ${logins.map((login) => login.personId)}::uuid[]
+      ) principal(session_id,user_id)
+      join people u on u.id=principal.user_id
+      join allrice_sessions s on s.id=principal.session_id and s.user_id=u.id
+      where s.revoked_at is null and s.expires_at>clock_timestamp()
+      order by s.id for share of s`;
+      const current = new Set(live.map(({ id }) => id));
+      publication.publish(() => enqueue(current, publication.check));
+    },
+  );
 }
 
 /** Filter commit hints to the active resource. Callers still verify the full
@@ -909,7 +943,21 @@ async function watchDEntryAuthority(
         rosterPending = false;
         await recheck(recheckRoster);
       })
-      .catch(invalidate)
+      .catch(async (error: unknown) => {
+        if (
+          !revoked.aborted &&
+          context.sessionId &&
+          error instanceof DataAccessError
+        ) {
+          const login = await readAccountDisabledLogin({
+            loginSessionId: context.sessionId,
+            personId: expected.personId,
+          }).catch(() => undefined);
+          if (login)
+            return invalidate(new IdentityError('account_disabled', login));
+        }
+        invalidate(error);
+      })
       .finally(() => {
         unsettled--;
       });

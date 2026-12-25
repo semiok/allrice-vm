@@ -1,4 +1,5 @@
 import {
+  accountDisabledCode,
   formatSseCursor,
   ChatFlowEventEnvelopeSchema,
   isTerminalRunStatus,
@@ -8,6 +9,9 @@ import {
 } from '@allrice/contracts';
 import {
   DataAccessError,
+  IdentityError,
+  publishCurrentDEntryLogins,
+  readAccountDisabledLogin,
   QueueError,
   getRunForRead,
   getDatabase,
@@ -113,6 +117,8 @@ async function streamEvents(input: {
   let sequence = input.afterSequence;
   let pending = input.initialEvents;
   let lastHeartbeat = Date.now();
+  const loginSessionId = input.context.sessionId!;
+  const login = { loginSessionId, personId: input.context.actor.id };
   const waiter = createChatFlowWaiter();
   let unsubscribe: (() => void) | null = null;
   let notifyActive = false;
@@ -148,12 +154,30 @@ async function streamEvents(input: {
       if (!context) break;
       const run = await getRunForRead(context, input.workspaceId, input.runId);
       if (input.request.signal.aborted) break;
-      for (const event of pending) {
-        input.controller.enqueue(
-          encoder.encode(encodedEvent(event, context, input.workspaceId)),
+      if (pending.length) {
+        const batch = encoder.encode(
+          pending
+            .map((event) => encodedEvent(event, context, input.workspaceId))
+            .join(''),
         );
-        sequence = event.sequence;
-        incrementChatFlowMetric('eventsDelivered');
+        let delivered = false;
+        await publishCurrentDEntryLogins(
+          [login],
+          input.request.signal,
+          (current) => {
+            if (!current.has(loginSessionId)) return;
+            input.controller.enqueue(batch);
+            delivered = true;
+          },
+        );
+        if (!delivered) {
+          if (await readAccountDisabledLogin(login))
+            throw new IdentityError('account_disabled', loginSessionId);
+          break;
+        }
+        sequence = pending.at(-1)!.sequence;
+        for (const _event of pending)
+          incrementChatFlowMetric('eventsDelivered');
       }
       const nextEvents = await listRunEvents(
         context,
@@ -188,7 +212,23 @@ async function streamEvents(input: {
     input.controller.close();
   } catch (error) {
     if (!input.request.signal.aborted) {
-      input.controller.error(error);
+      const disabled =
+        error instanceof IdentityError && error.code === 'account_disabled'
+          ? error.loginSessionId
+          : error instanceof DataAccessError
+            ? await readAccountDisabledLogin(login).catch(() => undefined)
+            : undefined;
+      if (input.request.signal.aborted) return;
+      if (disabled === loginSessionId) {
+        input.controller.enqueue(
+          encoder.encode(
+            'event: account-disabled\ndata: ' +
+              JSON.stringify({ code: accountDisabledCode, loginSessionId }) +
+              '\n\n',
+          ),
+        );
+        input.controller.close();
+      } else input.controller.error(error);
     }
   } finally {
     unsubscribe?.();
@@ -200,9 +240,10 @@ export async function GET(
   route: { params: Promise<{ id: string }> },
 ) {
   try {
-    const authenticate = bindRequestContext(request);
+    const authenticate = bindRequestContext(request, true);
     const context = await authenticate();
-    if (!context) throw new DataAccessError('authentication_required');
+    if (!context?.sessionId || context.actor.type !== 'user')
+      throw new DataAccessError('authentication_required');
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;

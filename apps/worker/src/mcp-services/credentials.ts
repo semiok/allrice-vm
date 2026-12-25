@@ -20,20 +20,7 @@ export function mcpServicesCredentialsKey(value: string | undefined) {
   return encryptionKey(value);
 }
 
-export function organizationFeishuSecretAAD(
-  organizationId: string,
-  appId: string,
-  revision: number,
-) {
-  return Buffer.from(
-    JSON.stringify([
-      'mcp-services/organization-feishu',
-      organizationId,
-      appId,
-      revision,
-    ]),
-  );
-}
+export { organizationFeishuSecretAAD } from '@allrice/database/mcp-services';
 
 function connectionAAD(
   scope: McpServiceScope,

@@ -117,7 +117,7 @@ import { loginLandingScript } from '../portal/login-landing';
 import { dEntryErrorResponse, identityDenialResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
-  const context = await requireRequestContext(request);
+  const context = await requireRequestContext(request, true);
   const token = (await cookies()).get(sessionCookieName)?.value;
   if (!token || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
@@ -1863,6 +1863,12 @@ export async function renderAccountWorkbenchDocument(request: Request) {
   } catch (error) {
     if (request.signal.aborted)
       return reply(new Response(null, { status: 499 }));
+    if (error instanceof IdentityError && error.code === 'account_disabled') {
+      // Resolve the denial on the entry page, which owns the browser handoff.
+      return reply(
+        new Response(null, { status: 307, headers: { location: '/' } }),
+      );
+    }
     const response = dEntryErrorResponse(error);
     if (stage && response.status >= 500) {
       console.warn('[d-entry] account document unavailable', {

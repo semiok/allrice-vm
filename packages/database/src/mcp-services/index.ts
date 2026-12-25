@@ -15,6 +15,7 @@ export {
 export {
   bplabsFeishuOrganizationId,
   readOrganizationFeishuSettings,
+  organizationFeishuSecretAAD,
   isBplabsFeishuOrganization,
   type OrganizationFeishuSettings,
 } from './organization-apps.ts';
@@ -74,3 +75,8 @@ export {
   type McpRuntimePrincipal,
 } from './runtime.ts';
 export { withMcpServiceTransaction } from './common.ts';
+export {
+  OrganizationFeishuAdministrationError,
+  readOrganizationFeishuApp,
+  updateOrganizationFeishuApp,
+} from './organization-app-administration.ts';

@@ -1,9 +1,12 @@
 import { IdentityError } from '@allrice/database';
 
 import { apiProblem, isRequestValidationError } from '../api-error-response';
+import { accountDisabledProblem } from '../api-problem';
 
 export function identityErrorResponse(error: unknown) {
   if (error instanceof IdentityError) {
+    if (error.code === 'account_disabled')
+      return accountDisabledProblem(error.loginSessionId);
     const authentication = error.code === 'authentication_failed';
     return apiProblem({
       status: authentication ? 401 : 403,

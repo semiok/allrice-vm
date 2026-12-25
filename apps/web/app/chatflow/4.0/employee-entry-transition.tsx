@@ -23,6 +23,10 @@ import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-compo
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import { clearLoginDraftHandoffs } from '../../../lib/d-entry/account-draft-handoff';
 import {
+  accountDisabledLoginId,
+  retireAccountDisabledLogin,
+} from '../../../lib/d-entry/auth-revocation-boundary';
+import {
   authEpochRetiresDocument,
   broadcastAuthEpoch,
   createAuthAuthoritySourceId,
@@ -163,6 +167,13 @@ function useAccountEntryLifetime(
         const loginSessionId = readLoginSessionId?.();
         if (!authEpochRetiresDocument(message, loginSessionId)) return;
         const retired = message.revokedLoginSessionId;
+        if (message.kind === 'account-disabled' && retired) {
+          void retireAccountDisabledLogin(retired, {
+            sourceId: entryAuthSourceId,
+            onRetire: hide,
+          });
+          return;
+        }
         hide();
         if (retired)
           void finishAccountDraftCleanup(() =>
@@ -360,6 +371,15 @@ export function EmployeeAccountEntry({
         response.headers.get(accountEntrySessionHeader),
       ).data;
       const deniedLogin = responseLogin ?? session.current ?? expected;
+      const disabled = accountDisabledLoginId(response);
+      if (disabled && (!expected || expected === disabled)) {
+        const retiring = await retireAccountDisabledLogin(disabled, {
+          sourceId: entryAuthSourceId,
+          onRetire: () => authority.current?.abort(),
+        });
+        if (!retiring && !signal.aborted) window.location.reload();
+        return;
+      }
       if (response.status === 401) {
         if (deniedLogin)
           await finishAccountDraftCleanup(() =>
@@ -539,6 +559,16 @@ export function EmployeeAccountOpening({
       });
       signal.throwIfAborted();
       if (!response || response.status >= 500) return;
+      if (accountDisabledLoginId(response) === sessionId) {
+        controller.abort();
+        stop();
+        const retiring = await retireAccountDisabledLogin(sessionId, {
+          sourceId: entryAuthSourceId,
+          onRetire: () => authority.current?.abort(),
+        });
+        if (!retiring && !login.aborted) window.location.reload();
+        return;
+      }
       if (
         response.status === 401 ||
         response.status === 403 ||
@@ -745,6 +775,16 @@ export function EmployeeAccountInitialSetup({
       });
       signal.throwIfAborted();
       if (!response || response.status >= 500) return;
+      if (accountDisabledLoginId(response) === sessionId) {
+        controller.abort();
+        stop();
+        const retiring = await retireAccountDisabledLogin(sessionId, {
+          sourceId: entryAuthSourceId,
+          onRetire: () => authority.current?.abort(),
+        });
+        if (!retiring && !login.aborted) window.location.reload();
+        return;
+      }
       // A 404 from create can mean that the Host's preparation proof expired.
       // Re-observe preparation before another write or a permission decision.
       if (phase === 'create' && response.status === 404) return;

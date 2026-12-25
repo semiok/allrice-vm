@@ -44,6 +44,14 @@ describe('login failure wording from the real identity responses', () => {
     );
   });
 
+  it('identifies the disabled account independently of ordinary denials', async () => {
+    expect(await shown(new IdentityError('account_disabled'))).toBe(
+      '你的账号已冻结，请联系管理员',
+    );
+    expect(loginFailure(401, 'ACCOUNT_DISABLED', entry)).not.toContain('冻结');
+    expect(loginFailure(403, 'FORBIDDEN', entry)).not.toContain('冻结');
+  });
+
   it('asks to wait after too many attempts', () => {
     expect(loginFailure(429, undefined, entry)).toBe(
       '尝试次数太多，请稍后再试。',
