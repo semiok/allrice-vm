@@ -1,12 +1,9 @@
 import { z } from 'zod';
-import {
-  readThreadJournalPin,
-  threadJournalPublicationKey,
-} from '@allrice/database/thread-diagnostics';
+import { publishThreadTrajectory } from '@allrice/database/thread-diagnostics';
+import { deferMcpServicesHttpReply } from '@allrice/database/mcp-services';
 import { cookies } from 'next/headers';
 import {
   DataAccessError,
-  getDatabase,
   requireCurrentPlatformAdmin,
 } from '@allrice/database';
 import {
@@ -76,24 +73,50 @@ export async function GET(
       })
       .parse(await response.json());
     if (report.diagnostic.id !== id) throw Error('Diagnostic identity changed');
-    const reply = Response.json(report, { headers: administrationHeaders });
-    // Resolve the original login and storage pin against one PG snapshot.
-    // Only the short proofs run inside this transaction.
-    await getDatabase().begin(
-      'isolation level repeatable read read only',
-      async (tx) => {
-        signal.throwIfAborted();
-        await requireCurrentPlatformAdmin(context, tx, false);
-        if (report.journal === 'available' || report.journal === 'partial') {
-          const currentPin = await readThreadJournalPin(id, tx);
-          if (!currentPin || threadJournalPublicationKey(currentPin) !== pin)
-            throw new DataAccessError('not_found');
-        }
+    const available =
+      report.journal === 'available' || report.journal === 'partial';
+    if (available !== Boolean(pin)) throw new DataAccessError('not_found');
+    const portalExpiry = brandMediaPortalDeadline(
+      request,
+      context,
+      context.workspaceId,
+    );
+    const body = JSON.stringify(report);
+    const reply = { status: 200, body };
+    const deferred = deferMcpServicesHttpReply(async (send) => {
+      try {
+        await publishThreadTrajectory(
+          context,
+          id,
+          pin,
+          portalExpiry,
+          signal,
+          () => send(reply),
+        );
+      } catch (error) {
+        const failure = administrationError(error);
+        send({ status: failure.status, body: await failure.text() });
+      }
+    });
+    if (deferred) return new Response(null, { headers: administrationHeaders });
+    let response: Response | undefined;
+    await publishThreadTrajectory(
+      context,
+      id,
+      pin,
+      portalExpiry,
+      signal,
+      () => {
+        response = new Response(body, {
+          headers: {
+            ...administrationHeaders,
+            'Content-Type': 'application/json; charset=utf-8',
+          },
+        });
       },
     );
-    brandMediaPortalDeadline(request, context, context.workspaceId);
-    signal.throwIfAborted();
-    return reply;
+    if (!response) throw Error('Diagnostic publication declined');
+    return response;
   } catch (error) {
     return administrationError(error);
   }

@@ -8,6 +8,7 @@ import { isDeepStrictEqual } from 'node:util';
 import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { WebSocket, WebSocketServer } from 'ws';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import {
   parseRemoteStreamClientMessage,
   parseRemoteStreamServerMessage,
@@ -464,6 +465,7 @@ export function createDEntryNativeGateway({
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
     owners = new Map();
+  const interruptedRoots = new Map();
   const cleanupErrors = [];
   let stopping = false,
     closing;
@@ -749,6 +751,7 @@ export function createDEntryNativeGateway({
             : undefined;
           let requestedCloseCode;
           let firstDownlinkFailure;
+          let publishedRoot;
           let downlinkFrame;
           const closeAccountPeer = (code) => {
             if (peer.readyState !== WebSocket.OPEN) return;
@@ -1147,6 +1150,29 @@ export function createDEntryNativeGateway({
             if (account) {
               offerReadyClaims();
               peer.once('close', (code) => {
+                if (
+                  publishedRoot &&
+                  !stopping &&
+                  !firstCloseCause &&
+                  !requestedCloseCode &&
+                  (code === 1006 || code === 1011)
+                ) {
+                  if (interruptedRoots.size >= 256)
+                    interruptedRoots.delete(
+                      interruptedRoots.keys().next().value,
+                    );
+                  interruptedRoots.set(publishedRoot.key, {
+                    connectionRef,
+                    at: globalThis.performance.now(),
+                  });
+                  recordThreadDiagnostic({
+                    key: connectionRef,
+                    scope: publishedRoot.scope,
+                    source: 'ws',
+                    status: 'observed',
+                    code: 'WS_TRANSPORT_CLOSED',
+                  });
+                }
                 if (code === 1000 && !firstCloseCause && !firstDownlinkFailure)
                   return;
                 console.info('[d-entry] account mux closed', {
@@ -1986,6 +2012,48 @@ export function createDEntryNativeGateway({
                 if (sent === undefined && discardAccessDelivery()) continue;
                 frameLog.phase = 'browser-send';
                 await sent;
+                if (
+                  sent &&
+                  pinnedStreamId &&
+                  !activity &&
+                  proof.owner &&
+                  singleFrame
+                ) {
+                  const opening = item ?? JSON.parse(singleFrame);
+                  const snapshot = opening.type === 'item' && opening.value;
+                  const source =
+                    snapshot?.type === 'snapshot' &&
+                    proof.sources.find(
+                      ({ threadId, nativeSessionId }) =>
+                        threadId && nativeSessionId === snapshot.header?.id,
+                    );
+                  if (source && !abort.signal.aborted) {
+                    const scope = {
+                      organizationId: proof.organizationId,
+                      workspaceId: proof.workspaceId,
+                      personId: proof.personId,
+                      vmId: proof.owner.vmId,
+                      threadId: source.threadId,
+                    };
+                    const key = `${proof.loginSessionId}/${scope.vmId}/${scope.threadId}`;
+                    publishedRoot = { key, scope };
+                    const prior = interruptedRoots.get(key);
+                    if (prior) {
+                      interruptedRoots.delete(key);
+                      const durationMs =
+                        globalThis.performance.now() - prior.at;
+                      if (durationMs <= 120_000)
+                        recordThreadDiagnostic({
+                          key: prior.connectionRef,
+                          scope,
+                          source: 'ws',
+                          status: 'recovered',
+                          code: 'WS_RECONNECTED',
+                          durationMs,
+                        });
+                    }
+                  }
+                }
                 if (
                   accountFrame?.type === 'directory' &&
                   (!publishedDirectory ||

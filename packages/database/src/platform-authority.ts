@@ -41,10 +41,30 @@ export async function requireCurrentPlatformAdmin(
   sql: Sql = getDatabase(),
   lock = true,
 ) {
+  await readCurrentPlatformAdmin(context, sql, lock);
+  return context.actor.id;
+}
+
+export async function lockCurrentPlatformAdminSession(
+  context: RequestContext,
+  tx: postgres.TransactionSql,
+) {
+  const checkedAt = performance.now();
+  const login = await readCurrentPlatformAdmin(context, tx, true);
+  return checkedAt + login.remaining_ms;
+}
+
+async function readCurrentPlatformAdmin(
+  context: RequestContext,
+  sql: Sql,
+  lock: boolean,
+) {
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   const actor = context.actor.id;
-  const [session] = await sql`select s.id,u.email from allrice_sessions s
+  const [session] = await sql<{ email: string; remaining_ms: number }[]>`
+    select u.email, (1000 * extract(epoch from (s.expires_at - clock_timestamp())))::float8 as remaining_ms
+    from allrice_sessions s
     join allrice_users u on u.id=s.user_id and u.status='active'
     where s.id=${UuidSchema.parse(context.sessionId)} and s.user_id=${actor}
       and s.revoked_at is null and s.expires_at>clock_timestamp()
@@ -53,5 +73,5 @@ export async function requireCurrentPlatformAdmin(
   // locks that version until its transaction finishes.
   if (!session || !platformAdminEmail(session.email))
     throw new DataAccessError('authorization_denied');
-  return actor;
+  return session;
 }

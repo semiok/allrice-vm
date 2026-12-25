@@ -642,6 +642,7 @@ export type AccountEntryView = AccountEntryIdentity & {
   );
 
 async function renderAccountEntry(request: Request, input: BrowserRequest) {
+  const started = performance.now();
   const parsed = parseAccountEntryQuery(new URL(request.url).searchParams);
   if (!parsed) return reply(new Response(null, { status: 400 }));
   const { context, token, signal } = input;
@@ -654,7 +655,24 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     selectors,
   } = parsed;
   const identity = { organizationId, sessionId };
-  function entryFailure(status: ReturnType<typeof accountEntryFailureStatus>) {
+  function entryFailure(
+    status: ReturnType<typeof accountEntryFailureStatus>,
+    local = false,
+  ) {
+    if (
+      local &&
+      !signal.aborted &&
+      (status === 'sign-in' || status === 'denied')
+    )
+      recordLocalEntryDenial(
+        new DataAccessError(
+          status === 'sign-in'
+            ? 'authentication_required'
+            : 'authorization_denied',
+        ),
+        context,
+        started,
+      );
     return reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
@@ -679,7 +697,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         (await findDEntryEmployee(context)) ??
         (await findDEntryCreationWorkspace(context));
       signal.throwIfAborted();
-      if (!found) return entryFailure('denied');
+      if (!found) return entryFailure('denied', true);
       return reply(
         new Response(null, {
           status: 409,
@@ -687,7 +705,10 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         }),
       );
     } catch (error) {
-      return entryFailure(accountEntryFailureStatus(error));
+      return entryFailure(
+        accountEntryFailureStatus(error),
+        !(error instanceof DEntryWorkerProblem),
+      );
     }
   }
 
@@ -717,7 +738,9 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       if (!selection) {
         const creationWorkspace = await findDEntryCreationWorkspace(scope);
         if (!creationWorkspace)
-          return scope === context ? entryFailure('denied') : recoverDefault();
+          return scope === context
+            ? entryFailure('denied', true)
+            : recoverDefault();
         if (reported) return entryFailure(reported);
         signal.throwIfAborted();
         selection = await retryPgConcurrency(
@@ -843,7 +866,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     if (signal.aborted) return reply(new Response(null, { status: 499 }));
     const status = accountEntryFailureStatus(error);
     if (status === 'denied' && workspaceId) return recoverDefault();
-    return entryFailure(status);
+    return entryFailure(status, !(error instanceof DEntryWorkerProblem));
   }
 }
 

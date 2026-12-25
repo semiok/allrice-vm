@@ -3397,6 +3397,7 @@ export function createDEntryAccountWorkbenchHandlers(
           if (
             prior?.threadId &&
             pin &&
+            !publicationPeer &&
             options?.rootFollow &&
             sources.some(({ threadId }) => threadId === prior.threadId) &&
             performance.now() - prior.started <= 120_000 &&

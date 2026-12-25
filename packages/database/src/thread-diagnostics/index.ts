@@ -7,7 +7,11 @@ import {
 } from '@allrice/contracts/thread-diagnostics';
 import { getDatabase } from '../core/client.ts';
 import { DataAccessError } from '../data.ts';
-import { requireCurrentPlatformAdmin } from '../platform-authority.ts';
+import {
+  lockCurrentPlatformAdminSession,
+  requireCurrentPlatformAdmin,
+} from '../platform-authority.ts';
+import { withDEntryAccountReadPublication } from '../d-entry-account-host.ts';
 
 export { recordThreadDiagnostic, threadDiagnosticScope } from './collector.ts';
 
@@ -154,6 +158,7 @@ export async function readThreadJournalPin(
   diagnosticId: string,
   db: postgres.ISql = getDatabase(),
   leaseOwner?: string,
+  forPublication = false,
 ) {
   const pins = await db<
     {
@@ -193,6 +198,7 @@ export async function readThreadJournalPin(
     where d.id=${diagnosticId} and d.category is not null
       and (${leaseOwner ?? null}::uuid is null or v.lease_owner=${leaseOwner ?? null}::uuid)
     limit 2
+    ${forPublication ? db`for share of o,w,v,c,s nowait` : db``}
   `;
   return pins.length === 1 ? pins[0]! : null;
 }
@@ -203,4 +209,41 @@ export type ThreadJournalPin = NonNullable<
 /** Internal publication proof. No address fields travel to the browser. */
 export function threadJournalPublicationKey(pin: ThreadJournalPin) {
   return createHash('sha256').update(JSON.stringify(pin)).digest('hex');
+}
+
+export async function publishThreadTrajectory(
+  context: RequestContext,
+  diagnosticId: string,
+  pin: string | null,
+  portalExpiresAt: number | undefined,
+  signal: AbortSignal,
+  enqueue: () => void,
+) {
+  await withDEntryAccountReadPublication(
+    getDatabase(),
+    signal,
+    async (tx, publication) => {
+      const expiresAt = await lockCurrentPlatformAdminSession(context, tx);
+      if (pin) {
+        // Platform operator first. Target locks fail immediately if a tenant or
+        // VM writer holds conflicting locks. No socket wait occurs in this scope.
+        const current = await readThreadJournalPin(
+          diagnosticId,
+          tx,
+          undefined,
+          true,
+        );
+        if (!current || threadJournalPublicationKey(current) !== pin)
+          throw new DataAccessError('not_found');
+      }
+      publication.publish(() => {
+        if (
+          performance.now() >= expiresAt ||
+          (portalExpiresAt !== undefined && Date.now() >= portalExpiresAt)
+        )
+          throw new DataAccessError('authentication_required');
+        enqueue();
+      });
+    },
+  );
 }

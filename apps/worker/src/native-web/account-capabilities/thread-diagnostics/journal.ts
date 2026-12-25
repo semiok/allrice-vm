@@ -267,7 +267,6 @@ export function projectThreadJournal(
           code,
         });
         requestedAt = undefined;
-        stepStart = undefined;
         break;
       }
       case 'tool/call':
@@ -286,12 +285,9 @@ export function projectThreadJournal(
         const message = fields(data.message);
         const error = fields(data.error);
         const key = message.toolCallId;
+        const blocks = textBlocks(message);
         push('tool', 'tool/result', {
-          text:
-            textBlocks(message)
-              .map((value) => summary(value))
-              .join('\n')
-              .slice(0, 2_000) || null,
+          text: redact(blocks.map(summary).join('\n')) || null,
           code:
             errorCode(error.code) ??
             (message.isError === true ? 'TOOL_ERROR' : null),

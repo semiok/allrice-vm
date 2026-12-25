@@ -1057,7 +1057,13 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             ).resolves.toMatchObject({ id, outcome: 'unknown' });
         });
         const blocked = await f.invoke('send_email', 'blocked', args);
-        expect(blocked.result?._meta?.[accountMcpResultKey]?.unknown).toBe(id);
+        expect(blocked.result?._meta?.[accountMcpResultKey]).toMatchObject({
+          notDispatched: true,
+        });
+        expect(
+          blocked.result?._meta?.[accountMcpResultKey]?.unknown,
+        ).toBeUndefined();
+        expect(JSON.stringify(blocked.result)).toContain(`/receipts/${id}`);
         expect(provider).not.toHaveBeenCalled();
         const [original] =
           await f.db`select outcome from allrice_user_mcp_operation_receipts where id=${id}`;
@@ -1277,8 +1283,14 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           (await readMcpRuntimeReceipt(f.context, 'gmail', null, f.db))?.id,
         ).toBe(receiptId);
         const repeat = await f.invoke('send_email', 'new-call', args);
-        expect(repeat.result?._meta?.[accountMcpResultKey]?.unknown).toBe(
-          receiptId,
+        expect(repeat.result?._meta?.[accountMcpResultKey]).toMatchObject({
+          notDispatched: true,
+        });
+        expect(
+          repeat.result?._meta?.[accountMcpResultKey]?.unknown,
+        ).toBeUndefined();
+        expect(JSON.stringify(repeat.result)).toContain(
+          `/receipts/${receiptId}`,
         );
         expect(provider).toHaveBeenCalledOnce();
         expect(

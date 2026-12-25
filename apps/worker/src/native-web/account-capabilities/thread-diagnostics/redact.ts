@@ -87,20 +87,29 @@ export function redactTrajectoryValue(
         return hidden;
       return item.slice(0, 12).map((part) => project(part, depth + 1));
     }
-    if (item && typeof item === 'object')
+    if (item && typeof item === 'object') {
+      const entries = Object.entries(item);
+      if (
+        entries.some(
+          ([key, named]) =>
+            /^(?:name|key|label|header|field|parameter|type)$/i.test(key) &&
+            typeof named === 'string' &&
+            secretField.test(named.replace(/[^a-z0-9]/gi, '')),
+        )
+      )
+        return hidden;
       return Object.fromEntries(
-        Object.entries(item)
-          .slice(0, 16)
-          .map(([key, nested]) => {
-            const name = redactTrajectoryText(key, privateText).slice(0, 64);
-            return [
-              name,
-              secretField.test(key.replace(/[^a-z0-9]/gi, ''))
-                ? hidden
-                : project(nested, depth + 1),
-            ];
-          }),
+        entries.slice(0, 16).map(([key, nested]) => {
+          const name = redactTrajectoryText(key, privateText).slice(0, 64);
+          return [
+            name,
+            secretField.test(key.replace(/[^a-z0-9]/gi, ''))
+              ? hidden
+              : project(nested, depth + 1),
+          ];
+        }),
       );
+    }
     return null;
   }
   return JSON.stringify(project(value)).slice(0, 2_000);

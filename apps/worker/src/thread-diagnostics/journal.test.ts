@@ -128,7 +128,24 @@ it('redacts credentials and system text across user, assistant and tool content'
       time: 4,
       data: {
         name: 'mcp_tool',
-        arguments: { query: 'fact', encrypted_credentials: secret },
+        arguments: {
+          query: 'fact',
+          encrypted_credentials: secret,
+          fields: [{ name: 'password', value: 'demo123' }],
+        },
+      },
+    },
+    {
+      type: 'tool/result',
+      time: 6,
+      data: {
+        message: {
+          role: 'tool',
+          content: [
+            { type: 'text', text: 'This is the private full runtime' },
+            { type: 'text', text: 'instruction with reference code 234.' },
+          ],
+        },
       },
     },
     {
@@ -146,7 +163,7 @@ it('redacts credentials and system text across user, assistant and tool content'
   expect(transcript).toContain('请核对结果');
   expect(transcript).toContain('结果已经核对');
   expect(transcript).toContain('fact');
-  for (const value of [secret, rawSystem])
+  for (const value of [secret, rawSystem, 'demo123', 'reference code 234'])
     expect(transcript).not.toContain(value);
   expect(
     redactTrajectoryText(

@@ -17,6 +17,7 @@ import { GET as trajectory } from '../api/v1/admin/thread-diagnostics/[id]/route
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import * as client from '../../../../packages/database/src/core/client.ts';
 import { createThreadTrajectoryHttp } from '../../../worker/src/thread-diagnostics/http.ts';
+import { handleMcpServicesHttpPublication } from '../../../server/mcp-services-publication.mjs';
 
 const store = vi.hoisted(() => ({ token: '' }));
 vi.mock('next/headers', () => ({
@@ -51,11 +52,25 @@ suite(
       const gate = new Promise<void>((resolve) => {
         release = resolve;
       });
+      let holdWorkerReply = false;
+      let workerStatus: number | undefined;
+      const fetch = globalThis.fetch.bind(globalThis);
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (input, init) => {
+        const response = await fetch(input, init);
+        if (
+          holdWorkerReply &&
+          input instanceof URL &&
+          input.pathname === '/internal/thread-trajectory'
+        ) {
+          workerStatus = response.status;
+          entered();
+          await gate;
+        }
+        return response;
+      });
       const serveTrajectory = createThreadTrajectoryHttp(
         async () => ({
           async read() {
-            entered();
-            await gate;
             return {
               journal: 'available',
               pin: '9'.repeat(64),
@@ -96,47 +111,52 @@ suite(
       const requested: string[] = [];
       let org: { id: string; name: string } | undefined;
       const server = createServer(async (req, res) => {
-        try {
-          const url = new URL(req.url!, origin);
-          if (url.pathname.startsWith('/api/')) {
-            requested.push(url.pathname);
-            const request = new Request(url, {
-              headers: req.headers as Record<string, string>,
-            });
-            const detail = url.pathname.split('/')[5];
-            const reply =
-              url.pathname === '/api/v1/admin/organizations'
-                ? Response.json({
-                    organizations: org ? [org] : [],
-                    nextCursor: null,
-                  })
-                : detail
-                  ? await trajectory(request, {
-                      params: Promise.resolve({ id: detail }),
+        await handleMcpServicesHttpPublication(req, res, async () => {
+          try {
+            const url = new URL(req.url!, origin);
+            if (url.pathname.startsWith('/api/')) {
+              requested.push(url.pathname);
+              const request = new Request(url, {
+                headers: req.headers as Record<string, string>,
+              });
+              const detail = url.pathname.split('/')[5];
+              const reply =
+                url.pathname === '/api/v1/admin/organizations'
+                  ? Response.json({
+                      organizations: org ? [org] : [],
+                      nextCursor: null,
                     })
-                  : await statistics(request);
-            res.writeHead(reply.status, Object.fromEntries(reply.headers));
-            res.end(await reply.text());
-          } else if (
-            url.pathname === '/app.css' ||
-            url.pathname === '/app.js'
-          ) {
-            const css = url.pathname.endsWith('.css');
-            res.setHeader('content-type', css ? 'text/css' : 'text/javascript');
-            res.end(
-              built.outputFiles?.find((f: { path: string }) =>
-                f.path.endsWith(css ? '.css' : '.js'),
-              )?.text,
-            );
-          } else {
-            res.setHeader('content-type', 'text/html; charset=utf-8');
-            res.end(
-              '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0}</style><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script></html>',
-            );
+                  : detail
+                    ? await trajectory(request, {
+                        params: Promise.resolve({ id: detail }),
+                      })
+                    : await statistics(request);
+              res.writeHead(reply.status, Object.fromEntries(reply.headers));
+              res.end(await reply.text());
+            } else if (
+              url.pathname === '/app.css' ||
+              url.pathname === '/app.js'
+            ) {
+              const css = url.pathname.endsWith('.css');
+              res.setHeader(
+                'content-type',
+                css ? 'text/css' : 'text/javascript',
+              );
+              res.end(
+                built.outputFiles?.find((f: { path: string }) =>
+                  f.path.endsWith(css ? '.css' : '.js'),
+                )?.text,
+              );
+            } else {
+              res.setHeader('content-type', 'text/html; charset=utf-8');
+              res.end(
+                '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><style>body{margin:0}</style><link rel="stylesheet" href="/app.css"><div id="root"></div><script src="/app.js"></script></html>',
+              );
+            }
+          } catch {
+            res.writeHead(500).end();
           }
-        } catch {
-          res.writeHead(500).end();
-        }
+        });
       });
       let browser: Browser | undefined;
       try {
@@ -248,7 +268,8 @@ suite(
             'model','2026-12-25T01:00:00Z','external','failed','PROVIDER_FAILED'
           )`;
         store.token = login.token;
-        const response = fetch(
+        holdWorkerReply = true;
+        const response = globalThis.fetch(
           origin + '/api/v1/admin/thread-diagnostics/' + bound,
           {
             headers: { cookie: 'fixture_session=' + login.token },
@@ -263,6 +284,7 @@ suite(
             ).unref(),
           ),
         ]);
+        expect(workerStatus).toBe(200);
         await revokeSession(login.token);
         release();
         const revoked = await response;

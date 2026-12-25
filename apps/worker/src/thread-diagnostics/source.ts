@@ -112,10 +112,7 @@ export function createStoppedThreadJournalReader(
           try {
             bytes = await inspect(journalName + '.zstd');
           } catch (error) {
-            if (
-              !(error instanceof PersonVmError) ||
-              !['PROVIDER_FAILED', 'NOT_FOUND'].includes(error.code)
-            )
+            if (!(error instanceof PersonVmError) || error.code !== 'NOT_FOUND')
               throw error;
             await assertStopped();
             compressed = false;

@@ -12,7 +12,7 @@ suite('stopped journal physical lease', () => {
   it('excludes a competing startup without a SQL transaction during disk I/O', async () => {
     const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
     const store = new PostgresPersonVmStore(() =>
-      createDedicatedDatabase(fixture.db, { max: 1 }),
+      createDedicatedDatabase(fixture.db),
     );
     const pin: ThreadJournalPin = {
       personId: randomUUID(),
