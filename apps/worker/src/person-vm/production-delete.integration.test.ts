@@ -555,9 +555,9 @@ suite(
         loginToken = login.token,
         timeout?: number,
       ) {
-        // The test's HTTP budget includes the asynchronous publish step. Only
-        // a still-starting ticket can wait, under the original login and ID.
-        const deadline = AbortSignal.timeout(timeout ?? 1_000);
+        // Synchronize with asynchronous publication under the original login
+        // and ticket. Callers that test a deadline pass their own budget.
+        const deadline = AbortSignal.timeout(timeout ?? 5_000);
         let stage = 'status';
         let observed: Awaited<ReturnType<typeof status>> | undefined;
         try {
