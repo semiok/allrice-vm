@@ -329,6 +329,7 @@ async function checkBindingAuthority(
   transaction: Transaction,
   context: RuntimePolicyPrincipal,
   input: unknown,
+  browserWorkspaceWrite = false,
 ) {
   const binding = RuntimeActionBindingSchema.parse(input);
   if (
@@ -351,7 +352,9 @@ async function checkBindingAuthority(
       binding.action === 'local.browser.act' ||
       binding.action === 'local.browser.observe'
     ) {
-      await checkDEntryBrowserRun(transaction, context, binding);
+      await checkDEntryBrowserRun(transaction, context, binding, {
+        workspaceWrite: browserWorkspaceWrite,
+      });
     } else if (binding.execution.targetKind === 'cloud_sandbox') {
       await checkCloudBindingAuthority(transaction, context, binding);
     } else {
@@ -548,11 +551,13 @@ async function checkBinding(
   context: RuntimePolicyPrincipal,
   input: unknown,
   resolveCurrentBinding: RuntimePolicyOptions['resolveCurrentBinding'],
+  browserWorkspaceWrite = false,
 ) {
   const { binding, policyExpiresAt } = await checkBindingAuthority(
     transaction,
     context,
     input,
+    browserWorkspaceWrite,
   );
   if (typeof resolveCurrentBinding !== 'function')
     throw new RuntimePolicyError('execution_adapter_missing');
@@ -607,7 +612,10 @@ async function lockPolicyBindingOperations(
 }
 
 export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
-  const admit: RuntimeLedgerAdmission = async (input) => {
+  const admit = async (
+    input: Parameters<RuntimeLedgerAdmission>[0],
+    browserWorkspaceWrite: boolean,
+  ): ReturnType<RuntimeLedgerAdmission> => {
     const { transaction } = input;
     const permitsPending = input.phase === 'create' || input.phase === 'replay';
     await lockPolicyBindingOperations(
@@ -622,6 +630,7 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
       options.context,
       input.binding,
       options.resolveCurrentBinding,
+      browserWorkspaceWrite,
     );
     const memberAutomation =
       input.phase === 'create'
@@ -749,9 +758,13 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
     if (row.runtime_expires_at <= completedAt)
       throw new RuntimePolicyError('approval_invalid_or_stale');
   };
-  return async (input: Parameters<typeof admit>[0]) => {
+  return async (
+    input: Parameters<RuntimeLedgerAdmission>[0],
+    // A5 writers acquire the workspace write lock on their first authority read.
+    { browserWorkspaceWrite = false } = {},
+  ) => {
     await options.lockCurrentBinding?.(input);
-    const result = await admit(input);
+    const result = await admit(input, browserWorkspaceWrite);
     await options.assertFinalBinding?.(input);
     return result;
   };

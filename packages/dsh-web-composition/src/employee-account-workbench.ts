@@ -51,6 +51,7 @@ import {
 } from '../../../apps/web/app/chatflow/employee-instances';
 import {
   findAccountWorkbenchRoot,
+  isAccountDraftRestoreUnavailable,
   isAccountPreviousDraftPending,
   isAccountThreadDataUnavailable,
   type AccountWorkbenchDirectory,
@@ -202,7 +203,7 @@ export type AccountNativeDraftView = {
   readonly hasSession: boolean;
 };
 
-type AdoptFreshDraft = (
+export type AdoptDraftView = (
   view: AbortSignal,
   canSend: () => boolean,
 ) => (() => Promise<boolean>) | undefined;
@@ -321,7 +322,7 @@ export interface EmployeeAccountWorkbenchPort {
       ) => AccountNativeDraftView | undefined;
       readonly onDraftViewLease?: (
         root: AccountWorkbenchRoot,
-        adopt: AdoptFreshDraft,
+        adopt: AdoptDraftView,
         kind: 'fresh' | 'restored',
       ) => void;
       readonly onBlankReuseClaimed?: (
@@ -402,6 +403,44 @@ declare module '@deepseek-ai/cordis' {
   interface Context {
     allriceEmployeeAccountSelection: EmployeeAccountSelection;
     allriceWorkbenchQueries?: EmployeeWorkbenchQueryHub;
+  }
+}
+
+export async function waitForStartupHistory(
+  sessions: Pick<Context['sessions'], 'binding' | 'retainInfo'>,
+  id: SessionReference['sessionId'],
+  binding: SessionBinding,
+  signal: AbortSignal,
+) {
+  signal.throwIfAborted();
+  const retained = sessions.retainInfo(id);
+  const cleanup: (() => void)[] = [];
+  try {
+    return await new Promise<SessionBinding | undefined>((resolve, reject) => {
+      const abort = () => reject(signal.reason);
+      const update = () => {
+        if (signal.aborted) return abort();
+        if (
+          sessions.binding(id) !== binding ||
+          !retained.getSnapshot().retainedBy.mainView
+        )
+          return resolve(undefined);
+        const state = binding.session.getSnapshot();
+        if (
+          state.removed ||
+          state.openState === 'open' ||
+          state.openState === 'error'
+        )
+          resolve(binding);
+      };
+      cleanup.push(binding.session.subscribe(update));
+      cleanup.push(retained.subscribe(update));
+      signal.addEventListener('abort', abort, { once: true });
+      cleanup.push(() => signal.removeEventListener('abort', abort));
+      update();
+    });
+  } finally {
+    for (const off of cleanup) off();
   }
 }
 
@@ -500,6 +539,7 @@ export function bindEmployeeAccountWorkbench(
       let retryView: {
         root?: AccountWorkbenchRoot;
         draftScope?: EmployeeDraftHandoffScope;
+        canRestore?(): boolean;
         resume(): void;
         withdraw?(): void;
         abandonUnconfirmed?: boolean;
@@ -820,7 +860,8 @@ export function bindEmployeeAccountWorkbench(
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
       function RetrySessionPanel() {
         const retry = useSyncExternalStore(subscribe, () =>
-          retryView?.draftScope && !canRetryDraft(retryView.draftScope)
+          retryView?.canRestore?.() === false ||
+          (retryView?.draftScope && !canRetryDraft(retryView.draftScope))
             ? null
             : retryView,
         );
@@ -2339,7 +2380,7 @@ export function bindEmployeeAccountWorkbench(
         settleStagedDraft?: (claimed: boolean) => void,
         restoredModel = false,
         persisted?: DraftInput,
-        adoptDraftLease?: AdoptFreshDraft,
+        adoptDraftLease?: AdoptDraftView,
         freshDraft = false,
       ) {
         if (
@@ -2864,7 +2905,7 @@ export function bindEmployeeAccountWorkbench(
         let draftViewLease:
           | {
               root: AccountWorkbenchRoot;
-              adopt: AdoptFreshDraft;
+              adopt: AdoptDraftView;
               kind: 'fresh' | 'restored';
             }
           | undefined;
@@ -2983,26 +3024,53 @@ export function bindEmployeeAccountWorkbench(
             };
             let reason: unknown;
             try {
-              const startupState =
+              const startupBinding =
                 attempt === 0 && currentStartup(root)
-                  ? native.sessions.binding(id)?.session.getSnapshot()
+                  ? native.sessions.binding(id)
                   : undefined;
+              const startupRetention = startupBinding
+                ? native.sessions.retainInfo(id).getSnapshot()
+                : undefined;
+              const startupState = startupRetention?.connectionCount
+                ? startupBinding?.session.getSnapshot()
+                : undefined;
               if (startupState?.openState === 'error' && startupState.openError)
                 throw startupState.openError;
               markAccountRootTiming(root.signal, 'retainStart');
-              reference = native.sessions.retain(id, {
-                source: 'allriceAccountOpening',
-                signal: preparing,
-              });
-              scope.addEventListener('abort', release, { once: true });
-              scope.throwIfAborted();
-              // Guide readiness is independent of native history.
-              if (attempt === 0 && preparingNew)
-                void guideCatalog?.prepare(root, scope)?.catch(() => {});
-              const [binding] = await Promise.all([
-                reference.ready,
-                preparingNew ? port.blankCreationIntent?.(root) : undefined,
-              ]);
+              let binding: SessionBinding | undefined;
+              if (startupBinding && startupRetention?.retainedBy.mainView) {
+                // Stock retain publishes the catalog before calling open.
+                // Let that reference own the first read and share its result.
+                binding = await waitForStartupHistory(
+                  native.sessions,
+                  id,
+                  startupBinding,
+                  preparing,
+                );
+              }
+              preparing.throwIfAborted();
+              if (!binding && stopped) throw expired;
+              const waitedState = binding?.session.getSnapshot();
+              if (
+                !binding ||
+                native.sessions.binding(id) !== binding ||
+                (!waitedState?.removed && waitedState?.openState !== 'error')
+              ) {
+                // Keep the history connected until the workbench commits it.
+                reference = native.sessions.retain(id, {
+                  source: 'allriceAccountOpening',
+                  signal: preparing,
+                });
+                scope.addEventListener('abort', release, { once: true });
+                scope.throwIfAborted();
+                // Guide readiness is independent of native history.
+                if (attempt === 0 && preparingNew)
+                  void guideCatalog?.prepare(root, scope)?.catch(() => {});
+                [binding] = await Promise.all([
+                  reference.ready,
+                  preparingNew ? port.blankCreationIntent?.(root) : undefined,
+                ]);
+              }
               preparing.throwIfAborted();
               const state = binding.session.getSnapshot();
               if (state.removed)
@@ -3529,6 +3597,15 @@ export function bindEmployeeAccountWorkbench(
               return;
             }
           }
+          if (options.restoreOnly && isAccountThreadDataUnavailable(reason)) {
+            const retired = activeRoot();
+            if (retired?.target.threadId === reason.threadId) {
+              dispatched = false;
+              current.abort();
+              withdrawCurrent(false, true, retired);
+              return;
+            }
+          }
           if (
             isAccountThreadDataUnavailable(reason) &&
             !create &&
@@ -3556,20 +3633,21 @@ export function bindEmployeeAccountWorkbench(
           if (recover || (preparingNew && !denied && source !== 'plugin')) {
             const target = recover ? root.target : selection;
             const prefill = request?.prefill;
+            const canRestore = () =>
+              !isAccountDraftRestoreUnavailable(reason) &&
+              !!restoredThreadId &&
+              !!restorationVersion &&
+              employeeFor(selection.employeeInstanceId)?.currentVersion.id ===
+                restorationVersion;
             let withdrawing = false;
             const next = {
               root: recover && !preparingNew ? root : undefined,
               draftScope:
                 recover && preparingNew ? draftScope(root) : undefined,
+              ...(options.restoreOnly && { canRestore }),
               resume() {
                 if (options.restoreOnly) {
-                  if (
-                    !restoredThreadId ||
-                    !restorationVersion ||
-                    employeeFor(selection.employeeInstanceId)?.currentVersion
-                      .id !== restorationVersion
-                  )
-                    return;
+                  if (!canRestore()) return;
                   void select(
                     { ...selection, threadId: restoredThreadId },
                     true,

@@ -7,6 +7,58 @@ import {
   createControlledBrowserRenderer,
 } from './index.js';
 
+it('joins repeated closes and still closes Chromium before the proxy if context close fails', async () => {
+  const order: string[] = [];
+  let finishContext!: () => void;
+  const stalled = new Promise<void>((resolve) => {
+    finishContext = resolve;
+  });
+  const driver = await createControlledBrowserRenderer(
+    {
+      newPage: async () => ({
+        setDefaultTimeout() {},
+        setDefaultNavigationTimeout() {},
+      }),
+      on() {},
+      async routeWebSocket() {},
+      async route() {},
+      async close() {
+        order.push('context');
+        await stalled;
+        throw Error('context close failed');
+      },
+    } as unknown as BrowserContext,
+    {
+      async close() {
+        order.push('browser');
+      },
+    } as Browser,
+    {
+      profileId: randomUUID(),
+      profile: BrowserProfileSchema.parse({
+        version: 1,
+        origins: ['https://example.com'],
+      }),
+      authorizeUrl: () => true,
+      assertCurrent: async () => {},
+      requestStarted: () => () => {},
+      requestSent: () => {},
+      requestApproval: async () => ({ complete: async () => {} }),
+    },
+    async () => {
+      order.push('proxy');
+    },
+  );
+  const first = driver.close();
+  const second = driver.close();
+  expect(second).toBe(first);
+  expect(order).toEqual(['context']);
+  finishContext();
+  await expect(first).rejects.toThrow('BROWSER_STOP_UNCONFIRMED');
+  await expect(second).rejects.toThrow('BROWSER_STOP_UNCONFIRMED');
+  expect(order).toEqual(['context', 'browser', 'proxy']);
+});
+
 describe('click retains its bounded causal navigation barrier', () => {
   it.each(['commit', 'reject', 'no-navigation'] as const)(
     'does not confuse mouse dispatch with navigation completion: %s',
@@ -30,10 +82,10 @@ describe('click retains its bounded causal navigation barrier', () => {
       const handle = {
         isVisible: async () => true,
         dispose: async () => {},
-        evaluate: async (_fn: unknown, id?: string) =>
-          id
+        evaluate: async (_fn: unknown, selection?: { id: string }) =>
+          selection
             ? {
-                id,
+                id: selection.id,
                 tag: 'button',
                 inputType: '',
                 sensitive: false,

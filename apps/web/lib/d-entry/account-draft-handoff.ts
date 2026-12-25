@@ -15,6 +15,7 @@ import {
   revokedLoginSessionHeader,
 } from './auth-authority-broadcast';
 export const accountIntentStore = 'intents';
+export const accountBlankIntentPrefix = 'allrice:account-new:';
 const accountIntentDatabase = 'allrice-account-new';
 export const accountDraftContinuationKey =
   'allrice:account-draft-continuation:v1';
@@ -731,6 +732,11 @@ export async function clearLoginDraftHandoffs(
     await updateDraftStore((store) => {
       const prefix = loginDraftPrefix(login);
       store.delete(IDBKeyRange.bound(prefix, prefix + '\uffff'));
+      for (const id of new Set([login, loginSessionId])) {
+        const intents =
+          accountBlankIntentPrefix + '[' + JSON.stringify(id) + ',';
+        store.delete(IDBKeyRange.bound(intents, intents + '\uffff'));
+      }
       if (legacyId) store.delete(legacyKey + ':' + legacyId);
     });
   } catch {

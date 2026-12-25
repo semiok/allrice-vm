@@ -1,0 +1,272 @@
+import {
+  BrowserProfileSchema,
+  sidebarBrowserEnabled,
+  sidebarBrowserView,
+  type DEntryIdentity,
+  type SidebarBrowserBinding,
+} from '@allrice/contracts';
+import type { Sql, TransactionSql } from 'postgres';
+import { getDatabase } from './core/client.ts';
+import { browserControlEnabled } from './browser-control-authority.ts';
+import {
+  hasVocationalBrowserSkillFromFacts,
+  vocationalBrowserSkillFactsQuery,
+} from './employees/development-cloud-grants.ts';
+
+type Availability = 'available' | 'unavailable' | 'denied';
+
+type AvailabilityRow = {
+  online: boolean;
+  entitled: boolean;
+  has_grant: boolean;
+  default_target: { state: string; profile: unknown } | null;
+};
+
+function sidebarBrowserAvailabilityQuery(
+  db: Sql | TransactionSql,
+  identity: DEntryIdentity,
+) {
+  return db<AvailabilityRow[]>`
+    with grants as (
+      select g.enabled and g.revoked_at is null
+        and g.profile->>'network' is distinct from 'local_sites'
+        and t.id is not null and t.state<>'revoked' as entitled,
+        t.state='online' and (t.metadata->>'healthManaged' is distinct from 'true'
+          or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp()) as online
+      from allrice_browser_control_grants g
+      left join allrice_execution_targets t on t.id=g.target_id
+        and t.organization_id=g.organization_id and t.workspace_id=g.workspace_id
+        and t.kind='cloud_sandbox' and t.capabilities ? 'browser.navigate'
+      where g.organization_id=${identity.organizationId} and g.workspace_id=${identity.workspaceId}
+        and g.owner_id=${identity.personId} and g.transport='cloud'
+    )
+    select coalesce(bool_or(entitled and online),false) as online,
+      coalesce(bool_or(entitled),false) as entitled,
+      count(*)>0 as has_grant,
+      case when count(*)=0 then (
+        select jsonb_build_object('state',state,'profile',metadata->'browserProfile')
+        from allrice_execution_targets
+        where organization_id=${identity.organizationId} and workspace_id=${identity.workspaceId}
+          and kind='cloud_sandbox' and metadata->>'managedBy'='allrice'
+          and (target_key='allrice.cloud.browser' or capabilities ? 'browser.navigate')
+        order by (state<>'revoked') desc,(state='online') desc,created_at desc,id limit 1
+      ) end as default_target
+    from grants`;
+}
+
+function sidebarBrowserAvailability(authority: AvailabilityRow): Availability {
+  if (!authority.entitled) {
+    // Health publication can provision the first target and grant for an
+    // eligible employee. Explicitly disabled authority stays denied.
+    const target = authority.default_target;
+    if (authority.has_grant || target?.state === 'revoked') return 'denied';
+    if (target?.state === 'online') {
+      const profile = BrowserProfileSchema.safeParse(target.profile);
+      if (!profile.success || profile.data.network === 'local_sites')
+        return 'denied';
+    }
+  }
+  return authority.online ? 'available' : 'unavailable';
+}
+
+type Row = {
+  id: string;
+  grant_id: string;
+  target_id: string;
+  control_fence: number;
+  state: string;
+  task_status: string;
+  address: string | null;
+  occupying_employee: string | null;
+};
+
+function sidebarBrowserRowQuery(
+  db: Sql | TransactionSql,
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
+) {
+  const authority = db`
+    r.state='running' and t.cancel_requested_at is null and w.expires_at>clock_timestamp()
+    and g.owner_id=w.owner_id and g.version=w.grant_version and g.enabled and g.revoked_at is null
+    and g.transport='cloud' and g.profile=w.profile
+    and g.profile->>'network' is distinct from 'local_sites' and execution.id is not null
+    and o.id is not null and o.snapshot->>'cancelRequestId' is null`;
+  const live = db`
+    (${authority}) and t.status='running'
+    and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()
+    and coalesce(t.started_at,clock_timestamp())+execution.timeout_seconds*interval '1 second'>clock_timestamp()`;
+  const queued = db`
+    (${authority}) and t.status='queued' and w.state='starting'
+    and (o.snapshot->>'status' in ('ready','waiting_user') or
+      (o.snapshot->>'status' in ('dispatched','running') and o.lease_expires_at>clock_timestamp()))`;
+  const closing = db`
+    o.lease_expires_at>clock_timestamp()
+    and o.snapshot->>'status' in ('dispatched','running','cancel_requested')`;
+  return db<Row[]>`
+    select w.id,w.grant_id,t.target_id,w.control_fence,t.status task_status,
+      case when w.stopped_at is null and case
+        when w.state='close_pending' then not coalesce((${closing}),false)
+        when w.state='closed' then t.status='running' and not coalesce((${live}),false)
+        when w.state='unknown' then false
+        else not coalesce((${live}) or (${queued}),false)
+        end then 'unknown' else w.state end state,
+      case when w.state='agent' and (${live}) then w.observation->>'url' end address,
+      case when (${queued}) and o.snapshot->>'status'<>'waiting_user' then (
+        select left(coalesce(employee.profile->>'name',version.name),200)
+        from allrice_runs active_run
+        join allrice_managed_browser_tasks busy on busy.run_id=active_run.id
+          and busy.organization_id=active_run.organization_id and busy.workspace_id=active_run.workspace_id
+          and busy.status='running'
+        left join allrice_browser_workspaces peer on peer.a5_call_id=busy.a5_call_id and peer.task_id=busy.id
+          and peer.owner_id=w.owner_id and peer.organization_id=w.organization_id and peer.workspace_id=w.workspace_id
+        left join allrice_browser_workspaces legacy on busy.a5_call_id is null
+          and legacy.job_id=busy.job_id and legacy.job_attempt=busy.job_attempt and legacy.task_id=busy.id
+          and legacy.owner_id=w.owner_id and legacy.organization_id=w.organization_id and legacy.workspace_id=w.workspace_id
+        join allrice_chat_sessions thread on thread.id=coalesce(peer.session_id,legacy.session_id)
+          and thread.owner_id=w.owner_id and thread.organization_id=w.organization_id and thread.workspace_id=w.workspace_id
+        join allrice_employee_instances employee on employee.id=thread.employee_instance_id
+          and employee.owner_id=w.owner_id and employee.organization_id=w.organization_id and employee.workspace_id=w.workspace_id
+        join allrice_employee_versions version on version.id=employee.creation_version_id
+        where active_run.owner_id=w.owner_id and active_run.organization_id=w.organization_id
+          and active_run.workspace_id=w.workspace_id and coalesce(peer.id,legacy.id)<>w.id
+          and peer.stopped_at is null and legacy.stopped_at is null
+        order by busy.started_at,busy.id limit 1
+      ) end occupying_employee
+    from allrice_browser_workspaces w
+    join allrice_managed_browser_tasks t on t.id=w.task_id and t.a5_call_id=w.a5_call_id
+    join allrice_run_events e on e.id=w.a5_call_id and e.run_id=w.run_id
+    join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
+      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id
+    join allrice_browser_control_grants g on g.id=w.grant_id
+      and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id
+    left join allrice_execution_targets execution on execution.id=g.target_id and execution.id=t.target_id
+      and execution.organization_id=w.organization_id and execution.workspace_id=w.workspace_id
+      and execution.kind='cloud_sandbox' and execution.state='online'
+      and execution.capabilities ? 'browser.navigate'
+      and (execution.metadata->>'healthManaged' is distinct from 'true'
+        or execution.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp())
+    left join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid
+      and o.run_id=w.run_id and o.organization_id=w.organization_id and o.workspace_id=w.workspace_id
+      and o.snapshot#>>'{binding,policy,snapshotId}'=e.id::text
+    where w.organization_id=${identity.organizationId} and w.workspace_id=${identity.workspaceId}
+      and w.owner_id=${identity.personId} and w.session_id=${identity.threadId}
+      and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+      and e.payload->>'loginSessionId'=${loginSessionId}
+      and e.payload#>>'{session,employeeInstanceId}'=${identity.employeeInstanceId}
+      and e.payload#>>'{session,preset,employeeRevision}'=${String(identity.employeeRevision)}
+      and e.payload#>>'{session,preset,employeeVersionId}'=${identity.employeeVersionId}
+      and e.payload#>>'{session,parentNativeSessionId}' is null
+      ${
+        target
+          ? db`and w.id=${target.id} and w.control_fence=${target.fence}
+            and w.state in ('agent','human','paused') and ${live}`
+          : db``
+      }
+    order by (w.stopped_at is null and (w.state<>'closed' or t.status='running')) desc,
+      (t.status='running' and w.state not in ('closed','unknown')) desc,
+      (w.state not in ('closed','unknown')) desc,w.created_at desc,w.id desc limit 1`;
+}
+
+/** Evaluate the login, employee capability and view in the same read snapshot.
+ * Targeted reads only need the exact execution grant, so skip tenant availability. */
+async function readCurrentSidebarBrowser(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  target: Pick<SidebarBrowserBinding, 'id' | 'fence'> | undefined,
+  db: Sql | TransactionSql,
+) {
+  if (
+    !sidebarBrowserEnabled() ||
+    !browserControlEnabled() ||
+    !identity.threadId
+  )
+    return null;
+  const [current] = await db<
+    {
+      browser: Row | null;
+      availability: AvailabilityRow | null;
+      skill: Parameters<typeof hasVocationalBrowserSkillFromFacts>[0];
+    }[]
+  >`
+    select (select row_to_json(browser) from (${sidebarBrowserRowQuery(db, identity, loginSessionId, target)}) browser) as browser,
+      (select row_to_json(skill) from (${vocationalBrowserSkillFactsQuery(db, identity)}) skill) as skill,
+      ${target ? db`null` : db`(select row_to_json(availability) from (${sidebarBrowserAvailabilityQuery(db, identity)}) availability)`} as availability
+    from allrice_sessions login
+    where login.id=${loginSessionId} and login.user_id=${identity.personId}
+      and login.revoked_at is null and login.expires_at>clock_timestamp()`;
+  if (!current || !hasVocationalBrowserSkillFromFacts(current.skill))
+    return null;
+  const availability = current.availability
+    ? sidebarBrowserAvailability(current.availability)
+    : 'available';
+  return {
+    availability,
+    observed:
+      availability === 'available' && current.browser
+        ? describeSidebarBrowser(current.browser)
+        : null,
+  };
+}
+
+export async function readDEntrySidebarBrowser(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
+  db: Sql | TransactionSql = getDatabase(),
+) {
+  return (
+    (await readCurrentSidebarBrowser(identity, loginSessionId, target, db))
+      ?.observed ?? null
+  );
+}
+
+export async function readDEntrySidebarBrowserStatus(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  db: Sql | TransactionSql = getDatabase(),
+) {
+  const current = await readCurrentSidebarBrowser(
+    identity,
+    loginSessionId,
+    undefined,
+    db,
+  );
+  return {
+    availability: current?.availability ?? 'denied',
+    view: current?.observed?.view ?? null,
+  };
+}
+
+function describeSidebarBrowser(row: Row) {
+  const mode =
+    row.task_status === 'queued' && row.state === 'starting'
+      ? 'queued'
+      : row.state === 'paused'
+        ? 'login'
+        : row.state === 'takeover_pending'
+          ? 'taking_over'
+          : row.state === 'resume_pending'
+            ? 'resuming'
+            : row.state === 'close_pending'
+              ? 'closing'
+              : row.state === 'unknown'
+                ? 'unconfirmed'
+                : row.state;
+  return {
+    view: sidebarBrowserView.parse({
+      id: row.id,
+      fence: row.control_fence,
+      mode,
+      address: row.address,
+      occupyingEmployee: row.occupying_employee,
+    }),
+    watch: {
+      browserId: row.id,
+      grantId: row.grant_id,
+      targetId: row.target_id,
+      // Recruitment can refresh account skill history without invalidating a viewer.
+      ignoreOfficialSkillGrants: true as const,
+    },
+  };
+}

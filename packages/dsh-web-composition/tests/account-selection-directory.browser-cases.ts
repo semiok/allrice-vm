@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { brandMediaRelease, employeeColorPalette } from '@allrice/contracts';
+import {
+  accountNativeDraftCatalogSchema,
+  brandMediaRelease,
+  employeeColorPalette,
+  type AccountNativeDraftCatalog,
+} from '@allrice/contracts';
 import { accountWorkbenchLoading } from '../../../apps/web/lib/d-entry/account-workbench-loading';
 import { expectWaitIllustration } from './account-presentation.browser-cases';
 import {
@@ -74,6 +79,9 @@ declare global {
       retainedBy(id: string): Record<string, number>;
       catalogHas(id: string): boolean;
       createNativeBlank(workspaceId: string): Promise<string>;
+      createNativeDraftReceipt(
+        workspaceId: string,
+      ): Promise<AccountNativeDraftCatalog>;
       refreshSchedules(): Promise<void>;
       failHistoryOnce(id: string): void;
       promptNative(id: string, text: string): Promise<{ ok: boolean }>;
@@ -332,6 +340,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         draftAppearance?: boolean;
         startupFailure?: string;
         retainedBrandFixture?: true;
+        warmDraftReceipt?: true;
       } = {},
     ) {
       const page = await browser.newPage({
@@ -367,6 +376,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const guideReads: string[] = [];
       let recovering = false;
       let historyOpened = false;
+      let historyFailureReleased = false;
       let deliverLateHistory: (() => void) | undefined;
       const catalogRequested = Promise.withResolvers<void>();
       const catalogRelease = Promise.withResolvers<void>();
@@ -404,8 +414,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 historyOpens.push(streamId);
                 historyRequested.resolve();
                 if (
-                  failure.startsWith('gateway/') ||
-                  failure === 'session/not-found'
+                  !historyFailureReleased &&
+                  (failure.startsWith('gateway/') ||
+                    failure === 'session/not-found')
                 ) {
                   missingDelivered = failure === 'session/not-found';
                   socket.send(
@@ -490,8 +501,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         let revision = scenario.bootstrap.directory.revision;
         const blankRoots = new Map<string, typeof scenario.first.root>();
         const defaultSelect = async (route: Route) => {
-          const { selection, operationId } = route.request().postDataJSON();
+          const { selection, operationId, draft } = route
+            .request()
+            .postDataJSON();
           let root = blankRoots.get(operationId ?? selection.threadId);
+          let nativeDraft: AccountNativeDraftCatalog | undefined;
           if (operationId && !root) {
             const employee = [
               scenario.first,
@@ -501,11 +515,24 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               ({ selection: member }) =>
                 member.employeeInstanceId === selection.employeeInstanceId,
             )!;
-            await page.waitForFunction(() => !!window.__f0);
-            const nativeSessionId = await page.evaluate(
-              (workspace) => window.__f0.createNativeBlank(workspace),
-              employee.root.nativeWorkspaceId,
-            );
+            const workspaceId = employee.root.nativeWorkspaceId;
+            let nativeSessionId: string;
+            if (options.warmDraftReceipt) {
+              expect(draft).toBe(true);
+              nativeDraft = accountNativeDraftCatalogSchema.parse(
+                await page.evaluate(
+                  (id) => window.__f0.createNativeDraftReceipt(id),
+                  workspaceId,
+                ),
+              );
+              nativeSessionId = nativeDraft.session.sessionId;
+            } else {
+              await page.waitForFunction(() => !!window.__f0);
+              nativeSessionId = await page.evaluate(
+                (id) => window.__f0.createNativeBlank(id),
+                workspaceId,
+              );
+            }
             root = { ...employee.root, nativeSessionId, threadId: operationId };
             blankRoots.set(operationId, root);
           }
@@ -514,6 +541,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await route.fulfill({
             json: {
               threadId,
+              ...(nativeDraft && { nativeDraft }),
               directory:
                 root || blankRoots.size
                   ? {
@@ -849,6 +877,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           historyCancels,
           lateHistory: () => deliverLateHistory,
           historyRequested: historyRequested.promise,
+          releaseHistoryFailure: () => {
+            historyFailureReleased = true;
+          },
           catalogRequested: catalogRequested.promise,
           releaseCatalog: () => catalogRelease.resolve(),
           recheckRequested: recheckRequested.promise,
@@ -905,6 +936,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           historyCancels,
           lateHistory,
           historyRequested,
+          releaseHistoryFailure,
         } = await open(undefined, result === 'denied', false, {
           startupFailure: failure,
         });
@@ -1009,14 +1041,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               historyOpens.slice(0, failure === 'timeout' ? 2 : 1),
             );
           if (result !== 'denied') expect(calls).toEqual([]);
-          if (failure === 'timeout') {
+          if (failure === 'timeout' || failure === 'gateway/internal') {
+            releaseHistoryFailure();
             await page
               .getByRole('button', { name: '重试', exact: true })
               .click();
             await editor.waitFor();
             await page.getByText('上次已打开的会话', { exact: true }).waitFor();
-            expect(historyOpens).toHaveLength(3);
-            expect(new Set(historyOpens).size).toBe(3);
+            expect(historyOpens).toHaveLength(attempts + 1);
+            expect(new Set(historyOpens).size).toBe(attempts + 1);
           }
         } finally {
           await page.close();
@@ -2061,13 +2094,13 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         page.setDefaultTimeout(7_000);
         const allowSelection = Promise.withResolvers<void>();
         const allowDirectory = Promise.withResolvers<void>();
-        let directoryReads = 0;
+        const directoryRead = Promise.withResolvers<Request>();
         try {
           await page.setViewportSize({ width: 390, height: 844 });
           await page.route('**' + controls + 'rpc', async (route) => {
             if (route.request().postDataJSON()?.endpoint !== 'schedule/catalog')
               return route.fallback();
-            directoryReads++;
+            directoryRead.resolve(route.request());
             await allowDirectory.promise;
             await route.fallback();
           });
@@ -2105,7 +2138,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .getByRole('button', { name: '自动化任务', exact: true })
             .click();
           await hiddenDrawer.waitFor({ state: 'attached' });
-          await expect.poll(() => directoryReads).toBeGreaterThan(0);
+          const catalogRequest = await waitForAccountFixture(
+            'held automation directory read',
+            directoryRead.promise,
+            7_000,
+          );
           const tasks = page.getByTestId('task-manager-page');
           const create = tasks
             .getByRole('button', { name: /^新建(?:任务)?$/ })
@@ -2116,7 +2153,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             hasText: /^正在读取员工…$/,
           });
           await create.click();
-          await reading.first().waitFor();
+          await reading.filter({ visible: true }).first().waitFor();
           await expand.click();
           await drawer.waitFor();
           await colleague
@@ -2133,13 +2170,17 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             await drawer.waitFor();
           }
           allowDirectory.resolve();
+          await waitForAccountFixture(
+            'superseded automation directory read to settle',
+            catalogRequest.response().then((response) => response?.finished()),
+            7_000,
+          );
           await expect.poll(() => reading.count()).toBe(0);
-          expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
-          expect(
-            await page
-              .getByRole('dialog', { name: '选择员工', includeHidden: true })
-              .count(),
-          ).toBe(0);
+          const picker = page.getByRole('dialog', {
+            name: '选择员工',
+            includeHidden: true,
+          });
+          expect(await picker.count()).toBe(0);
           allowSelection.resolve();
           await expect
             .poll(() => page.evaluate(() => window.__f0.selection().thread))
@@ -2153,6 +2194,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               .waitFor({ state: 'hidden' });
             await expand.waitFor();
           }
+          expect(await picker.count()).toBe(0);
+          expect(calls.filter(({ threadId }) => !threadId)).toEqual([]);
         } finally {
           allowDirectory.resolve();
           allowSelection.resolve();
@@ -2634,7 +2677,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     }, 30_000);
 
     it('keeps the draft outside history and preserves the mobile composer geometry', async () => {
-      const { page, third, blankRoots } = await open(undefined, true);
+      const { page, third, blankRoots } = await open(undefined, true, false, {
+        warmDraftReceipt: true,
+      });
       const sidebar = page.locator('#chat-sidebar');
       const plus = sidebar.getByRole('button', {
         name: '和 ' + name.b + ' 开新会话',
@@ -2651,7 +2696,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         if ((await heading.getAttribute('aria-expanded')) === 'false')
           await heading.click();
         const local = nativeConversation(page);
-        await timeIdleNewSessionClick(page, plus);
+        const firstDraftMs = await timeIdleNewSessionClick(page, plus);
         const editor = local.getByRole('textbox');
         expect(
           await editor.evaluate((node) => node.getBoundingClientRect().height),
@@ -2690,7 +2735,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           (thread) => window.__f0.selection().thread === thread,
           third.root.threadId,
         );
-        await timeIdleNewSessionClick(page, plus);
+        const restoredDraftMs = await timeIdleNewSessionClick(page, plus);
+        console.info('F0 warm draft timing', { firstDraftMs, restoredDraftMs });
         expect(await editor.innerText()).toBe('这段文字只存在于切走前的草稿。');
         expect(blankRoots.size).toBe(1);
         const viewport = { width: 390, height: 844 };

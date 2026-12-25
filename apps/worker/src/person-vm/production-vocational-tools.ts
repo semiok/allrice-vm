@@ -55,6 +55,7 @@ import {
 } from '../tool-broker/handlers/delivery.js';
 import {
   DEntryVocationalInputError,
+  dEntryBrowserAdmissionRetry,
   dEntryBrowserRunArguments,
   dEntryDocumentReadArguments,
   dEntryReconciliationExportArguments,
@@ -753,6 +754,7 @@ export async function executeVocationalCall(input: {
   ).map(({ turn, callId }) =>
     runtimePolicyDigest([session.nativeSessionId, turn, callId]),
   );
+  const newWitnessId = randomUUID();
   let backendAdmissionStarted = false;
   let personalResourceSource: { name: string; revision: string } | undefined;
   const prepare = async (transaction: BusinessTransaction) => {
@@ -792,7 +794,7 @@ export async function executeVocationalCall(input: {
       })}`;
     if (prior && (tool.ref !== 'workspace.export.create' || !prior.exact))
       throw unavailable();
-    const witnessId = prior?.id ?? randomUUID();
+    const witnessId = prior?.id ?? newWitnessId;
     const [unsettled] = await transaction<{ id: string; status: string }[]>`
       select op.id,case when cloud.operation_id is not null then 'unknown'
         else op.snapshot->>'status' end as status
@@ -1031,14 +1033,20 @@ export async function executeVocationalCall(input: {
       }
     };
   };
-  // An act can hit the open workspace's heartbeat at Root NOWAIT. Recheck
-  // admission and rewrite the witness together. Never replay the driver call.
+  // Retry the complete SQL admission together with its witness. The
+  // physical dispatch remains outside both the transaction and its retry.
   const prepared =
-    browserCommand === 'act'
+    browserCommand === 'act' ||
+    browserCommand === 'open' ||
+    browserCommand === 'verify' ||
+    tool.ref === 'browser.run'
       ? withRetryableTransaction(db, prepare, {
-          site: 'd_entry_browser_action',
+          site:
+            browserCommand === 'act'
+              ? 'd_entry_browser_action'
+              : 'd_entry_browser_registration',
           signal,
-          retryLockTimeout: true,
+          ...dEntryBrowserAdmissionRetry,
         })
       : db.begin(prepare);
   const dispatch = await prepared.catch((error: unknown) => {

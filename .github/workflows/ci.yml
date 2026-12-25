@@ -170,6 +170,38 @@ jobs:
         # (runs 42799601231 / 42860894753). Keep a bounded cold-cache allowance;
         # cache hits still run official dependency installation and validation.
         timeout-minutes: 15
+      - name: Enable Chromium sandbox namespaces for the pinned CI browsers
+        if: startsWith(matrix.shard, 'standalone-') || matrix.shard == 'mixed'
+        run: |
+          restriction=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -r "$restriction" && "$(cat "$restriction")" == 1 ]]; then
+            cache="$HOME/.cache/ms-playwright"
+            chrome="$(pnpm --filter @allrice/worker exec node -e 'process.stdout.write(require("playwright-core").chromium.executablePath())')"
+            revision="${chrome#"$cache/chromium-"}"
+            revision="${revision%%/*}"
+            [[ "$revision" =~ ^[0-9]+$ ]]
+            [[ "$chrome" == "$cache/chromium-$revision/chrome-linux64/chrome" ]]
+            headless="$cache/chromium_headless_shell-$revision/chrome-headless-shell-linux64/chrome-headless-shell"
+            for executable in "$chrome" "$headless"; do
+              [[ -x "$executable" && "$(realpath "$executable")" == "$executable" ]]
+            done
+            # Chromium's Linux sandbox needs user namespaces for these two
+            # executables. Leave the runner-wide AppArmor settings in place.
+            profile="$(mktemp "$RUNNER_TEMP/allrice-playwright-apparmor.XXXXXX")"
+            trap 'rm -f -- "$profile"' EXIT
+            printf '%s\n' 'abi <abi/4.0>,' 'include <tunables/global>' \
+              "profile allrice-playwright-chromium \"$chrome\" flags=(unconfined) {" '  userns,' '}' \
+              "profile allrice-playwright-headless \"$headless\" flags=(unconfined) {" '  userns,' '}' \
+              > "$profile"
+            sudo apparmor_parser -r "$profile"
+          fi
+          pnpm --filter @allrice/worker exec node --input-type=module -e '
+            import { chromium } from "playwright-core";
+            for (const channel of ["chromium", undefined]) {
+              const browser = await chromium.launch({ channel, chromiumSandbox: true });
+              await browser.close();
+            }
+          '
       - name: Verify tenant workspace and composer ownership in Chromium (companion files)
         if: matrix.shard == 'companions'
         id: companion-browser

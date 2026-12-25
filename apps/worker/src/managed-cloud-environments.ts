@@ -5,10 +5,14 @@ import {
   CloudExecutionProfileSchema,
   cloudPythonImageV1,
   runtimeFeatureEnabled,
+  sidebarBrowserEnabled,
 } from '@allrice/contracts';
 import { recordManagedCloudEnvironment } from '@allrice/database';
 import { CloudRunnerBackend } from './cloud-runner/backend.js';
-import { startBrowserControlDriver } from './browser-control/driver.js';
+import {
+  hasConnectedBrowserDriver,
+  startBrowserControlDriver,
+} from './browser-control/driver.js';
 
 /** Reuse the shipping drivers for platform preparation. No tenant task, model
  * call, private account, or user input is executed by these probes. */
@@ -79,10 +83,12 @@ export async function refreshManagedCloudEnvironments(workerId: string) {
           reason: 'platform_browser_paused',
         };
       let driver;
+      const live = sidebarBrowserEnabled();
       try {
         driver = await startBrowserControlDriver({
           profileId: randomUUID(),
           profile: browserProfile,
+          live: live ? true : undefined,
           assertCurrent: async () => {},
           requestApproval: async () => {
             throw Error('probe_write_denied');
@@ -90,9 +96,18 @@ export async function refreshManagedCloudEnvironments(workerId: string) {
           requestSent: () => {},
           requestStarted: () => () => {},
         });
-        await driver.observe(1);
+        if (live) await driver.observeText(1);
+        else await driver.observe(1);
         return { available: true, profile: browserProfile, reason: null };
-      } catch {
+      } catch (error) {
+        if (
+          error instanceof Error &&
+          error.message === 'BROWSER_NODE_CAPACITY'
+        ) {
+          return hasConnectedBrowserDriver(live)
+            ? { available: true, profile: browserProfile, reason: null }
+            : null;
+        }
         return {
           available: false,
           profile: null,
@@ -104,5 +119,5 @@ export async function refreshManagedCloudEnvironments(workerId: string) {
     })(),
   ]);
   await recordManagedCloudEnvironment({ workerId, compute, browser });
-  return { compute: compute.available, browser: browser.available };
+  return { compute: compute.available, browser: browser?.available ?? null };
 }

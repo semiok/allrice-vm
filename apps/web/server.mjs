@@ -59,6 +59,7 @@ import {
   createDEntryNativeGateway,
 } from './server/d-entry-native.mjs';
 import { observePreviewHttp } from './server/preview-diagnostics.mjs';
+import { createSidebarBrowserGateway } from './server/sidebar-browser.mjs';
 
 function scienceCitationHttpPath(method, path) {
   return (
@@ -593,6 +594,7 @@ export class AllRiceHttpServer extends Server {
   terminalGateway = null;
   nativeFollowGateway = null;
   dEntryNativeGateway = null;
+  sidebarBrowserGateway = null;
   #upgradeSockets = new Set();
   closeUpgrades() {
     for (const socket of this.#upgradeSockets) socket.destroy();
@@ -612,6 +614,10 @@ export class AllRiceHttpServer extends Server {
     }
     if (event === 'upgrade' && this.dEntryNativeGateway?.matches(args[0])) {
       void this.dEntryNativeGateway.upgrade(...args);
+      return true;
+    }
+    if (event === 'upgrade' && this.sidebarBrowserGateway?.matches(args[0])) {
+      void this.sidebarBrowserGateway.upgrade(...args);
       return true;
     }
     if (event === 'upgrade' && this.terminalGateway?.matches(args[0])) {
@@ -691,6 +697,10 @@ export async function startAllRiceWeb({
       : null;
   const handle = createDevRequestHandler(lifecycle, app.getRequestHandler());
   if (transportServer) {
+    transportServer.sidebarBrowserGateway = createSidebarBrowserGateway({
+      port,
+      browserSession,
+    });
     transportServer.nativeFollowGateway = createNativeSubagentFollowGateway({
       port,
     });

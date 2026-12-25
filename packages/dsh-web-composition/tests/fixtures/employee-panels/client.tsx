@@ -153,6 +153,9 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
     snapshots.clear();
     for (const listener of [...listeners]) listener();
   };
+  const sidebarBrowserEnabled =
+    (window as Window & { __sidebarBrowserFixture?: boolean })
+      .__sidebarBrowserFixture === true;
   const port: EmployeePanelsPort = {
     getSnapshot(id) {
       if (!available || (id !== panelSessionA && id !== panelSessionB))
@@ -204,12 +207,14 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
             },
           }),
           filesUnread: unknownCount ? null : value.filesUnread,
-          ...(formal && {
+          ...((formal || sidebarBrowserEnabled) && {
             publicationManagement: {
               organizationId: formalOrganization,
               employeeInstanceId: panelsEmployee,
               threadId: uid(7),
             },
+          }),
+          ...(formal && {
             materials: { ...value.materials, readOnly: true },
             files: {
               ...value.files,
@@ -296,29 +301,38 @@ function installSyntheticPanelsOwner(ctx: Context, product: Product) {
                   viewerId: panelsViewer,
                 }
               : null,
+          { sidebarBrowserEnabled },
         )
-      : product.bindEmployeePanels(ctx, port, (id, snapshot) => {
-          const legacy = legacyEmployeePanelDataClient(
-            snapshot.files.headers,
-            snapshot.files.viewerId,
-          );
-          if (id !== panelSessionB) return legacy;
-          return {
-            ...legacy,
-            async resolveNativeDelivery(input, signal) {
-              signal.throwIfAborted();
-              if (!input.occurrence)
-                throw Error('Expected an exact delivery read');
-              throw Object.assign(Error('No archived version in the fixture'), {
-                status: 404,
-              });
-            },
-            async resolveNativeDeliveryBatch({ coordinates }, signal) {
-              signal.throwIfAborted();
-              return coordinates.map(() => null);
-            },
-          };
-        });
+      : product.bindEmployeePanels(
+          ctx,
+          port,
+          (id, snapshot) => {
+            const legacy = legacyEmployeePanelDataClient(
+              snapshot.files.headers,
+              snapshot.files.viewerId,
+            );
+            if (id !== panelSessionB) return legacy;
+            return {
+              ...legacy,
+              async resolveNativeDelivery(input, signal) {
+                signal.throwIfAborted();
+                if (!input.occurrence)
+                  throw Error('Expected an exact delivery read');
+                throw Object.assign(
+                  Error('No archived version in the fixture'),
+                  {
+                    status: 404,
+                  },
+                );
+              },
+              async resolveNativeDeliveryBatch({ coordinates }, signal) {
+                signal.throwIfAborted();
+                return coordinates.map(() => null);
+              },
+            };
+          },
+          { sidebarBrowserEnabled },
+        );
   let owner = bindFixtureOwner();
   let ownerBinding: EmployeePanelsBinding | undefined;
   ctx.inject(['allriceEmployeePanels'], (scope) => {

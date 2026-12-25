@@ -1113,6 +1113,13 @@ suite('installed native employee panels with synthetic business owner', () => {
       const data = createSyntheticPanelsData();
       const selected = data.references[0]!;
       let revoked = false;
+      let browserReads = 0;
+      page.on('request', (request) => {
+        if (
+          new URL(request.url()).pathname === '/api/v1/d-entry/sidebar-browser'
+        )
+          browserReads++;
+      });
       await page.route('**/api/v1/d-entry/panels/**', async (route) => {
         const req = route.request();
         const url = new URL(req.url());
@@ -1332,6 +1339,7 @@ suite('installed native employee panels with synthetic business owner', () => {
       await expect(command('serializeReference', 0)).rejects.toThrow(
         '引用已失效',
       );
+      expect(browserReads).toBe(0);
     },
     35_000,
   );

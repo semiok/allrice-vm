@@ -4,10 +4,15 @@ import {
   CloudExecutionProfileSchema,
   isNativeWorkflowMetadataSupported,
   WorkflowSkillFrontmatterSchema,
+  type DEntryIdentity,
   type OfficialSkillSource,
 } from '@allrice/contracts';
 import type postgres from 'postgres';
-import { readDEntryCutoverState } from '../d-entry-account-cutover.ts';
+import {
+  dEntryCutoverSettingQuery,
+  parseDEntryCutoverSetting,
+  readDEntryCutoverState,
+} from '../d-entry-account-cutover.ts';
 import {
   active,
   current,
@@ -22,6 +27,7 @@ type Scope = {
   workspaceId: string;
   personIds?: readonly string[];
   employeeId?: string;
+  employeeInstanceId?: string;
   kinds?: readonly CloudGrantKind[];
 };
 export type ManagedCloudGrantSkill = Pick<
@@ -59,17 +65,29 @@ function stableGrantId(key: string) {
   return `${h.slice(0, 8)}-${h.slice(8, 12)}-4${h.slice(13, 16)}-a${h.slice(17, 20)}-${h.slice(20, 32)}`;
 }
 
-async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
-  const browserSkills = managedVocationalBrowserSkills.filter(
-    ({ requiredToolRefs }) =>
-      requiredToolRefs.some((ref) => browserSkillTools.has(ref)),
-  );
-  if (!browserSkills.length) return [];
+const browserSkills = managedVocationalBrowserSkills.filter(
+  ({ requiredToolRefs }) =>
+    requiredToolRefs.some((ref) => browserSkillTools.has(ref)),
+);
+const browserSkillNames = browserSkills.map(({ name }) => name);
+
+type BrowserSkillEmployee = {
+  owner_id: string;
+  instance_id: string;
+  vocational_settings: unknown;
+};
+
+type VocationalBrowserSkillFacts = {
+  cutover: unknown;
+  employee: BrowserSkillEmployee | null;
+  ordinary_names: string[];
+  procedure_frontmatter: unknown[];
+};
+
+function browserSkillEmployees(tx: postgres.Sql | Tx, scope: Scope) {
   const { organizationId, workspaceId } = scope;
   const orgKey = organizationId.toLowerCase();
-  const rows = await tx<
-    { owner_id: string; instance_id: string; vocational_settings: unknown }[]
-  >`
+  return tx<BrowserSkillEmployee[]>`
     select i.owner_id,i.id as instance_id,s.value as vocational_settings
     from allrice_employee_instances i
     join allrice_employee_assignments a on a.id=i.assignment_id
@@ -94,44 +112,16 @@ async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
           and d.tenant_employee_id=a.employee_id and not d.active)
       ${scope.personIds ? tx`and i.owner_id=any(${tx.array([...scope.personIds])}::uuid[])` : tx``}
       ${scope.employeeId ? tx`and a.employee_id=${scope.employeeId}` : tx``}
+      ${scope.employeeInstanceId ? tx`and i.id=${scope.employeeInstanceId}` : tx``}
     order by i.owner_id,i.id`;
-  if (!rows.length) return [];
-  const selectionsByOwner = new Map<string, Record<string, Selection>>();
-  const candidates: {
-    ownerId: string;
-    instanceId: string;
-    skillNames: string[];
-  }[] = [];
-  for (const row of rows) {
-    let states = selectionsByOwner.get(row.owner_id);
-    if (!states) {
-      states = parseSelections(row.vocational_settings);
-      selectionsByOwner.set(row.owner_id, states);
-    }
-    const skillNames = browserSkills
-      .filter((skill) => active(skill, current(skill, states), row.instance_id))
-      .map(({ name }) => name);
-    if (skillNames.length)
-      candidates.push({
-        ownerId: row.owner_id,
-        instanceId: row.instance_id,
-        skillNames,
-      });
-  }
-  if (!candidates.length) return [];
-  const candidateInstanceIds = candidates.map(({ instanceId }) => instanceId);
-  const browserSkillNames = browserSkills.map(({ name }) => name);
-  const shadowed = new Map<string, Set<string>>();
-  const addShadowed = (instanceId: string, name: string | null) => {
-    if (!name) return;
-    let names = shadowed.get(instanceId);
-    if (!names) {
-      names = new Set<string>();
-      shadowed.set(instanceId, names);
-    }
-    names.add(name);
-  };
-  const ordinary = await tx<{ instance_id: string; name: string }[]>`
+}
+
+function personalBrowserSkillShadows(
+  tx: postgres.Sql | Tx,
+  { organizationId, workspaceId }: Scope,
+  candidateInstanceIds: string[],
+) {
+  return tx<{ instance_id: string; name: string }[]>`
     select b.instance_id,i.name from allrice_personal_skill_bindings b
     join allrice_personal_skill_installations i on i.id=b.installation_id
       and i.organization_id=b.organization_id and i.owner_id=b.owner_id and i.state='installed'
@@ -143,8 +133,14 @@ async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
       and coalesce(jsonb_array_length(v.resource_manifest->'resources'),0)=0
       and (v.definition#>>'{invocation,userInvocable}'='true'
         or v.definition#>>'{invocation,modelInvocable}'='true')`;
-  for (const row of ordinary) addShadowed(row.instance_id, row.name);
-  const procedures = await tx<{ instance_id: string; frontmatter: unknown }[]>`
+}
+
+function procedureBrowserSkillShadows(
+  tx: postgres.Sql | Tx,
+  { organizationId, workspaceId }: Scope,
+  candidateInstanceIds: string[],
+) {
+  return tx<{ instance_id: string; frontmatter: unknown }[]>`
     select s.instance_id,a.content->'skillPackage'->'frontmatter' as frontmatter
     from allrice_employee_content_sets s
     join allrice_employee_content_revisions r on r.id=s.active_revision_id and r.set_id=s.id
@@ -187,16 +183,78 @@ async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
       and (a.content#>>'{skillPackage,frontmatter,invocation,userInvocable}'='true'
         or a.content#>>'{skillPackage,frontmatter,invocation,modelInvocable}'='true')
       and a.content#>>'{skillPackage,frontmatter,name}'=any(${tx.array(browserSkillNames)}::text[])`;
-  for (const row of procedures) {
-    const parsed = WorkflowSkillFrontmatterSchema.safeParse(row.frontmatter);
-    if (
-      parsed.success &&
-      isNativeWorkflowMetadataSupported(parsed.data) &&
-      (parsed.data.invocation.userInvocable ||
-        parsed.data.invocation.modelInvocable)
-    )
-      addShadowed(row.instance_id, parsed.data.name);
+}
+
+function procedureSkillName(frontmatter: unknown) {
+  const parsed = WorkflowSkillFrontmatterSchema.safeParse(frontmatter);
+  if (
+    parsed.success &&
+    isNativeWorkflowMetadataSupported(parsed.data) &&
+    (parsed.data.invocation.userInvocable ||
+      parsed.data.invocation.modelInvocable)
+  )
+    return parsed.data.name;
+  return null;
+}
+
+function activeBrowserSkillNames(
+  states: Record<string, Selection>,
+  instanceId: string,
+) {
+  return browserSkills
+    .filter((skill) => active(skill, current(skill, states), instanceId))
+    .map(({ name }) => name);
+}
+
+async function findVocationalBrowserUsers(tx: postgres.Sql | Tx, scope: Scope) {
+  if (!browserSkills.length) return [];
+  const rows = await browserSkillEmployees(tx, scope);
+  if (!rows.length) return [];
+  const selectionsByOwner = new Map<string, Record<string, Selection>>();
+  const candidates: {
+    ownerId: string;
+    instanceId: string;
+    skillNames: string[];
+  }[] = [];
+  for (const row of rows) {
+    let states = selectionsByOwner.get(row.owner_id);
+    if (!states) {
+      states = parseSelections(row.vocational_settings);
+      selectionsByOwner.set(row.owner_id, states);
+    }
+    const skillNames = activeBrowserSkillNames(states, row.instance_id);
+    if (skillNames.length)
+      candidates.push({
+        ownerId: row.owner_id,
+        instanceId: row.instance_id,
+        skillNames,
+      });
   }
+  if (!candidates.length) return [];
+  const candidateInstanceIds = candidates.map(({ instanceId }) => instanceId);
+  const shadowed = new Map<string, Set<string>>();
+  const addShadowed = (instanceId: string, name: string | null) => {
+    if (!name) return;
+    let names = shadowed.get(instanceId);
+    if (!names) {
+      names = new Set<string>();
+      shadowed.set(instanceId, names);
+    }
+    names.add(name);
+  };
+  const ordinary = await personalBrowserSkillShadows(
+    tx,
+    scope,
+    candidateInstanceIds,
+  );
+  for (const row of ordinary) addShadowed(row.instance_id, row.name);
+  const procedures = await procedureBrowserSkillShadows(
+    tx,
+    scope,
+    candidateInstanceIds,
+  );
+  for (const row of procedures)
+    addShadowed(row.instance_id, procedureSkillName(row.frontmatter));
   const owners = new Set<string>();
   for (const candidate of candidates) {
     const occupied = shadowed.get(candidate.instanceId);
@@ -204,6 +262,53 @@ async function findVocationalBrowserUsers(tx: Tx, scope: Scope) {
       owners.add(candidate.ownerId);
   }
   return [...owners];
+}
+
+/** Keep the cutover, employee and shadowing facts in the caller's read snapshot. */
+export function vocationalBrowserSkillFactsQuery(
+  sql: postgres.Sql | Tx,
+  identity: DEntryIdentity,
+) {
+  const scope = {
+    organizationId: identity.organizationId,
+    workspaceId: identity.workspaceId,
+    personIds: [identity.personId],
+    employeeInstanceId: identity.employeeInstanceId,
+  };
+  const instances = [identity.employeeInstanceId];
+  return sql<VocationalBrowserSkillFacts[]>`
+    select
+      (select value from (${dEntryCutoverSettingQuery(sql)}) cutover limit 1) as cutover,
+      (select row_to_json(employee) from (${browserSkillEmployees(sql, scope)}) employee) as employee,
+      coalesce((select jsonb_agg(name) from (${personalBrowserSkillShadows(sql, scope, instances)}) shadow), '[]'::jsonb) as ordinary_names,
+      coalesce((select jsonb_agg(frontmatter) from (${procedureBrowserSkillShadows(sql, scope, instances)}) shadow), '[]'::jsonb) as procedure_frontmatter`;
+}
+
+export function hasVocationalBrowserSkillFromFacts(
+  facts?: VocationalBrowserSkillFacts | null,
+) {
+  if (
+    !facts?.employee ||
+    !facts.cutover ||
+    parseDEntryCutoverSetting(facts.cutover).state !== 'new-open'
+  )
+    return false;
+  const occupied = new Set([
+    ...facts.ordinary_names,
+    ...facts.procedure_frontmatter.map(procedureSkillName),
+  ]);
+  return activeBrowserSkillNames(
+    parseSelections(facts.employee.vocational_settings),
+    facts.employee.instance_id,
+  ).some((name) => !occupied.has(name));
+}
+
+export async function hasVocationalBrowserSkill(
+  sql: postgres.Sql | Tx,
+  identity: DEntryIdentity,
+) {
+  const [facts] = await vocationalBrowserSkillFactsQuery(sql, identity);
+  return hasVocationalBrowserSkillFromFacts(facts);
 }
 
 /** Existing cloud grants remain the execution authority. A revoked/paused grant

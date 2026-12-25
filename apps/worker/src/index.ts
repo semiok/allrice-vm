@@ -44,6 +44,12 @@ import { createDEntryPageMux } from './d-entry/principal-profile-mux.js';
 import { createDEntryPageRpc } from './d-entry/principal-page-rpc.js';
 import { createDEntryProfile } from './d-entry/profile.js';
 import { createDEntryMuxHandler } from './d-entry/mux.js';
+import { createSidebarBrowserWorkerSocket } from './browser-control/sidebar-socket.js';
+import {
+  recoverDEntryBrowserStartCancellations,
+  recoverSidebarBrowserStops,
+} from './browser-control/sidebar-recovery.js';
+import { ownsDEntryBrowserWorkspace } from './browser-control/d-entry-workspace.js';
 import { createWorkerCurrentBusinessRuntime } from './business-runtime/current-producer.js';
 import {
   createProductionPersonVmHost,
@@ -374,9 +380,15 @@ function mcpRecoveryTick() {
 }
 function cloudRecoveryTick() {
   if (cloudRecoveryTask || stopping || !readiness.ready) return;
-  cloudRecoveryTask = runProducer('cloud_recovery', () =>
-    recoverCloudCommandOperations(),
-  )
+  cloudRecoveryTask = runProducer('cloud_recovery', async () => {
+    await recoverDEntryBrowserStartCancellations().catch(() =>
+      console.error('[browser] start cancellation recovery unavailable'),
+    );
+    await recoverSidebarBrowserStops(ownsDEntryBrowserWorkspace).catch(() =>
+      console.error('[browser] stop recovery unavailable'),
+    );
+    await recoverCloudCommandOperations();
+  })
     .then(() => undefined)
     .catch(() => {
       console.error('[P15] cloud recovery failed');
@@ -1033,6 +1045,7 @@ const cloudPreviewTransport = process.env.ALLRICE_CLOUD_PREVIEW_SOCKET
   : null;
 const httpListenObservation = startup.start('http_listen');
 const httpSockets = ownWorkerHttpSockets(server);
+const sidebarBrowserSocket = createSidebarBrowserWorkerSocket();
 let upgradeQuiescing = () => false;
 server.on('upgrade', (request, socket, head) => {
   const reject = (status: string) => {
@@ -1043,9 +1056,12 @@ server.on('upgrade', (request, socket, head) => {
     );
   };
   if (stopping || upgradeQuiescing()) return reject('503 Service Unavailable');
-  const endpoint = [dEntryAccount, dEntryPageMux, dEntryMux].find((candidate) =>
-    candidate.matches(request),
-  );
+  const endpoint = [
+    dEntryAccount,
+    dEntryPageMux,
+    dEntryMux,
+    sidebarBrowserSocket,
+  ].find((candidate) => candidate.matches(request));
   if (!endpoint) return reject('404 Not Found');
   // Each endpoint takes ownership synchronously. A failed upgrade may leave
   // the HTTP parser detached, so it cannot fall back to the HTTP server.
@@ -1103,6 +1119,10 @@ function shutdown(signal: string) {
       { name: 'd_entry_page_rpc', run: () => dEntryPageRpc.close() },
       { name: 'd_entry_profile', run: () => dEntryProfile.close() },
       { name: 'd_entry_http', run: () => dEntryHttp.close() },
+      {
+        name: 'sidebar_browser_socket',
+        run: () => sidebarBrowserSocket.close(),
+      },
       {
         name: 'maintenance_abort',
         run: () => maintenanceReportingAborter.abort(),

@@ -71,6 +71,8 @@ export interface EmployeePanelsPort {
 export interface EmployeePanelsBinding {
   readonly port: EmployeePanelsPort;
   readonly signal: AbortSignal;
+  /** Document-level feature switch. The sidebar API still enforces authority. */
+  readonly sidebarBrowserEnabled?: boolean;
 }
 
 declare module '@deepseek-ai/cordis' {

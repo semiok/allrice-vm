@@ -1,0 +1,841 @@
+import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  Button,
+  Checkbox,
+  DisclosureRow,
+  Input,
+  IconCloseOutlineRegular,
+  IconEllipsisOutlineRegular,
+  IconGlobeOutlineRegular,
+  IconPlusOutlineRegular,
+  IconQueueOutlineRegular,
+  IconRefreshOutlineRegular,
+  IconShieldOutlineRegular,
+  IconUserOutlineRegular,
+} from '@deepseek-ai/dsh-client-ui-primitives';
+import {
+  Dialog,
+  DialogBody,
+  DialogClose,
+  DialogContent,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from '@allrice/ui/workbench';
+import {
+  BrowserUrlSchema,
+  type SidebarBrowserControl,
+  type SidebarBrowserInput,
+  type SidebarBrowserView,
+} from '@allrice/contracts';
+import {
+  connectSidebarBrowser,
+  type sidebarBrowserStatus,
+  sidebarBrowserUrl,
+  type SidebarSelection,
+} from './sidebar-browser-connection';
+import css from './sidebar-browser-panel.module.css';
+
+export type SidebarBrowserStatus = ReturnType<typeof sidebarBrowserStatus>;
+type Logins = Array<{ origin: string; lastUsedAt: string }>;
+type LoginConsent = { id: string; fence: number; origin: string };
+function loginSiteOrigin(address: string | null) {
+  if (!address) return null;
+  try {
+    const url = new URL(address);
+    return url.protocol === 'https:' ? url.origin : null;
+  } catch {
+    return null;
+  }
+}
+const statusLabels = {
+  starting: '正在打开',
+  queued: '等待启动',
+  agent: 'AI 浏览中',
+  login: '等待接管',
+  taking_over: '正在接管',
+  human: '你在操作',
+  resuming: '正在读取',
+  closing: '正在关闭',
+  unconfirmed: '等待回收确认',
+  closed: '浏览已结束',
+} satisfies Record<SidebarBrowserView['mode'], string>;
+
+export function SidebarBrowserCard({
+  source,
+  open,
+}: {
+  source: SidebarBrowserStatus;
+  open(): void;
+}) {
+  const { view } = useSyncExternalStore(
+    source.subscribe,
+    source.snapshot,
+    source.snapshot,
+  );
+  const [expanded, setExpanded] = useState(false);
+  if (!view || view.mode === 'closed') return null;
+  const mode = view.mode;
+  const waitingForCapacity =
+    mode === 'queued' && Boolean(view.occupyingEmployee);
+  return (
+    <div className={css.thread} data-allrice-sidebar-browser-card="">
+      <div className={css.threadRow}>
+        <DisclosureRow
+          icon={<IconGlobeOutlineRegular size={15} />}
+          title={`云端浏览器 · ${waitingForCapacity ? '等待接力' : statusLabels[mode]}`}
+          open={expanded}
+          expandable
+          expandOnRowClick
+          onToggle={() => setExpanded((value) => !value)}
+          className={css.disclosure}
+        >
+          {expanded && (
+            <div className={css.threadDetail}>
+              {mode === 'login'
+                ? '需要登录后继续 · 接管后可直接扫码或输入'
+                : mode === 'human'
+                  ? '隐私保护中 · 画面与输入不进入 AI'
+                  : waitingForCapacity
+                    ? '当前浏览结束后自动为你接力'
+                    : '可在右栏查看页面与当前进度'}
+            </div>
+          )}
+        </DisclosureRow>
+        <Button variant="ghost" size="sm" onClick={open}>
+          查看右栏
+        </Button>
+      </div>
+    </div>
+  );
+}
+
+export function SidebarBrowserPanel({
+  selection,
+  source,
+  authority,
+  requestOpen,
+}: {
+  selection: SidebarSelection;
+  source: SidebarBrowserStatus;
+  authority: AbortSignal;
+  requestOpen(url: string): boolean;
+}) {
+  const { view, availability } = useSyncExternalStore(
+    source.subscribe,
+    source.snapshot,
+    source.snapshot,
+  );
+  const [controlPending, setControlPending] = useState(false);
+  const [ready, setReady] = useState(false);
+  const [painted, setPainted] = useState(false);
+  const [address, setAddress] = useState<string | null>(null);
+  const [notice, setNotice] = useState('');
+  const [handoff, setHandoff] = useState<'sent' | 'reconnecting' | null>(null);
+  const [replacedId, setReplacedId] = useState<string>();
+  const [loginConsent, setLoginConsent] = useState<LoginConsent | null>(null);
+  const [zoom, setZoom] = useState(1);
+  const [opening, setOpening] = useState(false);
+  const [destination, setDestination] = useState('');
+  const [loginDialog, setLoginDialog] = useState(false);
+  const [logins, setLogins] = useState<Logins | null>(null);
+  const [clearTarget, setClearTarget] = useState<string | null | undefined>(
+    undefined,
+  );
+  const [clearing, setClearing] = useState(false);
+  const [loginError, setLoginError] = useState('');
+  const canvas = useRef<HTMLCanvasElement>(null);
+  const focus = useRef<HTMLInputElement>(null);
+  const pointer = useRef<HTMLSpanElement>(null);
+  const transport = useRef<ReturnType<typeof connectSidebarBrowser> | null>(
+    null,
+  );
+  const composition = useRef(false);
+  const committed = useRef<{ text: string } | null>(null);
+  const lastMove = useRef(0);
+  const mode = view?.mode ?? 'closed';
+  const canView = mode === 'agent' || mode === 'login' || mode === 'human';
+  const id = view?.id;
+  const fence = view?.fence;
+  const human = mode === 'human';
+  const replaced = Boolean(id && replacedId === id);
+  const pending = availability === 'pending';
+  const loginOrigin = loginSiteOrigin(address);
+  const saveLoginOrigin =
+    loginConsent &&
+    loginConsent.id === id &&
+    loginConsent.fence === fence &&
+    loginConsent.origin === loginOrigin
+      ? loginOrigin
+      : null;
+
+  useEffect(() => setLoginConsent(null), [id, fence, loginOrigin]);
+  useEffect(() => setZoom(1), [id]);
+
+  useEffect(() => {
+    const surface = canvas.current;
+    if (!surface || !id || !fence || !canView || replaced || authority.aborted)
+      return;
+    let connection: ReturnType<typeof connectSidebarBrowser> | undefined;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let failures = 0;
+    function disconnect() {
+      clearTimeout(timer);
+      timer = undefined;
+      connection?.close();
+      connection = undefined;
+      transport.current = null;
+      composition.current = false;
+      committed.current = null;
+      if (focus.current) focus.current.value = '';
+      setPainted(false);
+      setReady(false);
+      setControlPending(false);
+      source.setViewerConnected(false);
+      setAddress(null);
+      setHandoff((pending) => (pending === 'sent' ? 'reconnecting' : pending));
+    }
+    function visible() {
+      if (document.hidden) {
+        disconnect();
+        return;
+      }
+      if (connection || timer || authority.aborted) return;
+      connection = connectSidebarBrowser(
+        selection,
+        { id: id!, fence: fence! },
+        surface!,
+        {
+          ready: (state) => {
+            failures = 0;
+            source.setViewerConnected(true);
+            setReady(true);
+            setAddress(state.address);
+            if (state.mode === 'human')
+              setHandoff((pending) =>
+                pending === 'reconnecting' ? null : pending,
+              );
+          },
+          painted: () => setPainted(true),
+          point: (x, y) => {
+            const marker = pointer.current;
+            if (!marker || !Number.isFinite(x) || !Number.isFinite(y)) return;
+            marker.style.left = `${100 * x}%`;
+            marker.style.top = `${100 * y}%`;
+            marker.getAnimations().forEach((animation) => animation.cancel());
+            marker.animate(
+              [
+                { opacity: 0.9, transform: 'translate(-50%, -50%) scale(.7)' },
+                { opacity: 0, transform: 'translate(-50%, -50%) scale(1.4)' },
+              ],
+              matchMedia('(prefers-reduced-motion: reduce)').matches ? 1 : 380,
+            );
+          },
+          notice: (value) => {
+            setNotice(value);
+            setHandoff(null);
+            setControlPending(false);
+          },
+          disconnected: (superseded) => {
+            disconnect();
+            source.refresh();
+            if (superseded) {
+              setReplacedId(id);
+              return;
+            }
+            if (authority.aborted || document.hidden) return;
+            const wait = Math.min(15_000, 1100 * 2 ** failures);
+            failures = Math.min(failures + 1, 4);
+            timer = setTimeout(() => {
+              timer = undefined;
+              visible();
+            }, wait);
+          },
+        },
+      );
+      transport.current = connection;
+    }
+    visible();
+    document.addEventListener('visibilitychange', visible);
+    authority.addEventListener('abort', disconnect, { once: true });
+    return () => {
+      authority.removeEventListener('abort', disconnect);
+      document.removeEventListener('visibilitychange', visible);
+      disconnect();
+    };
+  }, [authority, canView, fence, id, replaced, selection, source]);
+
+  useEffect(() => {
+    if (!handoff || !ready || mode !== 'agent') return;
+    const hide = setTimeout(() => setHandoff(null), 1750);
+    return () => clearTimeout(hide);
+  }, [handoff, mode, ready]);
+
+  useEffect(() => {
+    const surface = canvas.current;
+    if (!surface || !human || controlPending) return;
+    const wheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const rect = surface.getBoundingClientRect();
+      if (!rect.width || !rect.height) return;
+      transport.current?.input({
+        type: 'wheel',
+        x: clamp((event.clientX - rect.left) / rect.width),
+        y: clamp((event.clientY - rect.top) / rect.height),
+        dx: Math.min(2000, Math.max(-2000, event.deltaX)),
+        dy: Math.min(2000, Math.max(-2000, event.deltaY)),
+      });
+    };
+    surface.addEventListener('wheel', wheel, { passive: false });
+    return () => surface.removeEventListener('wheel', wheel);
+  }, [controlPending, human, replaced]);
+
+  useEffect(() => {
+    if (!loginDialog || authority.aborted) return;
+    const abort = new AbortController();
+    const signal = AbortSignal.any([abort.signal, authority]);
+    setLogins(null);
+    setLoginError('');
+    void fetch(sidebarBrowserUrl(selection, { view: 'logins' }), {
+      signal,
+      cache: 'no-store',
+    })
+      .then(async (response) => {
+        if (!response.ok) throw Error();
+        const result = (await response.json()) as { logins: Logins };
+        if (!signal.aborted) setLogins(result.logins);
+      })
+      .catch(() => {
+        if (!signal.aborted) setLoginError('暂时无法读取已保存的登录状态。');
+      });
+    return () => abort.abort();
+  }, [selection, loginDialog, authority]);
+
+  function control(action: SidebarBrowserControl['action']) {
+    if (!ready || !fence || controlPending) return;
+    const sent = transport.current?.control({
+      action,
+      fence,
+      requestId: crypto.randomUUID(),
+      saveLoginOrigin: action === 'return' ? saveLoginOrigin : null,
+    });
+    if (sent) {
+      setNotice('');
+      setControlPending(true);
+      if (action === 'return') setHandoff('sent');
+    }
+  }
+  async function clearLogin() {
+    if (authority.aborted || clearing || clearTarget === undefined) return;
+    setClearing(true);
+    setLoginError('');
+    try {
+      const response = await fetch(
+        sidebarBrowserUrl(selection, { view: 'logins' }),
+        {
+          method: 'POST',
+          signal: authority,
+          credentials: 'same-origin',
+          headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ origin: clearTarget }),
+        },
+      );
+      if (!response.ok) throw Error();
+      const result = (await response.json()) as { logins: Logins };
+      if (!authority.aborted) {
+        setLogins(result.logins);
+        setClearTarget(undefined);
+      }
+    } catch {
+      if (!authority.aborted) setLoginError('清除未确认，请重试。');
+    } finally {
+      if (!authority.aborted) setClearing(false);
+    }
+  }
+  function sendInput(event: SidebarBrowserInput) {
+    if (human && ready && !controlPending) transport.current?.input(event);
+  }
+  const shownAddress =
+    address && address !== 'about:blank' ? address : view?.address;
+  const domain = shownAddress?.replace(/^https?:\/\//, '');
+  const banner =
+    mode === 'login'
+      ? '需要登录后继续'
+      : human
+        ? '隐私保护中'
+        : mode === 'resuming'
+          ? '正在交还给 AI'
+          : handoff && mode === 'agent'
+            ? '已交还给 AI'
+            : '';
+  if (availability === 'denied') return null;
+  return (
+    <section className={css.panel} aria-label="云端浏览器">
+      <div className={css.toolbar}>
+        <div className={css.address} title={domain || undefined}>
+          {shownAddress?.startsWith('https:') ? (
+            <IconShieldOutlineRegular size={14} />
+          ) : (
+            <IconGlobeOutlineRegular size={14} />
+          )}
+          <span>{domain || '云端浏览器'}</span>
+        </div>
+        <Button
+          size="sm"
+          variant="ghost"
+          aria-label="刷新网页"
+          disabled={!human || !ready || controlPending}
+          onClick={() => sendInput({ type: 'refresh' })}
+        >
+          <IconRefreshOutlineRegular size={16} />
+        </Button>
+        {view && canView && (
+          <div className={css.actions}>
+            <span className={css.badge} role="status">
+              {human ? (
+                <IconUserOutlineRegular size={14} />
+              ) : (
+                <i data-ai={mode === 'agent' || undefined} />
+              )}
+              {statusLabels[mode]}
+            </span>
+            <Button
+              size="sm"
+              variant="primary"
+              className={css.takeover}
+              disabled={!ready || controlPending}
+              onClick={() => control(human ? 'return' : 'takeover')}
+            >
+              {human ? '交还给 AI' : '接管操作'}
+            </Button>
+          </div>
+        )}
+        <Popover>
+          <PopoverTrigger
+            render={
+              <Button size="sm" variant="ghost" aria-label="浏览器更多操作">
+                <IconEllipsisOutlineRegular size={17} />
+              </Button>
+            }
+          />
+          <PopoverContent className={css.menu} align="end">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setLoginDialog(true);
+                setClearTarget(undefined);
+              }}
+            >
+              已保存的登录状态
+            </Button>
+            {human && (
+              <div className={css.actions} aria-label="缩放">
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="缩小"
+                  disabled={!ready || controlPending || zoom <= 0.75}
+                  onClick={() => {
+                    setZoom(zoom - 0.25);
+                    sendInput({ type: 'zoom', scale: zoom - 0.25 });
+                  }}
+                >
+                  −
+                </Button>
+                <span>{zoom * 100}%</span>
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  aria-label="放大"
+                  disabled={!ready || controlPending || zoom >= 1.5}
+                  onClick={() => {
+                    setZoom(zoom + 0.25);
+                    sendInput({ type: 'zoom', scale: zoom + 0.25 });
+                  }}
+                >
+                  +
+                </Button>
+              </div>
+            )}
+            {canView && (
+              <Button
+                size="sm"
+                variant="ghost"
+                disabled={!ready || controlPending}
+                onClick={() => control('close')}
+              >
+                关闭浏览器
+              </Button>
+            )}
+          </PopoverContent>
+        </Popover>
+      </div>
+      {banner && (
+        <div className={css.banner} role="status">
+          <IconShieldOutlineRegular size={15} />
+          <strong>{banner}</strong>
+          <span>
+            {human
+              ? '画面与输入不进入 AI'
+              : mode === 'login'
+                ? '接管后可直接扫码或输入'
+                : '正在读取页面内容'}
+          </span>
+          {mode === 'login' && (
+            <Button
+              size="sm"
+              variant="primary"
+              className={css.takeover}
+              disabled={!ready || controlPending}
+              onClick={() => control('takeover')}
+            >
+              接管操作
+            </Button>
+          )}
+        </div>
+      )}
+      {replaced && canView && (
+        <div className={css.empty}>
+          <span role="status">已在其他窗口打开</span>
+          <Button
+            variant="outline"
+            size="sm"
+            onClick={() => setReplacedId(undefined)}
+          >
+            重新接管查看
+          </Button>
+        </div>
+      )}
+      {canView && !replaced && (
+        <div className={css.stage} data-human={human || undefined}>
+          <canvas
+            ref={canvas}
+            className={css.canvas}
+            aria-label="实时网页画面"
+            onPointerMove={(event) => {
+              if (!human || performance.now() - lastMove.current < 50) return;
+              lastMove.current = performance.now();
+              const rect = event.currentTarget.getBoundingClientRect();
+              sendInput({
+                type: 'move',
+                x: clamp((event.clientX - rect.left) / rect.width),
+                y: clamp((event.clientY - rect.top) / rect.height),
+              });
+            }}
+            onPointerDown={(event) => {
+              if (!human || !ready || event.button !== 0) return;
+              // Prevent the compatibility mouse event from blurring the IME sink.
+              event.preventDefault();
+              const rect = event.currentTarget.getBoundingClientRect();
+              focus.current?.focus({ preventScroll: true });
+              sendInput({
+                type: 'click',
+                x: clamp((event.clientX - rect.left) / rect.width),
+                y: clamp((event.clientY - rect.top) / rect.height),
+              });
+            }}
+          />
+          <span ref={pointer} className={css.focusPoint} aria-hidden="true" />
+          {!painted && (
+            <div className={css.waiting} role="status">
+              {ready ? '正在读取页面画面…' : '正在连接浏览器…'}
+            </div>
+          )}
+          {human && (
+            <Input
+              ref={focus}
+              className={css.inputSink}
+              aria-label="网页键盘输入"
+              autoComplete="off"
+              spellCheck={false}
+              onBlur={() => {
+                composition.current = false;
+                sendInput({ type: 'blur' });
+              }}
+              onCompositionStart={() => {
+                composition.current = true;
+                committed.current = null;
+              }}
+              onCompositionUpdate={(event) =>
+                sendInput({ type: 'composition', text: event.data })
+              }
+              onCompositionEnd={(event) => {
+                if (!composition.current) return;
+                composition.current = false;
+                const candidate = { text: event.data };
+                committed.current = candidate;
+                sendInput({ type: 'commit', text: event.data });
+                const sink = event.currentTarget;
+                setTimeout(() => {
+                  if (committed.current === candidate) committed.current = null;
+                  if (!composition.current) sink.value = '';
+                }, 0);
+              }}
+              onInput={(event) => {
+                const input = event.nativeEvent as InputEvent;
+                if (
+                  composition.current ||
+                  input.isComposing ||
+                  input.inputType === 'insertCompositionText'
+                )
+                  return;
+                const value = input.data ?? event.currentTarget.value;
+                const previous = committed.current;
+                committed.current = null;
+                event.currentTarget.value = '';
+                if (
+                  value &&
+                  !(
+                    input.inputType === 'insertFromComposition' ||
+                    (input.inputType === 'insertText' &&
+                      previous?.text === value)
+                  )
+                )
+                  sendInput({ type: 'text', text: value });
+              }}
+              onKeyDown={(event) => {
+                if (
+                  composition.current ||
+                  event.nativeEvent.isComposing ||
+                  event.key === 'Process' ||
+                  event.keyCode === 229
+                )
+                  return;
+                committed.current = null;
+                const key =
+                  event.key === 'Tab' && event.shiftKey
+                    ? 'Shift+Tab'
+                    : (event.metaKey || event.ctrlKey) &&
+                        event.key.toLowerCase() === 'a'
+                      ? 'ControlOrMeta+a'
+                      : event.key;
+                if (!remoteKeys.has(key as RemoteKey)) return;
+                if (key === 'Escape') {
+                  event.currentTarget.blur();
+                  return;
+                }
+                event.preventDefault();
+                sendInput({ type: 'key', key: key as RemoteKey });
+              }}
+            />
+          )}
+        </div>
+      )}
+      {human && (
+        <Checkbox
+          checked={Boolean(saveLoginOrigin)}
+          disabled={
+            !id || !fence || !loginOrigin || !ready || handoff === 'sent'
+          }
+          onChange={(checked) =>
+            setLoginConsent(
+              checked && id && fence && loginOrigin
+                ? { id, fence, origin: loginOrigin }
+                : null,
+            )
+          }
+          label="保存此站点的登录状态"
+          className={css.save}
+        />
+      )}
+      {(pending ||
+        mode === 'starting' ||
+        mode === 'taking_over' ||
+        mode === 'resuming' ||
+        mode === 'closing' ||
+        mode === 'unconfirmed') && (
+        <div className={css.empty} role="status">
+          {pending ? '正在读取浏览状态…' : statusLabels[mode]}
+        </div>
+      )}
+      {mode === 'queued' && (
+        <div className={css.empty} role="status">
+          <IconQueueOutlineRegular size={24} />
+          {view?.occupyingEmployee ? (
+            <>
+              <strong>云端浏览器正由 {view.occupyingEmployee} 使用中</strong>
+              <span>结束后自动为你接力</span>
+            </>
+          ) : (
+            <strong>等待浏览器任务启动</strong>
+          )}
+        </div>
+      )}
+      {availability === 'unavailable' && (
+        <div className={css.empty} role="status">
+          暂时无法读取浏览状态。
+        </div>
+      )}
+      {availability === 'available' && mode === 'closed' && (
+        <div className={css.empty}>
+          <IconGlobeOutlineRegular size={25} />
+          <strong>{view ? '浏览已结束' : '云端浏览器待机'}</strong>
+          {view && <span>云端实例已释放</span>}
+          <Button
+            size="sm"
+            variant="outline"
+            icon={<IconPlusOutlineRegular size={14} />}
+            onClick={() => {
+              setOpening(true);
+              setNotice('');
+            }}
+          >
+            手动打开浏览器
+          </Button>
+        </div>
+      )}
+      {notice && (
+        <div className={css.notice} role="status">
+          {notice}
+        </div>
+      )}
+      <Dialog open={opening} onOpenChange={setOpening}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>打开云端浏览器</DialogTitle>
+          </DialogHeader>
+          <DialogBody>
+            <form
+              className={css.openSite}
+              onSubmit={(event) => {
+                event.preventDefault();
+                const site = BrowserUrlSchema.safeParse(destination.trim());
+                if (!site.success || !requestOpen(site.data)) {
+                  setNotice('请检查网址和当前对话，再试一次。');
+                  return;
+                }
+                setOpening(false);
+                setDestination('');
+              }}
+            >
+              <Input
+                type="url"
+                value={destination}
+                onChange={(event) => setDestination(event.currentTarget.value)}
+                placeholder="https://example.com"
+                aria-label="网站地址"
+                required
+              />
+              <Button type="submit" size="sm" variant="primary">
+                由当前员工打开
+              </Button>
+            </form>
+            {notice && <p role="status">{notice}</p>}
+          </DialogBody>
+          <DialogFooter>
+            <DialogClose
+              render={
+                <Button variant="ghost" size="sm">
+                  取消
+                </Button>
+              }
+            />
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+      <Dialog open={loginDialog} onOpenChange={setLoginDialog}>
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>已保存的登录状态</DialogTitle>
+            <DialogClose
+              render={
+                <Button size="sm" variant="ghost" aria-label="关闭登录状态">
+                  <IconCloseOutlineRegular size={16} />
+                </Button>
+              }
+            />
+          </DialogHeader>
+          <DialogBody>
+            <p className={css.muted}>
+              站点登录状态私有加密保存，仅用于当前账号在本工作区打开同一站点。
+            </p>
+            {!logins && !loginError && <p role="status">正在读取登录状态…</p>}
+            {logins?.length === 0 && <p>暂无已保存的登录状态</p>}
+            <ul className={css.logins}>
+              {logins?.map((login) => (
+                <li key={login.origin}>
+                  <div>
+                    <strong>{new URL(login.origin).host}</strong>
+                    <small>
+                      最近使用{' '}
+                      {new Date(login.lastUsedAt).toLocaleString('zh-CN')}
+                    </small>
+                  </div>
+                  <Button
+                    size="sm"
+                    variant="outline"
+                    disabled={clearing}
+                    aria-label={`清除 ${new URL(login.origin).host} 的登录态`}
+                    onClick={() => setClearTarget(login.origin)}
+                  >
+                    清除登录态
+                  </Button>
+                </li>
+              ))}
+            </ul>
+            {clearTarget !== undefined && (
+              <div className={css.banner} role="status">
+                {clearTarget
+                  ? `清除 ${new URL(clearTarget).host} 的登录态？`
+                  : '清除全部已保存的登录态？'}
+                <Button
+                  size="sm"
+                  variant="ghost"
+                  disabled={clearing}
+                  onClick={() => setClearTarget(undefined)}
+                >
+                  取消
+                </Button>
+                <Button
+                  size="sm"
+                  variant="primary"
+                  disabled={clearing}
+                  onClick={() => void clearLogin()}
+                >
+                  确认清除
+                </Button>
+              </div>
+            )}
+            {loginError && <p role="status">{loginError}</p>}
+          </DialogBody>
+          <DialogFooter>
+            {Boolean(logins?.length) && (
+              <Button
+                size="sm"
+                variant="outline"
+                disabled={clearing}
+                onClick={() => setClearTarget(null)}
+              >
+                清除全部登录态
+              </Button>
+            )}
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
+    </section>
+  );
+}
+
+const remoteKeys = new Set([
+  'Tab',
+  'Shift+Tab',
+  'Enter',
+  'Backspace',
+  'Delete',
+  'Escape',
+  'ArrowLeft',
+  'ArrowRight',
+  'ArrowUp',
+  'ArrowDown',
+  'Home',
+  'End',
+  'PageUp',
+  'PageDown',
+  'ControlOrMeta+a',
+] as const);
+type RemoteKey = Extract<SidebarBrowserInput, { type: 'key' }>['key'];
+const clamp = (value: number) => Math.min(1, Math.max(0, value));

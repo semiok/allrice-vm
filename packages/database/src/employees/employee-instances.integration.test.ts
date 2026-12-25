@@ -90,8 +90,13 @@ import * as cloudGrants from './development-cloud-grants.ts';
 import * as serviceBuildIdentity from '../service-build-identity.ts';
 import {
   closeDEntryAuthorityFeeds,
+  createDEntryAuthorityFeed,
   subscribeDEntryEmployeeArchive,
+  subscribeDEntryScopedChanges,
+  subscribeDEntrySkillChanges,
+  type DEntryAuthorityChange,
 } from '../d-entry-authority.ts';
+import { dEntryOfficialSkillChange } from '../d-entry-authority-channel.ts';
 import { updateEmployeeRelease } from './employee-quality.ts';
 import * as folderTriggers from '../folder-triggers.ts';
 import { lockSchedulePrincipal } from '../native-schedule-authority.ts';
@@ -3299,12 +3304,141 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
       skills: [{ id: source.id }],
     });
     expect((await f.order()).employeeInstanceIds).toEqual([starter.id]);
-    const result = await f.hire('market', requestId, 'team', [source.id]);
-    if (result.status !== 'hired') throw Error('missing recruitment receipt');
-    const selection = current(source, await readSelections(f.db, f.context));
-    expect(active(source, selection, result.employees[0]!.id)).toBe(true);
-    expect(active(source, selection, result.employees[1]!.id)).toBe(false);
-    expect(active(source, selection, starter.id)).toBe(false);
+    const feed = createDEntryAuthorityFeed(
+      process.env.ALLRICE_TEST_DATABASE_URL!,
+    );
+    const listener = new AbortController();
+    const skillChanges: DEntryAuthorityChange[] = [];
+    try {
+      await feed.subscribe(
+        {
+          changed(change) {
+            if (
+              change.table === dEntryOfficialSkillChange &&
+              change.organizationId === f.owner.organizationId &&
+              change.personId === f.owner.user.id
+            )
+              skillChanges.push(change);
+          },
+          lost: (error) => listener.abort(error),
+        },
+        listener.signal,
+      );
+      const result = await f.hire('market', requestId, 'team', [source.id]);
+      if (result.status !== 'hired') throw Error('missing recruitment receipt');
+      await feed.observeThroughCommit(listener.signal);
+      expect(skillChanges).toEqual([
+        expect.objectContaining({
+          id: null,
+          workspaceId: null,
+          officialSkillGrantOnly: true,
+        }),
+      ]);
+      const selection = current(source, await readSelections(f.db, f.context));
+      expect(active(source, selection, result.employees[0]!.id)).toBe(true);
+      expect(active(source, selection, result.employees[1]!.id)).toBe(false);
+      expect(active(source, selection, starter.id)).toBe(false);
+    } finally {
+      await feed.close();
+    }
+  });
+
+  it('delivers official skill grant hints to skills and withdrawal hints to browser viewers', async () => {
+    const f = await employeeMarketFixture();
+    const employee = await f.create('Existing browser user');
+    const source = readSealedOfficialSkillSources(
+      vocationalManagedTools,
+    ).skills.find(({ name }) => name === 'wechat-research')!;
+    const identity = {
+      organizationId: f.owner.organizationId,
+      workspaceId: f.workspaceId,
+      personId: f.owner.user.id,
+      employeeInstanceId: employee.id,
+      threadId: randomUUID(),
+    };
+    const lifetime = new AbortController();
+    const lost = (error: unknown) => lifetime.abort(error);
+    const skillHints = vi.fn();
+    const viewerHints = vi.fn();
+    const skills = await subscribeDEntrySkillChanges(
+      identity,
+      f.context.sessionId,
+      lifetime.signal,
+      skillHints,
+      lost,
+    );
+    try {
+      const viewer = await subscribeDEntryScopedChanges(
+        identity,
+        f.context.sessionId,
+        lifetime.signal,
+        (change) => {
+          if (change?.table === dEntryOfficialSkillChange) viewerHints(change);
+        },
+        lost,
+        identity.threadId,
+        true,
+        false,
+        lifetime.signal,
+        undefined,
+        {
+          browserId: randomUUID(),
+          grantId: randomUUID(),
+          targetId: randomUUID(),
+          ignoreOfficialSkillGrants: true,
+        },
+      );
+      try {
+        const operations = [
+          'uninstall',
+          'install',
+          'enable',
+          'disable',
+          'uninstall',
+        ] as const;
+        for (const [revision, operation] of operations.entries()) {
+          await manageOfficialVocationalSkill(
+            f.context,
+            {
+              source: 'official',
+              installationId: source.id,
+              workspaceId: f.workspaceId,
+              expectedRevision: revision,
+              requestId: randomUUID(),
+              operation,
+              ...(operation === 'enable' || operation === 'disable'
+                ? { instanceId: employee.id }
+                : {}),
+            },
+            async () => {},
+            vocationalManagedTools,
+          );
+          await viewer.throughCommit(lifetime.signal);
+        }
+        const skillChanges = skillHints.mock.calls
+          .map(([change]) => change)
+          .filter((change) => change?.table === dEntryOfficialSkillChange);
+        expect(
+          skillChanges.map(
+            ({ officialSkillGrantOnly }) => officialSkillGrantOnly,
+          ),
+        ).toEqual([false, true, true, false, false]);
+        expect(
+          viewerHints.mock.calls.map(([change]) => [
+            change.id,
+            change.officialSkillGrantOnly,
+          ]),
+        ).toEqual([
+          [null, false],
+          [employee.id, false],
+          [null, false],
+        ]);
+      } finally {
+        viewer.close();
+      }
+    } finally {
+      skills.close();
+    }
   });
 
   it('employee market releases identity locks when attachment admission holds the skill lock', async () => {

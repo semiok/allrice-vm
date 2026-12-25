@@ -6,6 +6,7 @@ window.__ModuleLoader__.load({
       'layout',
       'theme',
       'sessions',
+      'workspaces',
       'sidebarRight',
       'slots',
       'allriceEmployeeAccountSelection',
@@ -76,6 +77,27 @@ window.__ModuleLoader__.load({
             ctx.sessions.retainInfo(id).getSnapshot().retainedBy,
           createNativeBlank(workspaceId) {
             return ctx.sessions.create({ workspaceId });
+          },
+          async createNativeDraftReceipt(workspaceId) {
+            // The native create acknowledges attachment to the requested workspace.
+            const sessionId = await ctx.sessions.create({ workspaceId });
+            const catalog = ctx.workspaces.list.getSnapshot();
+            const workspace = catalog.items.find(
+              (entry) => entry.workspaceId === workspaceId,
+            );
+            if (catalog.phase !== 'ready' || !workspace)
+              throw Error('Fixture native draft workspace is unavailable');
+            const { path, title, createdAt, updatedAt } = workspace;
+            return {
+              session: {
+                sessionId,
+                updatedAt: Date.parse(updatedAt),
+                agentAvailable: true,
+                blank: true,
+                running: false,
+              },
+              workspace: { workspaceId, path, title, createdAt, updatedAt },
+            };
           },
           refreshSchedules() {
             const slot = ctx.slots

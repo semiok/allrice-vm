@@ -453,15 +453,21 @@ export async function authenticatePlatformSession(
   signal?: AbortSignal,
 ): Promise<RequestContext | null> {
   const sql = getDatabase();
-  return signal
+  const login = await (signal
     ? withDatabaseShortRead(signal, (tx) => readPlatformSession(token, tx), sql)
-    : readPlatformSession(token, sql);
+    : readPlatformSession(token, sql));
+  return login?.context ?? null;
 }
+
+type AuthenticatedLogin = {
+  context: RequestContext;
+  expiresAt: Date;
+};
 
 async function readPlatformSession(
   token: string,
   sql: PlatformSessionSql,
-): Promise<RequestContext | null> {
+): Promise<AuthenticatedLogin | null> {
   const [session] = await sql<(SessionRow & { email: string })[]>`
     select s.id,s.user_id,s.created_at,s.expires_at,s.revoked_at,u.status,u.email
     from allrice_sessions s join allrice_users u on u.id=s.user_id
@@ -474,13 +480,16 @@ async function readPlatformSession(
   );
   if (!account) return null;
   return {
-    requestId: randomUUID(),
-    sessionId: session.id,
-    actor: { type: 'user', id: session.user_id },
-    organizationId: account.organization_id,
-    workspaceId: account.workspace_id,
-    memberships: [],
-    authenticatedAt: session.created_at.toISOString(),
+    expiresAt: session.expires_at,
+    context: {
+      requestId: randomUUID(),
+      sessionId: session.id,
+      actor: { type: 'user', id: session.user_id },
+      organizationId: account.organization_id,
+      workspaceId: account.workspace_id,
+      memberships: [],
+      authenticatedAt: session.created_at.toISOString(),
+    },
   };
 }
 
@@ -514,7 +523,7 @@ async function resolveSessionContext(
   tenant: SessionTenant = {},
   expectedAccountKind?: 'employee',
   options?: { auditTenantDenials: true },
-): Promise<RequestContext | null> {
+): Promise<AuthenticatedLogin | null> {
   const sql = getDatabase();
   const sessions = await sql<SessionRow[]>`
     select s.id, s.user_id, s.created_at, s.expires_at, s.revoked_at, u.status
@@ -643,24 +652,41 @@ async function resolveSessionContext(
     active: membership.active,
   }));
   return {
-    requestId: randomUUID(),
-    sessionId: session.id,
-    actor: { type: 'user', id: session.user_id },
-    organizationId: selectedOrganization,
-    workspaceId: selectedWorkspace,
-    memberships: contractMemberships,
-    authenticatedAt: session.created_at.toISOString(),
+    expiresAt: session.expires_at,
+    context: {
+      requestId: randomUUID(),
+      sessionId: session.id,
+      actor: { type: 'user', id: session.user_id },
+      organizationId: selectedOrganization,
+      workspaceId: selectedWorkspace,
+      memberships: contractMemberships,
+      authenticatedAt: session.created_at.toISOString(),
+    },
   };
 }
 
 /** A snapshot of the original login and current scope, including on denied
  * requests. HTTP read paths and stream reauthorization use this contract. */
-export function readAuthenticatedSession(
+export async function readAuthenticatedSession(
   token: string,
   tenant?: SessionTenant,
   expectedAccountKind?: 'employee',
 ): Promise<RequestContext | null> {
-  return resolveSessionContext(token, tenant, expectedAccountKind);
+  return (
+    (await resolveSessionContext(token, tenant, expectedAccountKind))
+      ?.context ?? null
+  );
+}
+
+/** Keep the original login deadline at the long-lived transport boundary. */
+export function readAuthenticatedStreamSession(
+  token: string,
+  tenant: SessionTenant,
+  kind?: 'employee' | 'platform_admin',
+) {
+  return kind === 'platform_admin'
+    ? readPlatformSession(token, getDatabase())
+    : resolveSessionContext(token, tenant, kind);
 }
 
 /** Authentication is a read by default, including when a read is forwarded
@@ -672,12 +698,13 @@ export async function authenticateSession(
   options?: { recordActivity: boolean },
 ): Promise<RequestContext | null> {
   const record = options?.recordActivity === true;
-  const context = await resolveSessionContext(
+  const login = await resolveSessionContext(
     token,
     tenant,
     expectedAccountKind,
     record ? { auditTenantDenials: true } : undefined,
   );
+  const context = login?.context ?? null;
   // An execution may hold a share lock on this login while awaiting another
   // authenticated request. Activity recording must never wait for that lock.
   if (context && record)

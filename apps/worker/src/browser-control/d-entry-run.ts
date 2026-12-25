@@ -1,22 +1,28 @@
 import { randomUUID } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
+  cancelDEntryBrowserRunBeforeStart,
   cloudStableId,
   createRuntimePolicyAdmission,
   finishDEntryBrowserRun,
   getDatabase,
   requestRuntimeActionApproval,
   reserveDEntryBrowserRun,
+  retrySqlTransaction,
   runtimePolicyDigest,
   subscribeDEntryScopedChanges,
+  subscribeDEntryTaskWakeups,
+  withRetryableTransaction,
   type createDEntryBrowserRun,
 } from '@allrice/database';
 import {
   browserOriginAllowed,
+  sidebarBrowserEnabled,
   type RuntimeOperationSignal,
 } from '@allrice/contracts';
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
 import { runManagedBrowserTask } from '../managed-browser.js';
+import { journalDEntryBrowserStartCancellation } from './sidebar-recovery.js';
 export async function dEntryBrowserApprovalClosed(
   db: ReturnType<typeof getDatabase>,
   operationId: string,
@@ -117,34 +123,66 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   const admit = createRuntimePolicyAdmission(op.ledger.policyOptions);
   const assertCurrent = inFlightHeartbeat(async () => {
     lifetime.throwIfAborted();
-    await db.begin(async (transaction) => {
-      const [live] = await transaction`select id from allrice_runtime_operations
+    await withRetryableTransaction(
+      db,
+      async (transaction) => {
+        await transaction`set local lock_timeout='500ms'`;
+        // Admission pins the root before the policy, grant and browser rows.
+        await admit({ transaction, binding, phase: 'replay', now: new Date() });
+        const [live] =
+          await transaction`select id from allrice_runtime_operations
         where id=${operationId} and run_id=${binding.task.runId}
           and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
           and snapshot->'binding'=${transaction.json(binding)}
           and snapshot->>'cancelRequestId' is null
           and snapshot->>'status' in ('ready','waiting_user','dispatched','running')`;
-      if (!live) throw Error('BROWSER_AUTHORITY_LOST');
-      await admit({ transaction, binding, phase: 'replay', now: new Date() });
-    });
+        if (!live) throw Error('BROWSER_AUTHORITY_LOST');
+      },
+      {
+        site: 'd-entry-browser-assert-current',
+        retryLockTimeout: true,
+        signal: lifetime,
+      },
+    );
     lifetime.throwIfAborted();
   });
-  const subscription = await subscribeDEntryScopedChanges(
-    op.claim.session,
-    op.claim.loginSessionId,
-    lifetime,
-    () => {
-      const current = assertCurrent().catch(stop);
-      pending.add(current);
-      void current.finally(() => pending.delete(current));
-    },
-    stop,
-    op.claim.session.threadId,
-    true,
-  );
-  const cancel = () =>
-    op.ledger.cancelDEntryOperation(scope, operationId, randomUUID());
+  const cancel = (onlyUnleased = false) =>
+    op.ledger.cancelDEntryOperation(
+      scope,
+      operationId,
+      randomUUID(),
+      undefined,
+      {
+        onlyUnleased,
+      },
+    );
+  let subscription:
+    Awaited<ReturnType<typeof subscribeDEntryScopedChanges>> | undefined;
+  let unsubscribe: (() => Promise<void>) | undefined;
+  let leaseAcquired = false;
+  let startCleanupHandled = false;
   try {
+    lifetime.throwIfAborted();
+    subscription = await subscribeDEntryScopedChanges(
+      op.claim.session,
+      op.claim.loginSessionId,
+      lifetime,
+      () => {
+        const current = assertCurrent().catch(stop);
+        pending.add(current);
+        void current.finally(() => pending.delete(current));
+      },
+      stop,
+      op.claim.session.threadId,
+      true,
+      false,
+      undefined,
+      undefined,
+      {
+        grantId: binding.execution.grantId,
+        targetId: binding.execution.targetId,
+      },
+    );
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
         op.ledger.policyOptions,
@@ -170,45 +208,98 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
             )
           )
             throw error;
-          if (await dEntryBrowserApprovalClosed(db, operationId)) {
-            await cancel();
+          if (await dEntryBrowserApprovalClosed(db, operationId))
             throw Error('BROWSER_APPROVAL_CLOSED');
-          }
           await delay(250, undefined, { signal: lifetime });
         }
       }
     })();
+    leaseAcquired = true;
     const receipt = {
       scope,
       operationId,
       leaseToken: lease.leaseToken,
       attempt: binding.attempt,
     };
-    const started = await op.ledger.startOperation({
-      ...receipt,
-      receiptId: cloudStableId(operationId + ':start'),
-    });
+    const started = await op.ledger
+      .startOperation({
+        ...receipt,
+        receiptId: cloudStableId(operationId + ':start'),
+      })
+      .catch(async (error: unknown) => {
+        startCleanupHandled = true;
+        try {
+          await cancelDEntryBrowserRunBeforeStart(op, lease.leaseToken, db);
+        } catch (cleanupError) {
+          await journalDEntryBrowserStartCancellation(
+            op,
+            lease.leaseToken,
+          ).catch((journalError: unknown) => {
+            throw new AggregateError(
+              [error, cleanupError, journalError],
+              'BROWSER_START_CANCELLATION_UNAVAILABLE',
+            );
+          });
+        }
+        throw error;
+      });
     if (!started.mayExecute) throw Error('BROWSER_ATTEMPT_ALREADY_STARTED');
     let result: Result | undefined;
     let closed = true;
     let outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown';
     const keepLease = inFlightHeartbeat(async () => {
       lifetime.throwIfAborted();
-      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+      await retrySqlTransaction(
+        () => op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 }),
+        {
+          site: 'd-entry-browser-heartbeat',
+          retryLockTimeout: true,
+          signal: lifetime,
+        },
+      );
     });
-    const monitor = setInterval(() => {
-      const current = keepLease().catch(stop);
-      pending.add(current);
-      void current.finally(() => pending.delete(current));
-    }, 250);
+    const sidebar = sidebarBrowserEnabled();
+    const monitor = setInterval(
+      () => {
+        const current = keepLease().catch(stop);
+        pending.add(current);
+        void current.finally(() => pending.delete(current));
+      },
+      sidebar ? 1_000 : 250,
+    );
     monitor.unref();
+    let changed = new AbortController();
+    const wake = () => changed.abort();
+    unsubscribe = sidebar
+      ? subscribeDEntryTaskWakeups(op.claim.session.personId, {
+          receive: wake,
+          rescan: wake,
+        })
+      : undefined;
     try {
       let capacity;
       do {
         lifetime.throwIfAborted();
-        await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
-        capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
-        if (!capacity) await delay(300, undefined, { signal: lifetime });
+        changed = new AbortController();
+        await keepLease();
+        try {
+          capacity = await reserveDEntryBrowserRun(op, lease.leaseToken, db);
+        } catch (error) {
+          if (
+            !error ||
+            typeof error !== 'object' ||
+            !('code' in error) ||
+            !['55P03', '40001'].includes(String(error.code))
+          )
+            throw error;
+        }
+        if (!capacity) {
+          await delay(sidebar ? 2_000 : 300, undefined, {
+            signal: AbortSignal.any([lifetime, changed.signal]),
+          }).catch((error: unknown) => {
+            if (!changed.signal.aborted) throw error;
+          });
+        }
       } while (!capacity);
       const deadline = Date.parse(capacity.deadlineAt) - Date.now();
       const execution = AbortSignal.any([
@@ -290,10 +381,13 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       result,
     };
   } catch (error) {
-    if (lifetime.aborted) await cancel();
+    // Before dispatch returns, only an unleased operation can be settled here.
+    if (!startCleanupHandled && (!leaseAcquired || lifetime.aborted))
+      await cancel(!leaseAcquired);
     throw error;
   } finally {
-    subscription.close();
+    subscription?.close();
     await Promise.all(pending);
+    await unsubscribe?.();
   }
 }

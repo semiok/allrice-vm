@@ -95,6 +95,28 @@ function deferred<T>() {
   return { promise, resolve };
 }
 
+function stubDraftViewLocks() {
+  const held = new Set<string>();
+  vi.stubGlobal('navigator', {
+    locks: {
+      async request(
+        key: string,
+        _options: unknown,
+        use: (lock: { name: string } | null) => Promise<void> | void,
+      ) {
+        if (held.has(key)) return use(null);
+        held.add(key);
+        try {
+          await use({ name: key });
+        } finally {
+          held.delete(key);
+        }
+      },
+    },
+  });
+  return held;
+}
+
 let blockDeferredWrites = false;
 let heldDraftCommit: ((abort: () => void) => Promise<void>) | undefined;
 
@@ -323,7 +345,7 @@ function fixture(
     threadId: string;
     operationId?: string;
     signal: AbortSignal;
-    deny(): void;
+    deny(status?: 403 | 404): void;
     loseReceipt(): void;
     acknowledge(
       threadId?: string,
@@ -457,8 +479,15 @@ function fixture(
           threadId,
           operationId: body.operationId as string | undefined,
           signal: init.signal!,
-          deny() {
-            resolve(new Response(null, { status: 403 }));
+          deny(status = 403) {
+            resolve(
+              status === 404
+                ? Response.json(
+                    { error: { code: dEntrySavedThreadUnavailable } },
+                    { status },
+                  )
+                : new Response(null, { status }),
+            );
           },
           loseReceipt() {
             resolve(new Response(null, { status: 503 }));
@@ -564,6 +593,7 @@ function fixture(
   return {
     workbench,
     draftCleanup,
+    close: profileTransport.close,
     socketUrls,
     bootstrap,
     cancel: profileTransport.cancel,
@@ -1905,6 +1935,761 @@ describe('account workbench browser focus', () => {
     },
   );
 
+  it.each([false, true])(
+    'dispatches the durable warm draft without a click-time write (other tab takes the lost draft=%s)',
+    async (taken) => {
+      stubDraftViewLocks();
+      const preparing = deferred<void>();
+      const releasePreparation = deferred<void>();
+      heldDraftCommit = () => {
+        heldDraftCommit = undefined;
+        preparing.resolve();
+        return releasePreparation.promise;
+      };
+      const f = fixture();
+      const { workspaceId, employeeInstanceId, personId, organizationId } =
+        f.first;
+      const employeeVersionId =
+        f.bootstrap.directory.workspace.employees[0]!.currentVersion.id;
+      const scope = JSON.stringify([
+        f.workbench.loginSessionId,
+        personId,
+        organizationId,
+        workspaceId,
+        employeeInstanceId,
+        'draft-first-prompt',
+      ]);
+      const otherDocument = new AbortController();
+      const navigation = new AbortController();
+      const retry = new AbortController();
+      const releaseClickWrites = deferred<void>();
+      let db: IDBDatabase | undefined;
+      try {
+        await preparing.promise;
+        expect(f.pending).toEqual([]);
+        releasePreparation.resolve();
+        db = await openAccountIntentDatabase();
+        const read = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get('allrice:account-new:' + scope);
+        const [claim] = await new Promise<
+          { id: string; viewOwners: unknown[] }[]
+        >((resolve) => {
+          read.onsuccess = () => resolve(read.result);
+        });
+        assert(claim);
+        expect(claim.viewOwners).toHaveLength(1);
+        const other = createAccountBlankIntents(false, otherDocument.signal);
+        const otherPreparation = await other.prepareFresh(
+          scope,
+          f.first.threadId,
+          employeeVersionId,
+          otherDocument.signal,
+          () => true,
+        );
+        assert(otherPreparation && otherPreparation.id !== claim.id);
+        await other.discardPrepared(
+          scope,
+          otherPreparation,
+          otherDocument.signal,
+        );
+        await expect(
+          other.claim(
+            scope,
+            f.first.threadId,
+            false,
+            otherDocument.signal,
+            () => true,
+            undefined,
+            crypto.randomUUID(),
+            { employeeVersionId, preferred: claim.id, restoreOnly: true },
+          ),
+        ).resolves.toBeUndefined();
+
+        const laterWrites = vi.fn(() => releaseClickWrites.promise);
+        heldDraftCommit = laterWrites;
+        const opening = f.workbench.openThread(
+          { workspaceId, employeeInstanceId },
+          {
+            create: true,
+            draft: true,
+            signal: navigation.signal,
+            onDraftViewLease() {},
+          },
+        );
+        void opening.catch(() => {});
+        await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+        expect(laterWrites).not.toHaveBeenCalled();
+        expect(f.pending[0]!.operationId).toBe(claim.id);
+        f.pending[0]!.loseReceipt();
+        await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+        expect(f.pending[1]!.operationId).toBe(claim.id);
+        expect(laterWrites).not.toHaveBeenCalled();
+        f.pending[1]!.loseReceipt();
+        releaseClickWrites.resolve();
+        await expect(opening).rejects.toThrow('Session unavailable');
+        if (taken) navigation.abort();
+        const otherLease = crypto.randomUUID();
+        const competing = await other.claim(
+          scope,
+          f.first.threadId,
+          false,
+          otherDocument.signal,
+          () => true,
+          undefined,
+          otherLease,
+          { employeeVersionId },
+        );
+        assert(competing && competing !== 'checking');
+        if (taken) {
+          expect(competing).toBe(claim.id);
+        } else {
+          expect(competing).not.toBe(claim.id);
+          await other.occupy(
+            scope,
+            competing,
+            otherLease,
+            false,
+            otherDocument.signal,
+          );
+          navigation.abort();
+        }
+
+        const resumed = f.workbench.openThread(
+          { workspaceId, employeeInstanceId },
+          {
+            create: true,
+            draft: true,
+            signal: retry.signal,
+            onDraftViewLease() {},
+          },
+        );
+        void resumed.catch(() => {});
+        await vi.waitFor(() => expect(f.pending).toHaveLength(3));
+        const operationId = f.pending[2]!.operationId;
+        assert(operationId);
+        if (taken) expect(operationId).not.toBe(claim.id);
+        else expect(operationId).toBe(claim.id);
+        f.pending[2]!.acknowledge(operationId, 2, [
+          f.first,
+          f.next,
+          {
+            ...f.next,
+            threadId: operationId,
+            nativeSessionId: 'native-prepared',
+          },
+        ]);
+        await expect(resumed).resolves.toBe(operationId);
+      } finally {
+        releasePreparation.resolve();
+        releaseClickWrites.resolve();
+        heldDraftCommit = undefined;
+        navigation.abort();
+        retry.abort();
+        otherDocument.abort();
+        f.cancel();
+        db?.close();
+      }
+    },
+  );
+
+  it.each([404, 403] as const)(
+    'releases the failed creation ID after a terminal %s reply',
+    async (status) => {
+      stubDraftViewLocks();
+      const f = fixture();
+      const { workspaceId, employeeInstanceId, personId, organizationId } =
+        f.first;
+      const key =
+        'allrice:account-new:' +
+        JSON.stringify([
+          f.workbench.loginSessionId,
+          personId,
+          organizationId,
+          workspaceId,
+          employeeInstanceId,
+          'draft-first-prompt',
+        ]);
+      const db = await openAccountIntentDatabase();
+      const first = new AbortController();
+      const next = new AbortController();
+      const read = () =>
+        new Promise<unknown>((resolve) => {
+          const request = db
+            .transaction(accountIntentStore)
+            .objectStore(accountIntentStore)
+            .get(key);
+          request.onsuccess = () => resolve(request.result);
+        });
+      const open = (signal: AbortSignal) =>
+        f.workbench.openThread(
+          { workspaceId, employeeInstanceId },
+          { create: true, draft: true, signal, onDraftViewLease() {} },
+        );
+      try {
+        await vi.waitFor(async () =>
+          expect(await read()).toEqual([
+            expect.objectContaining({ preclaimed: true }),
+          ]),
+        );
+        const opening = open(first.signal);
+        void opening.catch(() => {});
+        await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+        const failedId = f.pending[0]!.operationId;
+        assert(failedId);
+        expect(
+          f.requests.find(({ path }) => path.endsWith('/select'))?.body
+            .selection,
+        ).not.toHaveProperty('threadId');
+        f.pending[0]!.deny(status);
+        if (status === 404)
+          await expect(opening).rejects.toBeInstanceOf(
+            AccountThreadDataUnavailable,
+          );
+        else
+          await expect(opening).rejects.toMatchObject({
+            name: 'NotAllowedError',
+          });
+        expect(await read()).toEqual([
+          expect.objectContaining({
+            id: failedId,
+            phase: 'retired',
+            unavailable: true,
+          }),
+        ]);
+
+        first.abort();
+        // Clear the ledger so a surviving in-memory retry would replay the old UUID.
+        await new Promise<void>((resolve) => {
+          const transaction = db.transaction(accountIntentStore, 'readwrite');
+          transaction.objectStore(accountIntentStore).delete(key);
+          transaction.oncomplete = () => resolve();
+        });
+        const reopened = open(next.signal);
+        void reopened.catch(() => {});
+        await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+        const operationId = f.pending[1]!.operationId;
+        assert(operationId && operationId !== failedId);
+        f.pending[1]!.acknowledge(operationId, 2, [
+          f.first,
+          f.next,
+          {
+            ...f.next,
+            threadId: operationId,
+            nativeSessionId: 'native-after-create-rejection',
+          },
+        ]);
+        await expect(reopened).resolves.toBe(operationId);
+      } finally {
+        first.abort();
+        next.abort();
+        f.cancel();
+        await f.draftCleanup();
+        db.close();
+      }
+    },
+  );
+
+  it.each(['another draft', 'erased storage'] as const)(
+    'declines a preclaim that no longer matches the ledger after %s',
+    async (state) => {
+      stubDraftViewLocks();
+      const author = new AbortController();
+      const otherDocument = new AbortController();
+      const scope = crypto.randomUUID();
+      const anchor = crypto.randomUUID();
+      const version = crypto.randomUUID();
+      const store = createAccountBlankIntents(false, author.signal);
+      try {
+        const claim = await store.prepareFresh(
+          scope,
+          anchor,
+          version,
+          author.signal,
+          () => true,
+        );
+        assert(claim);
+        await expect(
+          store.validatePrepared(
+            scope,
+            claim,
+            version,
+            author.signal,
+            () => true,
+          ),
+        ).resolves.toBe(true);
+        if (state === 'another draft') {
+          const other = createAccountBlankIntents(false, otherDocument.signal);
+          const id = await other.claim(
+            scope,
+            anchor,
+            false,
+            otherDocument.signal,
+            () => 'unpublished',
+            undefined,
+            crypto.randomUUID(),
+            { employeeVersionId: version },
+          );
+          assert(id && id !== 'checking' && id !== claim.id);
+          await expect(
+            store.validatePrepared(
+              scope,
+              claim,
+              version,
+              author.signal,
+              () => true,
+            ),
+          ).resolves.toBe(false);
+          await store.discardPrepared(scope, claim, author.signal);
+          expect(
+            await store.readIntent(scope, claim.id, author.signal),
+          ).toBeUndefined();
+          expect(
+            await other.readIntent(scope, id, otherDocument.signal),
+          ).toMatchObject({ id });
+        } else {
+          const db = await openAccountIntentDatabase();
+          const transaction = db.transaction(accountIntentStore, 'readwrite');
+          transaction
+            .objectStore(accountIntentStore)
+            .delete('allrice:account-new:' + scope);
+          await new Promise<void>((resolve) => {
+            transaction.oncomplete = () => resolve();
+          });
+          db.close();
+          await expect(
+            store.validatePrepared(
+              scope,
+              claim,
+              version,
+              author.signal,
+              () => true,
+            ),
+          ).resolves.toBe(false);
+        }
+      } finally {
+        author.abort();
+        otherDocument.abort();
+      }
+    },
+  );
+
+  it.each([
+    'accepted',
+    'evicted after archive',
+    'empty ledger',
+    'unusable',
+    'historical',
+    'checking',
+  ] as const)(
+    'retries a dispatched preclaim according to its ledger when %s',
+    async (state) => {
+      stubDraftViewLocks();
+      const owner = new AbortController();
+      const { signal } = owner;
+      const store = createAccountBlankIntents(false, signal);
+      const scope = crypto.randomUUID();
+      const anchor = crypto.randomUUID();
+      const employeeVersionId = crypto.randomUUID();
+      try {
+        const claim = await store.prepareFresh(
+          scope,
+          anchor,
+          employeeVersionId,
+          signal,
+          () => true,
+        );
+        assert(claim);
+        if (state === 'accepted') {
+          await store.change(scope, claim.id, 'accepted', signal);
+        } else if (state === 'evicted after archive') {
+          const other = createAccountBlankIntents(false, signal);
+          await other.change(scope, claim.id, 'retire-empty', signal);
+          const replacement = await other.prepareFresh(
+            scope,
+            anchor,
+            employeeVersionId,
+            signal,
+            () => true,
+          );
+          assert(replacement && replacement.id !== claim.id);
+        } else {
+          await store.discardPrepared(scope, claim, signal);
+        }
+        const onRetryResolved = vi.fn();
+        const usable = vi.fn(() =>
+          state === 'unusable'
+            ? false
+            : state === 'checking'
+              ? ('checking' as const)
+              : ('unpublished' as const),
+        );
+        const next = await store.claim(
+          scope,
+          anchor,
+          false,
+          signal,
+          usable,
+          state === 'historical' ? claim.id : undefined,
+          crypto.randomUUID(),
+          { employeeVersionId, retryCreationId: claim.id, onRetryResolved },
+        );
+        if (state === 'checking' || state === 'empty ledger') {
+          expect(next).toBe(state === 'checking' ? 'checking' : claim.id);
+          expect(onRetryResolved).not.toHaveBeenCalled();
+        } else {
+          expect(next).toEqual(expect.any(String));
+          expect(next).not.toBe(claim.id);
+          expect(onRetryResolved).toHaveBeenCalledExactlyOnceWith(claim.id);
+        }
+        if (['empty ledger', 'unusable', 'checking'].includes(state))
+          expect(usable).toHaveBeenCalledExactlyOnceWith(
+            claim.id,
+            false,
+            false,
+          );
+        else expect(usable).not.toHaveBeenCalledWith(claim.id, false, false);
+      } finally {
+        owner.abort();
+      }
+    },
+  );
+
+  it.each([
+    'preparation',
+    'ordinary claim',
+    'published ordinary claim',
+    'retired prompt ordinary claim',
+  ] as const)(
+    'recovers a dead document’s possible creation receipt through %s',
+    async (method) => {
+      const held = stubDraftViewLocks();
+      const first = new AbortController();
+      const second = new AbortController();
+      const scope = crypto.randomUUID();
+      const anchor = crypto.randomUUID();
+      const version = crypto.randomUUID();
+      const store = createAccountBlankIntents(false, first.signal);
+      const recovery = createAccountBlankIntents(false, second.signal);
+      try {
+        const original = await store.prepareFresh(
+          scope,
+          anchor,
+          version,
+          first.signal,
+          () => true,
+        );
+        assert(original);
+        const retiredPrompt = method === 'retired prompt ordinary claim';
+        const listed = retiredPrompt || method === 'published ordinary claim';
+        const requestId = 'rejected-first-prompt';
+        if (listed)
+          await expect(
+            store.confirmPublication(
+              scope,
+              original.id,
+              original.lease,
+              first.signal,
+            ),
+          ).resolves.toBe(true);
+        if (retiredPrompt) {
+          await store.change(
+            scope,
+            original.id,
+            'sending',
+            first.signal,
+            requestId,
+          );
+          await store.change(
+            scope,
+            original.id,
+            'retired',
+            first.signal,
+            requestId,
+          );
+        }
+        first.abort();
+        await vi.waitFor(() => expect(held.size).toBe(1));
+        if (method === 'preparation') {
+          const claimed = await recovery.prepareFresh(
+            scope,
+            anchor,
+            version,
+            second.signal,
+            () => true,
+          );
+          assert(claimed);
+          expect(claimed).toMatchObject({ id: original.id, recovered: true });
+          expect(claimed.lease).not.toBe(original.lease);
+          await recovery.discardPrepared(scope, claimed, second.signal);
+        } else {
+          const lease = crypto.randomUUID();
+          await expect(
+            recovery.claim(
+              scope,
+              anchor,
+              false,
+              second.signal,
+              () => 'unpublished',
+              undefined,
+              lease,
+              {
+                employeeVersionId: version,
+                isListed: () => listed,
+              },
+            ),
+          ).resolves.toBe(original.id);
+          await recovery.occupy(
+            scope,
+            original.id,
+            lease,
+            false,
+            second.signal,
+          );
+        }
+        expect(
+          await recovery.readIntent(
+            scope,
+            original.id,
+            second.signal,
+            retiredPrompt,
+          ),
+        ).toMatchObject({
+          id: original.id,
+          viewOwners: [],
+          ...(retiredPrompt && { phase: 'retired', requestId }),
+        });
+      } finally {
+        first.abort();
+        second.abort();
+      }
+    },
+  );
+
+  it('keeps the prepared UUID when a prior root is withdrawn after a same-employee switch', async () => {
+    stubDraftViewLocks();
+    const prepared = deferred<void>();
+    heldDraftCommit = () => {
+      heldDraftCommit = undefined;
+      prepared.resolve();
+      return Promise.resolve();
+    };
+    const f = fixture();
+    const db = await openAccountIntentDatabase();
+    const { workspaceId, employeeInstanceId, personId, organizationId } =
+      f.first;
+    const scope = JSON.stringify([
+      f.workbench.loginSessionId,
+      personId,
+      organizationId,
+      workspaceId,
+      employeeInstanceId,
+      'draft-first-prompt',
+    ]);
+    const read = () =>
+      new Promise<{ id: string }[]>((resolve) => {
+        const request = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get('allrice:account-new:' + scope);
+        request.onsuccess = () => resolve(request.result);
+      });
+    try {
+      await prepared.promise;
+      const [original] = await read();
+      assert(original);
+      const focused = f.focus(f.next);
+      f.pending[0]!.acknowledge(f.next.threadId, 2);
+      await focused;
+      const directory = f.bootstrap.directory;
+      f.publishMux(f.socket(), f.connectionId, {
+        ...directory,
+        revision: 3,
+        roots: [f.next],
+        workspace: {
+          ...directory.workspace,
+          sessions: directory.workspace.sessions.filter(
+            ({ id }) => id !== f.first.threadId,
+          ),
+        },
+      });
+      expect(f.directoryRoots()).toEqual([f.next]);
+      expect(await read()).toEqual([original]);
+    } finally {
+      heldDraftCommit = undefined;
+      f.cancel();
+      await f.draftCleanup();
+      db.close();
+    }
+  });
+
+  it('drops the unused reservation and retry when the directory withdraws write access', async () => {
+    stubDraftViewLocks();
+    const f = fixture();
+    const db = await openAccountIntentDatabase();
+    const { workspaceId, employeeInstanceId, personId, organizationId } =
+      f.first;
+    const directory = f.bootstrap.directory;
+    directory.workspace.writable = true;
+    const key =
+      'allrice:account-new:' +
+      JSON.stringify([
+        f.workbench.loginSessionId,
+        personId,
+        organizationId,
+        workspaceId,
+        employeeInstanceId,
+        'draft-first-prompt',
+      ]);
+    const project = (revision: number, writable: boolean) =>
+      f.publishMux(f.socket(), f.connectionId, {
+        ...directory,
+        revision,
+        workspace: { ...directory.workspace, writable },
+      });
+    const read = () =>
+      new Promise<unknown>((resolve) => {
+        const request = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get(key);
+        request.onsuccess = () => resolve(request.result);
+      });
+    const open = (signal: AbortSignal) =>
+      f.workbench.openThread(
+        { workspaceId, employeeInstanceId },
+        { create: true, draft: true, signal, onDraftViewLease() {} },
+      );
+    const first = new AbortController();
+    const next = new AbortController();
+    try {
+      project(2, true);
+      await vi.waitFor(async () =>
+        expect(await read()).toEqual([
+          expect.objectContaining({ preclaimed: true }),
+        ]),
+      );
+      const failed = expect(open(first.signal)).rejects.toThrow(
+        'Session unavailable',
+      );
+      await vi.waitFor(() => expect(f.pending).toHaveLength(1));
+      const lostId = f.pending[0]!.operationId;
+      assert(lostId);
+      f.pending[0]!.loseReceipt();
+      await vi.waitFor(() => expect(f.pending).toHaveLength(2));
+      f.pending[1]!.loseReceipt();
+      await failed;
+      first.abort();
+      await new Promise<void>((resolve) => {
+        const tx = db.transaction(accountIntentStore, 'readwrite');
+        tx.objectStore(accountIntentStore).delete(key);
+        tx.oncomplete = () => resolve();
+      });
+      const focused = f.focus(f.next);
+      f.pending[2]!.acknowledge(f.next.threadId, 3);
+      await focused;
+      await vi.waitFor(async () =>
+        expect(await read()).toEqual([
+          expect.objectContaining({ preclaimed: true }),
+        ]),
+      );
+      project(4, false);
+      expect(f.workbench.getDirectory()?.workspace.writable).toBe(false);
+      await vi.waitFor(async () => expect(await read()).toBeUndefined());
+      project(5, true);
+      const reopened = open(next.signal);
+      void reopened.catch(() => {});
+      await vi.waitFor(() => expect(f.pending).toHaveLength(4));
+      const operationId = f.pending[3]!.operationId;
+      assert(operationId && operationId !== lostId);
+      f.pending[3]!.acknowledge(operationId, 6, [
+        f.first,
+        f.next,
+        {
+          ...f.next,
+          threadId: operationId,
+          nativeSessionId: 'native-after-write-access',
+        },
+      ]);
+      await expect(reopened).resolves.toBe(operationId);
+    } finally {
+      first.abort();
+      next.abort();
+      f.cancel();
+      await f.draftCleanup();
+      db.close();
+    }
+  });
+
+  it('waits for the unused reservation to be deleted before closing a denied document', async () => {
+    stubDraftViewLocks();
+    const prepared = deferred<void>();
+    heldDraftCommit = () => {
+      heldDraftCommit = undefined;
+      prepared.resolve();
+      return Promise.resolve();
+    };
+    const f = fixture();
+    const releasing = deferred<void>();
+    const release = deferred<void>();
+    const db = await openAccountIntentDatabase();
+    const { workspaceId, employeeInstanceId, personId, organizationId } =
+      f.first;
+    const key =
+      'allrice:account-new:' +
+      JSON.stringify([
+        f.workbench.loginSessionId,
+        personId,
+        organizationId,
+        workspaceId,
+        employeeInstanceId,
+        'draft-first-prompt',
+      ]);
+    const readLedger = () =>
+      new Promise<unknown>((resolve) => {
+        const request = db
+          .transaction(accountIntentStore)
+          .objectStore(accountIntentStore)
+          .get(key);
+        request.onsuccess = () => resolve(request.result);
+      });
+    try {
+      await prepared.promise;
+      expect(await readLedger()).toEqual([
+        expect.objectContaining({ preclaimed: true }),
+      ]);
+      heldDraftCommit = () => {
+        heldDraftCommit = undefined;
+        releasing.resolve();
+        return release.promise;
+      };
+      f.socket().dispatchEvent(
+        new MessageEvent('message', {
+          data: accountFramePrefix + JSON.stringify({ type: 'revoked' }),
+        }),
+      );
+      expect(f.workbench.signal.reason).toBe('denied');
+      const closed = vi.fn();
+      const cleaned = vi.fn();
+      const closing = f.close().then(closed);
+      const cleanup = f.draftCleanup().then(cleaned);
+      await releasing.promise;
+      expect(closed).not.toHaveBeenCalled();
+      expect(cleaned).not.toHaveBeenCalled();
+      release.resolve();
+      await Promise.all([closing, cleanup]);
+      expect(closed).toHaveBeenCalledOnce();
+      expect(cleaned).toHaveBeenCalledExactlyOnceWith(true);
+      expect(await readLedger()).toBeUndefined();
+    } finally {
+      release.resolve();
+      heldDraftCommit = undefined;
+      f.cancel();
+      db.close();
+    }
+  });
+
   it.each([
     {
       outcome: 'exact readback still awaits the first prompt',
@@ -1947,6 +2732,14 @@ describe('account workbench browser focus', () => {
       awaitingFirstPrompt: true,
       duringLease: false,
       fresh: 'retry',
+    },
+    {
+      outcome:
+        'Forward restores the draft before a pending Back releases its view',
+      readback: false,
+      awaitingFirstPrompt: true,
+      duringLease: false,
+      fresh: 'return',
     },
     {
       outcome: 'the view releases its lease while publication is pending',
@@ -1996,7 +2789,9 @@ describe('account workbench browser focus', () => {
       let confirmed: AccountBootstrap['directory'] | undefined;
       const writing = deferred<void>();
       const releaseWrite = deferred<void>();
+      const leaving = deferred<void>();
       const ownView = new AbortController();
+      const returnedView = new AbortController();
       let confirmPublication: (() => Promise<boolean>) | undefined;
       const onDraftViewLease: NonNullable<
         Parameters<typeof f.workbench.openThread>[1]['onDraftViewLease']
@@ -2009,6 +2804,21 @@ describe('account workbench browser focus', () => {
         const request = JSON.parse(String(init.body));
         select(request);
         if (!request.operationId) {
+          if (
+            fresh === 'return' &&
+            request.selection.threadId === f.first.threadId
+          ) {
+            return new Promise<Response>((_, reject) => {
+              leaving.resolve();
+              init.signal?.addEventListener(
+                'abort',
+                () => reject(init.signal?.reason),
+                {
+                  once: true,
+                },
+              );
+            });
+          }
           assert(confirmed);
           if (unavailable)
             return Promise.resolve(
@@ -2072,7 +2882,7 @@ describe('account workbench browser focus', () => {
             heldDraftCommit = undefined;
             writing.resolve();
             await releaseWrite.promise;
-            if (fresh === 'retry') abort();
+            if (fresh === 'retry' || fresh === 'return') abort();
           };
         } else {
           f.publishMux(socket, f.connectionId, {
@@ -2198,18 +3008,56 @@ describe('account workbench browser focus', () => {
             });
           }
           releaseWrite.resolve();
-          if (fresh === 'retry') {
+          if (fresh === 'return') {
+            await expect(first).resolves.toBe(false);
+            const departure = f.workbench.openThread(f.first, {
+              create: false,
+              signal: ownView.signal,
+            });
+            void departure.catch(() => {});
+            await leaving.promise;
+            const restoration = new AbortController();
+            let acknowledge: (() => Promise<boolean>) | undefined;
+            const reused = vi.fn<typeof onDraftViewLease>((root, adopt) => {
+              const view = AbortSignal.any([returnedView.signal, root.signal]);
+              acknowledge = adopt(view, () => !view.aborted);
+            });
+            await expect(
+              f.workbench.openThread(target, {
+                create: true,
+                restoreOnly: true,
+                draft: true,
+                signal: restoration.signal,
+                onDraftViewLease: reused,
+              }),
+            ).resolves.toBe(threadId);
+            await expect(departure).rejects.toMatchObject({
+              name: 'AbortError',
+            });
+            expect(reused).toHaveBeenCalledWith(
+              expect.objectContaining({
+                target: expect.objectContaining({ threadId }),
+              }),
+              expect.any(Function),
+              'restored',
+            );
+            restoration.abort();
+            ownView.abort();
+            await expect(confirmPublication()).resolves.toBe(false);
+            assert(acknowledge);
+            await expect(acknowledge()).resolves.toBe(true);
+          } else if (fresh === 'retry') {
             await expect(first).resolves.toBe(false);
             await expect(confirmPublication()).resolves.toBe(true);
             await expect(confirmPublication()).resolves.toBe(true);
           } else {
-            await first;
+            await expect(first).resolves.toBe(false);
             await expect(confirmPublication()).resolves.toBe(false);
             await expect(directPrompt()).resolves.toMatchObject({
               status: 409,
             });
           }
-          expect(select).toHaveBeenCalledTimes(1);
+          expect(select).toHaveBeenCalledTimes(fresh === 'return' ? 3 : 1);
           const scope = JSON.stringify([
             f.workbench.loginSessionId,
             f.next.personId,
@@ -2231,13 +3079,17 @@ describe('account workbench browser focus', () => {
             expect.objectContaining({
               id: threadId,
               published: true,
-              viewOwners: fresh === 'retry' ? [expect.any(Object)] : [],
+              viewOwners:
+                fresh === 'retry' || fresh === 'return'
+                  ? [expect.any(Object)]
+                  : [],
             }),
           ]);
         }
       } finally {
         releaseWrite.resolve();
         ownView.abort();
+        returnedView.abort();
         navigation.abort();
         f.cancel();
       }
@@ -4527,8 +5379,39 @@ it('clears only the confirmed login in shared IndexedDB', async () => {
       ],
       () => true,
     );
-    await clearLoginDraftHandoffs(second.loginSessionId);
     const signal = new AbortController().signal;
+    const blankIntents = createAccountBlankIntents(false, signal);
+    const scope = ({ loginSessionId }: typeof pointer) =>
+      JSON.stringify([
+        loginSessionId,
+        pointer.personId,
+        pointer.organizationId,
+        pointer.workspaceId,
+        pointer.employeeInstanceId,
+        'draft-first-prompt',
+      ]);
+    const keep = await blankIntents.claim(
+      scope(pointer),
+      pointer.threadId,
+      false,
+      signal,
+      () => true,
+    );
+    const clear = await blankIntents.claim(
+      scope(second),
+      second.threadId,
+      false,
+      signal,
+      () => true,
+    );
+    assert(keep && keep !== 'checking' && clear && clear !== 'checking');
+    await clearLoginDraftHandoffs(second.loginSessionId);
+    expect(
+      await blankIntents.readIntent(scope(second), clear, signal),
+    ).toBeUndefined();
+    expect(
+      await blankIntents.readIntent(scope(pointer), keep, signal),
+    ).toMatchObject({ id: keep });
     expect(await consumeAccountDraftHandoff(second, signal)).toBeUndefined();
     useTab(firstTab);
     const retained = await consumeAccountDraftHandoff(pointer, signal);
@@ -9361,24 +10244,7 @@ it('claims a confirmed empty root across anchors only after the other view relea
 });
 
 it('reclaims only the original unpublished draft after the owning document closes', async () => {
-  const held = new Set<string>();
-  vi.stubGlobal('navigator', {
-    locks: {
-      async request(
-        key: string,
-        _options: unknown,
-        use: (lock: { name: string } | null) => Promise<void> | void,
-      ) {
-        if (held.has(key)) return use(null);
-        held.add(key);
-        try {
-          await use({ name: key });
-        } finally {
-          held.delete(key);
-        }
-      },
-    },
-  });
+  const held = stubDraftViewLocks();
   const author = new AbortController();
   const recovering = new AbortController();
   const scope = crypto.randomUUID();
@@ -9399,6 +10265,7 @@ it('reclaims only the original unpublished draft after the owning document close
       { employeeVersionId },
     );
     assert(id && id !== 'checking');
+    const onRestoreBusy = vi.fn();
     const recover = (preferred: string) =>
       restored.claim(
         scope,
@@ -9408,13 +10275,16 @@ it('reclaims only the original unpublished draft after the owning document close
         () => true,
         undefined,
         renewedLease,
-        { employeeVersionId, restoreOnly: true, preferred },
+        { employeeVersionId, restoreOnly: true, preferred, onRestoreBusy },
       );
     expect(await recover(id)).toBeUndefined();
+    expect(onRestoreBusy).toHaveBeenCalledOnce();
+    onRestoreBusy.mockClear();
     author.abort();
     await vi.waitFor(() => expect(held.size).toBe(1));
     expect(await recover(crypto.randomUUID())).toBeUndefined();
     expect(await recover(id)).toBe(id);
+    expect(onRestoreBusy).not.toHaveBeenCalled();
     const saved = await restored.readIntent(scope, id, recovering.signal);
     expect(saved?.published).toBeUndefined();
     expect(saved?.viewOwners).toEqual([
@@ -9426,6 +10296,9 @@ it('reclaims only the original unpublished draft after the owning document close
     await expect(
       restored.confirmPublication(scope, id, renewedLease, recovering.signal),
     ).resolves.toBe(true);
+    await restored.change(scope, id, 'retire-unavailable', recovering.signal);
+    expect(await recover(id)).toBeUndefined();
+    expect(onRestoreBusy).not.toHaveBeenCalled();
   } finally {
     author.abort();
     recovering.abort();

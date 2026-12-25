@@ -507,6 +507,17 @@ integration('P03-a shared operation ledger — real isolated PostgreSQL', () => 
     });
     const cancel = (id: string) =>
       ledger().cancelDEntryOperation(f.scope, id, randomUUID());
+    await expect(
+      ledger().cancelDEntryOperation(
+        f.scope,
+        activeId,
+        randomUUID(),
+        undefined,
+        {
+          onlyUnleased: true,
+        },
+      ),
+    ).resolves.toMatchObject({ status: 'dispatched' });
     expect((await cancel(activeId)).status).toBe('cancel_requested');
     expect((await cancel(plannedId)).status).toBe('canceled');
     await expect(cancel(siblingId)).rejects.toThrow('scope_mismatch');

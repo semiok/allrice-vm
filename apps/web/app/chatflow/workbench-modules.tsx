@@ -125,6 +125,7 @@ export function WorkbenchEntries(props: {
   onToggle: () => void;
   entryRef?: Ref<HTMLButtonElement>;
   showToggle?: boolean;
+  additionalEntry?: { label: string; icon: ReactNode; open(): void };
 }) {
   const prefetchTimer = useRef<number | undefined>(undefined);
   const cancelPrefetch = useCallback(() => {
@@ -180,6 +181,20 @@ export function WorkbenchEntries(props: {
           </Tooltip>
         );
       })}
+      {props.additionalEntry && (
+        <Tooltip label={props.additionalEntry.label} side="bottom" portal>
+          <Button
+            type="button"
+            size="sm"
+            variant="ghost"
+            className={css.entry}
+            aria-label={props.additionalEntry.label}
+            onClick={props.additionalEntry.open}
+          >
+            {props.additionalEntry.icon}
+          </Button>
+        </Tooltip>
+      )}
       {props.schedule && (
         <Button
           size="sm"

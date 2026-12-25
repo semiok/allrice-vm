@@ -250,6 +250,15 @@ describe('authority subscription lifecycle (driver double; not PG commit proof)'
     const follow = vi.fn();
     const skills = vi.fn();
     const sibling = vi.fn();
+    const otherWorkspaceSkills = vi.fn();
+    const viewer = vi.fn();
+    const browserRun = vi.fn();
+    const otherWorkspaceIdentity = {
+      ...identity,
+      workspaceId: randomUUID(),
+      employeeInstanceId: randomUUID(),
+      threadId: randomUUID(),
+    };
     const notify = (fields: object) =>
       state.clients[0]!.emit('notification', {
         channel: dEntryAuthorityChannel,
@@ -285,14 +294,62 @@ describe('authority subscription lifecycle (driver double; not PG commit proof)'
         sibling,
         vi.fn(),
       );
+      await subscribeDEntrySkillChanges(
+        otherWorkspaceIdentity,
+        context.sessionId!,
+        signal,
+        otherWorkspaceSkills,
+        vi.fn(),
+      );
+      await subscribeDEntryScopedChanges(
+        otherWorkspaceIdentity,
+        context.sessionId!,
+        signal,
+        browserRun,
+        vi.fn(),
+        otherWorkspaceIdentity.threadId,
+        true,
+        false,
+        undefined,
+        undefined,
+        { grantId: randomUUID(), targetId: randomUUID() },
+      );
+      await subscribeDEntryScopedChanges(
+        otherWorkspaceIdentity,
+        context.sessionId!,
+        signal,
+        viewer,
+        vi.fn(),
+        otherWorkspaceIdentity.threadId,
+        true,
+        false,
+        signal,
+        undefined,
+        {
+          browserId: randomUUID(),
+          grantId: randomUUID(),
+          targetId: randomUUID(),
+          ignoreOfficialSkillGrants: true,
+        },
+      );
       notify({ personId: randomUUID() });
       expect(skills).not.toHaveBeenCalled();
       notify({});
       expect(skills).toHaveBeenCalledTimes(1);
       expect(sibling).not.toHaveBeenCalled();
-      notify({ id: null, workspaceId: null });
+      expect(otherWorkspaceSkills).not.toHaveBeenCalled();
+      notify({ id: null, workspaceId: null, officialSkillGrantOnly: true });
       expect(skills).toHaveBeenCalledTimes(2);
       expect(sibling).toHaveBeenCalledTimes(1);
+      expect(otherWorkspaceSkills).toHaveBeenCalledTimes(1);
+      expect(browserRun).toHaveBeenCalledOnce();
+      expect(viewer).not.toHaveBeenCalled();
+      notify({ id: null, workspaceId: null });
+      expect(skills).toHaveBeenCalledTimes(3);
+      expect(sibling).toHaveBeenCalledTimes(2);
+      expect(otherWorkspaceSkills).toHaveBeenCalledTimes(2);
+      expect(browserRun).toHaveBeenCalledTimes(2);
+      expect(viewer).toHaveBeenCalledOnce();
       expect(follow).not.toHaveBeenCalled();
     } finally {
       await closeDEntryAuthorityFeeds();

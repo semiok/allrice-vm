@@ -45,6 +45,7 @@ const changeSchema = z.object({
   personId: z.string().nullable(),
   scopeKind: z.enum(['instance', 'assignment', 'member']).nullish(),
   subjectId: z.string().nullish(),
+  officialSkillGrantOnly: z.boolean().optional(),
 });
 export type DEntryAuthorityChange = z.infer<typeof changeSchema>;
 type Change = DEntryAuthorityChange;
@@ -439,6 +440,13 @@ export async function subscribeDEntryScopedChanges(
   accountTeam = false,
   setup?: AbortSignal,
   semanticVm = setup !== undefined,
+  browser?: {
+    browserId?: string;
+    grantId: string;
+    targetId: string;
+    ignoreOfficialSkillGrants?: true;
+    checkVm?: () => void;
+  },
 ) {
   const row = semanticVm
     ? await withQueuedDatabaseRead(setup ?? signal, () =>
@@ -459,11 +467,27 @@ export async function subscribeDEntryScopedChanges(
           if (
             (!semanticVm || !row.scoped_vm) &&
             change.personId === identity.personId
-          )
-            changed(change);
+          ) {
+            if (browser?.checkVm) browser.checkVm();
+            else changed(change);
+          }
           return;
         }
         if (change.schema !== row.schema) return;
+        if (
+          change.table === 'allrice_browser_workspaces' ||
+          change.table === 'allrice_browser_control_grants' ||
+          change.table === 'allrice_execution_targets'
+        ) {
+          const selected =
+            change.table === 'allrice_browser_workspaces'
+              ? browser?.browserId
+              : change.table === 'allrice_browser_control_grants'
+                ? browser?.grantId
+                : browser?.targetId;
+          if (selected && change.id === selected) changed(change);
+          return;
+        }
         if (change.table === 'allrice_d_entry_a2_revocation_freezes') {
           if (matchesDEntryA2AuthorityHint(change, identity, accountTeam))
             changed(change);
@@ -487,6 +511,10 @@ export async function subscribeDEntryScopedChanges(
         )
           return;
         if (change.personId && change.personId !== identity.personId) return;
+        if (change.table === 'person_virtual_machines' && browser?.checkVm) {
+          browser.checkVm();
+          return;
+        }
         if (change.table === dEntryTeamTaskPluginChange) {
           if (accountTeam) changed(change);
           return;
@@ -499,6 +527,8 @@ export async function subscribeDEntryScopedChanges(
           if (
             change.table === dEntryOfficialSkillChange &&
             (!includeOfficialSkillChanges ||
+              (browser?.ignoreOfficialSkillGrants &&
+                change.officialSkillGrantOnly) ||
               (change.id && change.id !== identity.employeeInstanceId))
           )
             return;
