@@ -82,6 +82,7 @@ import {
   recordDEntryBusinessRunOrigin,
   readDEntryEmployeeSessionOrigin,
   readArtifactBrowserVerification,
+  lockDEntrySidebarFrameScopes,
   lockDEntrySidebarBrowserView,
   lockDEntrySidebarFrameTargets,
   readDEntrySidebarBrowserStatus,
@@ -3540,49 +3541,58 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               targetId: authorized!.watch.targetId,
               loginSessionId: f.context.sessionId!,
             };
-            await expect(
-              db.begin(async (tx) => {
-                // Join the heartbeat released by the rename before checking
-                // the uncontended publication path in this transaction.
-                await tx`set local lock_timeout='2s'`;
-                const [operation] = await tx`
-                  select o.id from allrice_runtime_operations o
-                  join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
-                  where w.id=${paused.id} for share of o`;
-                expect(operation?.id).toBeTruthy();
-                const view = await lockDEntrySidebarBrowserView(
-                  pausedIdentity,
-                  f.context.sessionId!,
-                  authorized!.view,
-                  pausedTarget,
-                  tx,
-                );
-                expect(view).toBeUndefined();
-                return lockDEntrySidebarFrameTargets(
-                  tx,
-                  [frameTarget, frameTarget],
-                  activeLogins,
-                );
-              }),
-            ).resolves.toEqual({
-              allowed: new Set([0, 1]),
-              pending: new Set(),
+            const proveFrames = async (
+              tx: Parameters<typeof lockDEntrySidebarFrameScopes>[0],
+              targets = [frameTarget],
+            ) =>
+              lockDEntrySidebarFrameTargets(
+                tx,
+                targets,
+                activeLogins,
+                await lockDEntrySidebarFrameScopes(tx, targets),
+              );
+            // Join the heartbeat released by the rename, then drop its lock
+            // before either publication probe acquires any authority rows.
+            await db.begin(async (tx) => {
+              await tx`set local lock_timeout='2s'`;
+              const [operation] = await tx`
+                select o.id from allrice_runtime_operations o
+                join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
+                where w.id=${paused.id} for share of o`;
+              expect(operation?.id).toBeTruthy();
             });
+            await expect(
+              withRetryableTransaction(
+                db,
+                (tx) =>
+                  lockDEntrySidebarBrowserView(
+                    pausedIdentity,
+                    f.context.sessionId!,
+                    authorized!.view,
+                    pausedTarget,
+                    tx,
+                  ),
+                { site: 'sidebar-browser-view-fixture' },
+              ),
+            ).resolves.toBeUndefined();
+            await expect
+              .poll(() =>
+                db.begin((tx) => proveFrames(tx, [frameTarget, frameTarget])),
+              )
+              .toEqual({
+                allowed: new Set([0, 1]),
+                pending: new Set(),
+              });
             await db.begin(async (renewal) => {
               const [held] = await renewal`
                 select o.id from allrice_runtime_operations o
                 join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
                 where w.id=${paused.id} for update of o`;
               expect(held?.id).toBeTruthy();
-              await expect(
-                db.begin((tx) =>
-                  lockDEntrySidebarFrameTargets(
-                    tx,
-                    [frameTarget],
-                    activeLogins,
-                  ),
-                ),
-              ).resolves.toEqual({ allowed: new Set(), pending: new Set([0]) });
+              await expect(db.begin((tx) => proveFrames(tx))).resolves.toEqual({
+                allowed: new Set(),
+                pending: new Set([0]),
+              });
             });
             const rollback = Error('read-only authority fixture rollback');
             await expect(
@@ -3598,13 +3608,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     tx,
                   ),
                 ).rejects.toMatchObject({ code: 'not_found' });
-                await expect(
-                  lockDEntrySidebarFrameTargets(
-                    tx,
-                    [frameTarget],
-                    activeLogins,
-                  ),
-                ).resolves.toEqual({ allowed: new Set(), pending: new Set() });
+                await expect(proveFrames(tx)).resolves.toEqual({
+                  allowed: new Set(),
+                  pending: new Set(),
+                });
                 throw rollback;
               }),
             ).rejects.toBe(rollback);
@@ -3624,6 +3631,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   { tx, deferDenialAudit: () => {} },
                 );
                 expect(updatedIdentity.employeeVersionId).toBe(nextVersion);
+                await expect(
+                  proveFrames(tx, [
+                    frameTarget,
+                    { ...frameTarget, employeeVersionId: nextVersion },
+                  ]),
+                ).resolves.toEqual({ allowed: new Set(), pending: new Set() });
                 for (const identity of [pausedIdentity, updatedIdentity]) {
                   await expect(
                     readDEntrySidebarBrowser(
@@ -3644,6 +3657,23 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 throw rollback;
               }),
             ).rejects.toBe(rollback);
+            for (const [table, id] of [
+              ['allrice_organizations', pausedIdentity.organizationId],
+              ['allrice_workspaces', pausedIdentity.workspaceId],
+              ['allrice_employee_instances', pausedIdentity.employeeInstanceId],
+              ['allrice_chat_sessions', pausedIdentity.threadId],
+            ] as const) {
+              await expect(
+                db.begin(async (tx) => {
+                  await tx`update ${tx(table)} set archived_at=clock_timestamp() where id=${id}`;
+                  await expect(proveFrames(tx)).resolves.toEqual({
+                    allowed: new Set(),
+                    pending: new Set(),
+                  });
+                  throw rollback;
+                }),
+              ).rejects.toBe(rollback);
+            }
             await expect(
               db.begin(async (tx) => {
                 // The caller already resolved its identity before the login changed.

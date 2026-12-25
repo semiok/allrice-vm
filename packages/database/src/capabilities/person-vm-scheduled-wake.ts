@@ -591,6 +591,19 @@ function wakePlanMatchesReceipt(sql: ISql) {
       (p.instance_id=vm.instance_id and p.lease_epoch=vm.lease_epoch))`;
 }
 
+function stoppedWakeCanTransfer(sql: ISql) {
+  return sql`coalesce(vm.phase in ('stopped','cold') and vm.disk_retained
+    and vm.egress_receipt is null and vm.lease_owner is null
+    and receipt.result='succeeded',false)`;
+}
+
+function expiredFrozenWakeCanReturnToWaiting(sql: ISql) {
+  return sql`(p.state='claimed' and p.claim_until<=clock_timestamp()
+    and p.revoked_at is null
+    and coalesce(p.reason='ACCOUNT_DISABLED' or u.status='disabled',false)
+    and ${stoppedWakeCanTransfer(sql)} and ${wakePlanMatchesReceipt(sql)})`;
+}
+
 function wakeBinding(sql: ISql, binding: PersonVmBinding) {
   return sql`(select ${binding.personId}::uuid as person_id,
     ${binding.organizationId}::uuid as organization_id, ${binding.vmId}::uuid as vm_id,
@@ -883,8 +896,8 @@ export function createPostgresPersonVmScheduledWakeStore(
   lane?: WakeLane,
 ) {
   return {
-    /** Transfer only a stopped VM's durable plan and receipts. A claim or a
-     * joined stop awaiting publication still belongs to the old scheduler. */
+    /** An expired frozen claim with proof of the stopped disk has the same
+     * handoff as its waiting plan. An unresolved start still blocks release. */
     async readUpgradeHandoff(signal: AbortSignal, minimumLeadMs?: number) {
       return withBoundedPersonVmWakeAuthorityRead(
         sql,
@@ -908,21 +921,23 @@ export function createPostgresPersonVmScheduledWakeStore(
             }[]
           >`
           select p.vm_id,p.instance_id,p.lease_epoch,p.plan_id,p.receipt_ids,
-            p.target_at,p.wake_at,p.retry_at,p.attempts,
+            p.target_at,p.wake_at,p.retry_at,
+            case when frozen.parked then greatest(p.attempts-1,0) else p.attempts end as attempts,
             vm.instance_id stopped_instance_id,vm.lease_epoch stopped_lease_epoch,
             (p.state='waiting' or (p.state='blocked' and p.reason='STALE_PLAN'
-              and ${matchesWakeLane(tx, 'account')}))
-              and vm.phase in ('stopped','cold')
-              and vm.egress_receipt is null and vm.lease_owner is null
-              and receipt.result='succeeded' as transferable,
+              and ${matchesWakeLane(tx, 'account')}) or frozen.parked)
+              and ${stoppedWakeCanTransfer(tx)} as transferable,
             (${minimumLeadMs ?? null}::bigint is null or
+              u.status='disabled' or
               p.target_at > clock_timestamp() + ${minimumLeadMs ?? 0}::bigint * interval '1 millisecond')
               and ${matchesWakeLane(tx, lane)} as eligible
           from person_vm_scheduled_wakes p
+          left join allrice_users u on u.id=p.person_id
           left join person_virtual_machines vm on vm.person_id=p.person_id
             and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
             and vm.disk_retained
           left join lateral (${wakeReceipt(tx, true)}) receipt on ${wakePlanMatchesReceipt(tx)}
+          cross join lateral (select ${expiredFrozenWakeCanReturnToWaiting(tx)} as parked) frozen
           left join lateral (
             select a.result from person_vm_audit a
             where a.person_id=p.person_id and a.organization_id=p.organization_id
@@ -980,17 +995,25 @@ export function createPostgresPersonVmScheduledWakeStore(
         select min(at) as earliest from (
         select greatest(p.wake_at,p.retry_at) as at
         from person_virtual_machines vm
+        left join allrice_users u on u.id=vm.person_id
         cross join lateral (${wakeReceipt(tx, true)}) receipt
         join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
         where vm.disk_retained and p.revoked_at is null
           and p.wake_at is not null and p.state='waiting'
           and receipt.result='succeeded'
+          and (u.status is distinct from 'disabled' or not ${stoppedWakeCanTransfer(tx)})
           and ((vm.phase in ('stopped','cold') and vm.egress_receipt is null)
             or (vm.phase in ('running','failed') and receipt.action='stop.idle-dispatch'))
         union all
         -- An in-flight claim can already be starting the next epoch.
-        select greatest(wake_at,claim_until) as at
-          from person_vm_scheduled_wakes where state='claimed'
+        select greatest(p.wake_at,p.claim_until) as at
+        from person_vm_scheduled_wakes p
+        left join allrice_users u on u.id=p.person_id
+        left join person_virtual_machines vm on vm.person_id=p.person_id
+          and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
+        left join lateral (${wakeReceipt(tx)}) receipt on ${wakePlanMatchesReceipt(tx)}
+        where p.state='claimed'
+          and (u.status is distinct from 'disabled' or not ${expiredFrozenWakeCanReturnToWaiting(tx)})
         ) committed`;
           scan = pending;
           const [row] = await pending;
@@ -1082,7 +1105,9 @@ export function createPostgresPersonVmScheduledWakeStore(
         >`update person_vm_scheduled_wakes as w
           set state='claimed',claim_id=${claimId},
             claim_until=now()+${leaseMs}::double precision * interval '1 millisecond',
-            retry_at=null,attempts=w.attempts+1,reason=null,updated_at=now()
+            retry_at=null,attempts=case when w.state='claimed' and w.reason='ACCOUNT_DISABLED'
+              then greatest(w.attempts,1) else w.attempts+1 end,
+            reason=null,updated_at=now()
           from (
             select eligible.plan_id, eligible.instance_id, eligible.lease_epoch
             from (
@@ -1119,31 +1144,36 @@ export function createPostgresPersonVmScheduledWakeStore(
       });
     },
 
-    /** Retire expired claims that cannot be retried. A missing stopped
-     * generation leaves the prior start unconfirmed. */
+    /** Recover a frozen claim only while its stopped source is proven.
+     * A missing stopped generation leaves the prior start unconfirmed. */
     recordExpiredUnrecoverableClaim(): Promise<boolean> {
       return sql.begin(async (tx) => {
         const [row] = await tx<
           (PlanRow & { expired_claim: string; reason: string })[]
         >`
           update person_vm_scheduled_wakes as w
-          set state=case when expired.denied then 'blocked' else 'unknown' end,
+          set state=case when expired.parked then 'waiting'
+              when expired.denied then 'blocked' else 'unknown' end,
             claim_id=null,claim_until=null,
-            reason=case when expired.denied then 'STALE_PLAN' else 'START_UNCONFIRMED' end,
+            attempts=case when expired.parked then greatest(w.attempts-1,0) else w.attempts end,
+            reason=case when expired.parked then 'ACCOUNT_DISABLED'
+              when expired.denied then 'STALE_PLAN' else 'START_UNCONFIRMED' end,
             updated_at=now()
           from (
-            select p.plan_id,p.claim_id,p.revoked_at is not null and source.stopped as denied
+            select p.plan_id,p.claim_id,source.parked,p.revoked_at is not null and source.stopped as denied
             from person_vm_scheduled_wakes p
+            left join allrice_users u on u.id=p.person_id
             left join person_virtual_machines vm on vm.person_id=p.person_id
             left join lateral (${wakeReceipt(tx)}) receipt on true
             cross join lateral (
               select coalesce(${wakePlanMatchesReceipt(tx)}
                 and receipt.result='succeeded'
                 and vm.phase in ('stopped','cold') and vm.disk_retained
-                and vm.egress_receipt is null, false) as stopped
+                and vm.egress_receipt is null, false) as stopped,
+                ${expiredFrozenWakeCanReturnToWaiting(tx)} as parked
             ) as source
             where p.state='claimed' and p.claim_until<=now()
-              and (p.revoked_at is not null or not source.stopped)
+              and (p.revoked_at is not null or not source.stopped or source.parked)
               and (vm.lease_owner is null or (
                 vm.organization_id=p.organization_id and vm.vm_id=p.vm_id
                 and vm.lease_epoch>p.lease_epoch

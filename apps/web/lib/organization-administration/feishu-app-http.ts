@@ -5,6 +5,8 @@ import {
 import { DataAccessError, IdentityError } from '@allrice/database';
 import {
   deferMcpServicesHttpReply,
+  feishuMcpDeploymentEnabled,
+  mcpServicesDeploymentConfiguration,
   OrganizationFeishuAdministrationError,
   publishOrganizationFeishuApp,
   readOrganizationFeishuApp,
@@ -85,6 +87,8 @@ export async function organizationFeishuAppHttp(
         expected !== context.sessionId)
     )
       throw new DataAccessError('authentication_required');
+    if (!feishuMcpDeploymentEnabled())
+      throw new DataAccessError('authorization_denied');
     const replyHeaders = {
       ...headers,
       [accountEntrySessionHeader]: context.sessionId,
@@ -128,7 +132,8 @@ export async function organizationFeishuAppHttp(
       organizationId,
       input,
       {
-        credentialsKey: process.env.ALLRICE_MCP_CREDENTIALS_KEY,
+        credentialsKey:
+          mcpServicesDeploymentConfiguration().feishu.credentialsKey,
         verifyCredentials: (credentials) =>
           verifyCredentials(credentials, request.signal, fetchProvider),
         signal: request.signal,

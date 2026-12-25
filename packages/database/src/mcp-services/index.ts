@@ -14,6 +14,7 @@ export {
 } from './common.ts';
 export {
   configuredMcpServiceApps,
+  feishuMcpDeploymentEnabled,
   mcpServicesDeploymentConfiguration,
 } from './deployment.ts';
 export {

@@ -40,6 +40,7 @@ import { companyAssetsHttp } from '../../lib/organization-administration/company
 import { tenantValidationHttp } from '../../lib/tenant-administration/validation-http';
 import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
 import { organizationFeishuAppHttp } from '../../lib/organization-administration/feishu-app-http';
+import { feishuMcpDeploymentEnabled } from '@allrice/database/mcp-services';
 import { organizationAdministrationHttp } from '../../lib/organization-administration/http';
 import { organizationAssignmentsHttp } from '../../lib/organization-administration/assignments-http';
 import { organizationAiDirectoryHttp } from '../../lib/organization-administration/ai-directory-http';
@@ -74,6 +75,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     server: Server,
     origin: string,
     adminToken: string;
+  let feishuCredentialChecks = 0;
   const failures: string[] = [];
   const fixtureReplies = new Map<
     string,
@@ -156,6 +158,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
               request,
               parts[5]!,
               async (_url, init) => {
+                feishuCredentialChecks++;
                 const { app_secret } = JSON.parse(String(init?.body));
                 if (app_secret === 'bad-fixture-secret')
                   return Response.json({ code: 10014 }, { status: 400 });
@@ -258,7 +261,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
         });
         res.end(
           asset ??
-            '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/organization-administration-page.css"></head><body style="margin:0;background:#101216"><div id="root"></div><script type="module" src="/organization-administration-page.js"></script></body></html>',
+            `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/organization-administration-page.css"></head><body style="margin:0;background:#101216"><div id="root" data-feishu-app-enabled="${feishuMcpDeploymentEnabled()}"></div><script type="module" src="/organization-administration-page.js"></script></body></html>`,
         );
       } catch (e) {
         failures.push(String(e));
@@ -293,6 +296,70 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     vi.unstubAllEnvs();
     if (fixture) await fixture.close();
   }, 30000);
+
+  it.each([
+    ['cloud MCP disabled', 'dev', '0', undefined],
+    ['Feishu absent from the installation', 'onprem', '1', 'cloudMcp,composio'],
+  ] as const)(
+    'hides and rejects company Feishu when %s',
+    async (_reason, profile, enabled, capabilities) => {
+      const admin = (await authenticateSession(adminToken))!;
+      const company = await createManagedOrganization(admin, {
+        name: '受限飞书公司 ' + profile,
+      });
+      const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+      const context = await browser.newContext();
+      await context.addCookies([
+        { name: 'fixture_session', value: adminToken, url: origin },
+      ]);
+      const environment = {
+        ALLRICE_DEPLOYMENT_PROFILE: profile,
+        ALLRICE_CLOUD_MCP_ENABLED: enabled,
+        ALLRICE_INSTALLATION_CAPABILITIES: capabilities,
+      };
+      const previous = Object.keys(environment).map(
+        (key) => [key, process.env[key]] as const,
+      );
+      const before = feishuCredentialChecks;
+      try {
+        for (const [key, value] of Object.entries(environment))
+          vi.stubEnv(key, value);
+        const page = await context.newPage();
+        await page.goto(origin);
+        await page.getByLabel('管理公司').selectOption(company.organizationId);
+        await page.getByRole('tab', { name: '应用与电脑' }).click();
+        expect(
+          await page.getByRole('region', { name: '企业飞书应用' }).count(),
+        ).toBe(0);
+        const read = await context.request.get(endpoint);
+        const write = await context.request.put(endpoint, {
+          headers: {
+            origin,
+            'x-allrice-expected-session-id': admin.sessionId!,
+          },
+          data: {
+            action: 'credentials',
+            expectedRevision: 0,
+            appId: 'cli_sealedfixture',
+            appSecret: 'synthetic-unavailable-secret',
+          },
+        });
+        for (const reply of [read, write]) {
+          expect(reply.status()).toBe(403);
+          expect(await reply.json()).toEqual({ code: 'AUTHORIZATION_DENIED' });
+        }
+        expect(feishuCredentialChecks).toBe(before);
+        expect(
+          await fixture.db`select revision from allrice_organization_oauth_apps
+        where organization_id=${company.organizationId} and provider='feishu'`,
+        ).toEqual([]);
+      } finally {
+        for (const [key, value] of previous) vi.stubEnv(key, value);
+        await context.close();
+      }
+    },
+    30_000,
+  );
 
   it.each([1440, 390])(
     'validates, enables, rotates and reloads company Feishu at %i px',

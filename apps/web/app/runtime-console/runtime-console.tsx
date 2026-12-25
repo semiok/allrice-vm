@@ -180,8 +180,13 @@ function tenantBridgeStatusLabel(tenant: TenantRuntimeItem) {
 
 export function RuntimeConsole({
   employeeHost,
+  feishuAppEnabled = false,
   materialsScienceEnabled = true,
-}: { employeeHost?: string; materialsScienceEnabled?: boolean } = {}) {
+}: {
+  employeeHost?: string;
+  feishuAppEnabled?: boolean;
+  materialsScienceEnabled?: boolean;
+} = {}) {
   const [organizationNavigation, setOrganizationNavigation] = useState({
     busy: false,
     dirty: false,
@@ -601,6 +606,7 @@ export function RuntimeConsole({
       ) : view === 'tenants' ? (
         <OrganizationAdministration
           employeeHost={employeeHost}
+          feishuAppEnabled={feishuAppEnabled}
           materialsScienceEnabled={materialsScienceEnabled}
           onNavigationStateChange={setOrganizationNavigation}
         />

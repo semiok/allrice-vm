@@ -5,6 +5,7 @@ import {
 import { cookies } from 'next/headers';
 import { redirect } from 'next/navigation';
 import { authenticatePlatformSession } from '@allrice/database';
+import { feishuMcpDeploymentEnabled } from '@allrice/database/mcp-services';
 import { sessionCookieName } from '../../lib/identity/session';
 import { employeePortalAuthority } from '../../lib/portal/config';
 import { deploymentPortal } from '../../server/portal-hosts.mjs';
@@ -22,6 +23,7 @@ export default async function RuntimeConsolePage() {
   return (
     <RuntimeConsole
       employeeHost={employeePortalAuthority()}
+      feishuAppEnabled={feishuMcpDeploymentEnabled()}
       materialsScienceEnabled={installationAllows('materialsScience')}
     />
   );

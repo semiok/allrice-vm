@@ -10,6 +10,7 @@ import { DataAccessError } from '../data-access-error.ts';
 import { withDEntryAccountReadPublication } from '../d-entry-account-host.ts';
 import { encryptionKey, seal, unseal } from '../mcp-credentials.ts';
 import { requireCurrentPlatformAdmin } from '../platform-authority.ts';
+import { feishuMcpDeploymentEnabled } from './deployment.ts';
 import {
   organizationFeishuSecretAAD,
   type OrganizationFeishuSettings,
@@ -26,6 +27,11 @@ export class OrganizationFeishuAdministrationError extends Error {
   ) {
     super(code);
   }
+}
+
+function requireFeishuInstallation() {
+  if (!feishuMcpDeploymentEnabled())
+    throw new DataAccessError('authorization_denied');
 }
 
 async function readApp(
@@ -49,6 +55,7 @@ export async function readOrganizationFeishuApp(
   signal: AbortSignal = AbortSignal.timeout(5_000),
 ) {
   signal.throwIfAborted();
+  requireFeishuInstallation();
   const sql = getDatabase();
   const organizationId = UuidSchema.parse(organizationIdInput);
   await requireCurrentPlatformAdmin(context, sql, false);
@@ -63,6 +70,7 @@ export async function publishOrganizationFeishuApp(
   signal: AbortSignal,
   send: (app: OrganizationFeishuApp) => void,
 ) {
+  requireFeishuInstallation();
   const sql = getDatabase();
   const organizationId = UuidSchema.parse(organizationIdInput);
   return withDEntryAccountReadPublication(
@@ -91,6 +99,7 @@ export async function updateOrganizationFeishuApp(
     signal: AbortSignal;
   },
 ): Promise<OrganizationFeishuApp> {
+  requireFeishuInstallation();
   const organizationId = UuidSchema.parse(organizationIdInput).toLowerCase();
   const value = OrganizationFeishuChangeSchema.parse(input);
   const database = getDatabase();

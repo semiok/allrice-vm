@@ -5,7 +5,9 @@ import { createRoot } from 'react-dom/client';
 import { OrganizationActivity } from '../app/runtime-console/organization-activity';
 import { OrganizationAdministration } from '../app/runtime-console/organization-administration';
 import adminStyles from '../components/admin/admin-ui.module.css';
-createRoot(document.getElementById('root')!).render(
+const root = document.getElementById('root')!;
+const feishuAppEnabled = root.dataset.feishuAppEnabled === 'true';
+createRoot(root).render(
   new URLSearchParams(window.location.search).get('view') === 'adoption' ? (
     <WorkAdoption
       headers={{}}
@@ -21,10 +23,10 @@ createRoot(document.getElementById('root')!).render(
       <OrganizationActivity />
     </div>
   ) : new URLSearchParams(window.location.search).get('view') === 'runtimes' ? (
-    <RuntimeConsole />
+    <RuntimeConsole feishuAppEnabled={feishuAppEnabled} />
   ) : (
     <div className={adminStyles.theme}>
-      <OrganizationAdministration />
+      <OrganizationAdministration feishuAppEnabled={feishuAppEnabled} />
     </div>
   ),
 );

@@ -1,4 +1,5 @@
 import {
+  lockDEntrySidebarFrameScopes,
   lockDEntrySidebarFrameTargets,
   type DEntrySidebarFrameProof,
   type DEntrySidebarFrameTarget,
@@ -431,21 +432,11 @@ export function matchesDEntryA2AuthorityHint(
   }
 }
 
-/** Publish an already-authorized batch in the same order as account freeze:
- * person rows, then session rows. Callers stage protected data before this
- * short transaction and only enqueue synchronously inside the grant. */
-export async function publishCurrentDEntryLogins<T = undefined>(
+async function lockCurrentDEntryLogins(
+  tx: TransactionSql,
   logins: readonly { personId: string; loginSessionId: string }[],
-  signal: AbortSignal,
-  enqueue: (current: ReadonlySet<string>, check: () => void, proof?: T) => void,
-  pin?: (tx: TransactionSql, current: ReadonlySet<string>) => Promise<T>,
 ) {
-  if (!logins.length) return;
-  await withDEntryAccountReadPublication(
-    getDatabase(),
-    signal,
-    async (tx, publication) => {
-      const live = await tx<{ id: string }[]>`
+  const live = await tx<{ id: string }[]>`
       with people as materialized (
         select id from allrice_users
         where id=any(${[...new Set(logins.map((login) => login.personId))]}::uuid[]) and status='active'
@@ -458,14 +449,27 @@ export async function publishCurrentDEntryLogins<T = undefined>(
       join allrice_sessions s on s.id=principal.session_id and s.user_id=u.id
       where s.revoked_at is null and s.expires_at>clock_timestamp()
       order by s.id for share of s`;
-      const current = new Set(live.map(({ id }) => id));
-      const proof = await pin?.(tx, current);
-      publication.publish(() => enqueue(current, publication.check, proof));
+  return new Set(live.map(({ id }) => id));
+}
+
+/** Lock person and then session rows in the order used by account freeze. */
+export async function publishCurrentDEntryLogins(
+  logins: readonly { personId: string; loginSessionId: string }[],
+  signal: AbortSignal,
+  enqueue: (current: ReadonlySet<string>, check: () => void) => void,
+) {
+  if (!logins.length) return;
+  await withDEntryAccountReadPublication(
+    getDatabase(),
+    signal,
+    async (tx, publication) => {
+      const current = await lockCurrentDEntryLogins(tx, logins);
+      publication.publish(() => enqueue(current, publication.check));
     },
   );
 }
 
-export function publishDEntrySidebarFrames(
+export async function publishDEntrySidebarFrames(
   frames: readonly DEntrySidebarFrameTarget[],
   signal: AbortSignal,
   enqueue: (
@@ -474,14 +478,21 @@ export function publishDEntrySidebarFrames(
     check: () => void,
   ) => void,
 ) {
-  return publishCurrentDEntryLogins<DEntrySidebarFrameProof>(
-    frames,
+  if (!frames.length) return;
+  await withDEntryAccountReadPublication(
+    getDatabase(),
     signal,
-    (current, check, proof) => {
-      if (!proof) throw Error('D_ENTRY_SIDEBAR_FRAME_PROOF');
-      enqueue(current, proof, check);
+    async (tx, publication) => {
+      const workspaces = await lockDEntrySidebarFrameScopes(tx, frames);
+      const current = await lockCurrentDEntryLogins(tx, frames);
+      const proof = await lockDEntrySidebarFrameTargets(
+        tx,
+        frames,
+        current,
+        workspaces,
+      );
+      publication.publish(() => enqueue(current, proof, publication.check));
     },
-    (tx, current) => lockDEntrySidebarFrameTargets(tx, frames, current),
   );
 }
 

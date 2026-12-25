@@ -284,13 +284,16 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     });
   }
 
-  async function retainedFixture(maxResidentVms?: number) {
+  async function retainedFixture(
+    maxResidentVms?: number,
+    scheduledAt = '2035-11-03T07:00:00.000Z',
+  ) {
     const f = await fixture();
     const selected = f.addProfile([]);
     const unrelated = f.addProfile([]);
     await publishFixtureAuthority(f, [selected, unrelated]);
     const planId = randomUUID();
-    f.reviseTime('2035-11-03T07:00:00.000Z');
+    f.reviseTime(scheduledAt);
     expect(
       await f.module().prepareStopWithWake(f.binding, planId, signal),
     ).toMatchObject({ ok: true });
@@ -382,6 +385,93 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     expect(await x.runDue()).toBe(true);
     expect(await x.runDue()).toBe(false);
     expect(await x.planStatus()).toEqual({ state: 'ready', reason: null });
+  }, 30_000);
+
+  it('keeps a due frozen wake in the handoff without reserving a release window', async () => {
+    const x = await retainedFixture(
+      undefined,
+      new Date(Date.now() + 90_000).toISOString(),
+    );
+    await x.makeDue();
+    const before = await x.store.readUpgradeHandoff(signal);
+    expect(before.count).toBe(1);
+    await expect(
+      x.store.readUpgradeHandoff(signal, 120_000),
+    ).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+
+    await db`update allrice_users set status='disabled' where id=${x.f.binding.personId}`;
+    await expect(x.store.readUpgradeHandoff(signal, 120_000)).resolves.toEqual(
+      before,
+    );
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeNull();
+    await expect(x.store.claim(30_000)).resolves.toBeNull();
+    expect(await x.planStatus()).toEqual({ state: 'waiting', reason: null });
+
+    await db`update allrice_users set status='active' where id=${x.f.binding.personId}`;
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeInstanceOf(
+      Date,
+    );
+    await expect(
+      x.store.readUpgradeHandoff(signal, 120_000),
+    ).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await expect(x.runDue()).resolves.toBe(true);
+  }, 30_000);
+
+  it('hands off and recovers an expired frozen claim when its worker never settles', async () => {
+    const x = await retainedFixture();
+    await x.makeDue();
+    const waiting = await x.store.readUpgradeHandoff(signal);
+    const claim = (await x.store.claim(30_000))!;
+    expect(claim).toMatchObject({ planId: x.planId, attempts: 1 });
+    await db`update allrice_users set status='disabled' where id=${x.f.binding.personId}`;
+    expect(await x.planStatus()).toEqual({
+      state: 'claimed',
+      reason: 'ACCOUNT_DISABLED',
+    });
+    await expect(x.store.readUpgradeHandoff(signal)).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeInstanceOf(
+      Date,
+    );
+    await expect(x.store.recordExpiredUnrecoverableClaim()).resolves.toBe(
+      false,
+    );
+
+    await db`update person_vm_scheduled_wakes set claim_until=now()-interval '1 second'
+      where plan_id=${x.planId}`;
+    await expect(x.store.readUpgradeHandoff(signal, 120_000)).resolves.toEqual(
+      waiting,
+    );
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeNull();
+    await expect(x.store.recordExpiredUnrecoverableClaim()).resolves.toBe(true);
+    expect(
+      await db`select state,reason,attempts,claim_id,claim_until
+      from person_vm_scheduled_wakes where plan_id=${x.planId}`,
+    ).toEqual([
+      {
+        state: 'waiting',
+        reason: 'ACCOUNT_DISABLED',
+        attempts: 0,
+        claim_id: null,
+        claim_until: null,
+      },
+    ]);
+    await expect(x.store.readUpgradeHandoff(signal, 120_000)).resolves.toEqual(
+      waiting,
+    );
+    await expect(x.store.recordExpiredUnrecoverableClaim()).resolves.toBe(
+      false,
+    );
+
+    await db`update allrice_users set status='active' where id=${x.f.binding.personId}`;
+    const resumed = await x.store.claim(30_000);
+    expect(resumed).toMatchObject({ planId: x.planId, attempts: 1 });
+    expect(resumed?.claimId).not.toBe(claim.claimId);
   }, 30_000);
 
   it.each(['running', 'scheduled-wake', 'compaction'] as const)(

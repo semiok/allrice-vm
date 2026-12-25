@@ -64,10 +64,12 @@ const companyTabs: { id: OrganizationView; label: string }[] = [
 
 export function OrganizationAdministration({
   employeeHost,
+  feishuAppEnabled = false,
   materialsScienceEnabled = true,
   onNavigationStateChange,
 }: {
   employeeHost?: string;
+  feishuAppEnabled?: boolean;
   materialsScienceEnabled?: boolean;
   onNavigationStateChange?: (state: { busy: boolean; dirty: boolean }) => void;
 } = {}) {
@@ -428,6 +430,7 @@ export function OrganizationAdministration({
                     key={`config-${selected.id}-${tab.id}`}
                     organization={selected}
                     view={tab.id}
+                    feishuAppEnabled={feishuAppEnabled}
                     onBusy={setConfigurationBusy}
                     onDirty={setConfigurationDirty}
                   />
@@ -1374,11 +1377,13 @@ function BulkPeopleImport({
 function CompanyConfiguration({
   organization,
   view,
+  feishuAppEnabled,
   onBusy,
   onDirty,
 }: {
   organization: ManagedOrganization;
   view: Exclude<OrganizationView, 'people' | 'directory'>;
+  feishuAppEnabled: boolean;
   onBusy: (busy: boolean) => void;
   onDirty: (dirty: boolean) => void;
 }) {
@@ -1403,7 +1408,7 @@ function CompanyConfiguration({
   }, [dirty, feishuDirty, onDirty]);
   return (
     <div className={styles.configuration}>
-      {view === 'environments' && (
+      {view === 'environments' && feishuAppEnabled && (
         <OrganizationFeishuAppSettings
           organizationId={organization.id}
           onBusy={setFeishuBusy}

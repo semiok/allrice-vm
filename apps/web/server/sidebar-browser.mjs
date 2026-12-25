@@ -430,6 +430,8 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
                 organizationId: identity.organizationId,
                 workspaceId: identity.workspaceId,
                 threadId: identity.threadId,
+                employeeInstanceId: identity.employeeInstanceId,
+                employeeVersionId: identity.employeeVersionId,
                 id,
                 fence,
                 grantId: authorized.watch.grantId,
