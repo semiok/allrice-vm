@@ -4,6 +4,8 @@ import {
 } from '../platform-authority.ts';
 export { isPlatformAdmin } from '../platform-authority.ts';
 import { randomUUID } from 'node:crypto';
+import { constants } from 'node:fs';
+import { open } from 'node:fs/promises';
 import type { TransactionSql } from 'postgres';
 
 import {
@@ -35,6 +37,29 @@ type ModelPoolSql = ReturnType<typeof getDatabase> | TransactionSql;
 const defaultProviderId = '51000000-0000-4000-8000-000000000001';
 const defaultConnectionId = '52000000-0000-4000-8000-000000000001';
 const defaultModelId = '53000000-0000-4000-8000-000000000001';
+
+const seededConnections = new Map([
+  [
+    '52000000-0000-4000-8000-000000000002',
+    {
+      providerId: '51000000-0000-4000-8000-000000000002',
+      name: 'AllRice MiniMax',
+      reference: 'deployment:minimax-default',
+      baseUrl: 'https://api.minimaxi.com/v1',
+      status: 'ready',
+    },
+  ],
+  [
+    '52000000-0000-4000-8000-000000000003',
+    {
+      providerId: '51000000-0000-4000-8000-000000000003',
+      name: 'AllRice DeepSeek',
+      reference: 'deployment:deepseek-default',
+      baseUrl: 'https://api.deepseek.com/v1',
+      status: 'degraded',
+    },
+  ],
+]);
 
 interface ProviderRow {
   id: string;
@@ -96,6 +121,68 @@ interface PolicyRow {
   revision: number;
   updated_by: string;
   updated_at: Date;
+}
+
+function seededCredentialReference(row: ConnectionRow) {
+  const seed = seededConnections.get(row.id);
+  if (
+    seed &&
+    row.scope === 'platform' &&
+    row.provider_id === seed.providerId &&
+    row.name === seed.name &&
+    row.credential_reference === seed.reference &&
+    row.base_url === seed.baseUrl &&
+    row.status === seed.status &&
+    row.created_at.getTime() === row.updated_at.getTime()
+  ) {
+    return seed.reference;
+  }
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+async function readSeedCredentialStates(references: readonly string[]) {
+  const states = new Map<string, 'configured' | 'missing'>();
+  if (!references.length) return states;
+  // A directory explicitly shared with Web is deployment configuration.
+  // An absent or unreadable directory here says nothing about the Worker.
+  try {
+    let encoded = process.env.ALLRICE_DSH_CREDENTIALS_JSON;
+    const path = process.env.ALLRICE_DSH_CREDENTIALS_FILE;
+    if (!encoded && path) {
+      const file = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+      try {
+        const metadata = await file.stat();
+        if (metadata.isFile() && (metadata.mode & 0o077) === 0)
+          encoded = await file.readFile('utf8');
+      } finally {
+        await file.close();
+      }
+    }
+    const directory: unknown = encoded ? JSON.parse(encoded) : undefined;
+    if (!isRecord(directory)) return states;
+    for (const reference of references) {
+      if (!Object.hasOwn(directory, reference)) {
+        states.set(reference, 'missing');
+        continue;
+      }
+      const binding = directory[reference];
+      if (
+        isRecord(binding) &&
+        binding.scope === 'deployment' &&
+        typeof binding.apiKey === 'string' &&
+        binding.apiKey.trim() &&
+        !/[\r\n]/.test(binding.apiKey)
+      ) {
+        states.set(reference, 'configured');
+      }
+    }
+  } catch {
+    // A failed configuration read leaves the management entry visible.
+  }
+  return states;
 }
 
 function userId(context: RequestContext) {
@@ -272,30 +359,36 @@ export async function listModelPool(context: RequestContext) {
       order by display_name, id
     `,
   ]);
+  const providerIds = new Set(providerRows.map((row) => row.id));
+  const candidates = connectionRows
+    .filter((row) => providerIds.has(row.provider_id))
+    .map((row) => ({ row, reference: seededCredentialReference(row) }));
+  const credentialStates = await readSeedCredentialStates(
+    candidates.flatMap(({ reference }) => (reference ? [reference] : [])),
+  );
+  const suppressedProviders = new Set<string>();
+  const connections = candidates.flatMap(({ row, reference }) => {
+    if (!reference) return [mapConnection(row)];
+    const state = credentialStates.get(reference);
+    if (state === 'missing') {
+      suppressedProviders.add(row.provider_id);
+      return [];
+    }
+    // The persisted seed status cannot prove readiness when configuration
+    // is unknown. 'degraded' keeps the entry accessible in the current API.
+    return [mapConnection(state ? row : { ...row, status: 'degraded' })];
+  });
+  for (const connection of connections)
+    suppressedProviders.delete(connection.providerId);
+
   return {
-    providers: providerRows.map((row) => {
-      const provider = mapProvider(row);
-      return platformAdmin
-        ? provider
-        : {
-            id: provider.id,
-            key: provider.key,
-            name: provider.name,
-            enabled: provider.enabled,
-            createdAt: provider.createdAt,
-            updatedAt: provider.updatedAt,
-          };
-    }),
-    connections: connectionRows
-      .filter((row) => providerRows.some((p) => p.id === row.provider_id))
-      .map((row) =>
-        mapConnection({
-          ...row,
-          credential_reference: platformAdmin ? row.credential_reference : null,
-          base_url: platformAdmin ? row.base_url : null,
-        }),
-      ),
-    models: catalogRows.map(mapCatalogEntry),
+    providers: providerRows
+      .filter((row) => !suppressedProviders.has(row.id))
+      .map(mapProvider),
+    connections,
+    models: catalogRows
+      .filter((row) => !suppressedProviders.has(row.provider_id))
+      .map(mapCatalogEntry),
     defaultSelection: {
       providerId: defaultProviderId,
       connectionId: defaultConnectionId,

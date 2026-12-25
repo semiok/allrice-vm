@@ -1,6 +1,12 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
-import { readFile } from 'node:fs/promises';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  type RequestContext,
+} from '@allrice/contracts';
+import { randomUUID } from 'node:crypto';
+import { chmod, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import assert from 'node:assert/strict';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { createP27CodexWorkerFixture } from '../../../scripts/acceptance/runtime/p27-codex-worker-fixture.ts';
@@ -16,6 +22,7 @@ import {
 } from './providers/model-pool.ts';
 import { getEmployeeWorkspace } from './workspace/service.ts';
 import { authenticateSession, createSession } from './identity.ts';
+import * as database from './core/client.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -23,6 +30,167 @@ const integration =
     : describe.skip;
 integration('platform-wide model inheritance', () => {
   afterEach(() => vi.unstubAllEnvs());
+
+  it('projects only the original 0031 placeholder connections from deployment credential evidence', async () => {
+    const fixture = await createRuntimeFixtureDatabase();
+    const connection = vi
+      .spyOn(database, 'getDatabase')
+      .mockReturnValue(fixture.db);
+    const directory = await mkdtemp(join(tmpdir(), 'allrice-model-pool-'));
+    const credentialFile = join(directory, 'credentials.json');
+    const user = randomUUID();
+    const organization = randomUUID();
+    const otherOrganization = randomUUID();
+    const context: RequestContext = {
+      actor: { type: 'user', id: user },
+      organizationId: organization,
+      workspaceId: null,
+      sessionId: randomUUID(),
+      requestId: randomUUID(),
+      authenticatedAt: new Date().toISOString(),
+      memberships: [],
+    };
+    const minimaxProvider = '51000000-0000-4000-8000-000000000002';
+    const deepseekProvider = '51000000-0000-4000-8000-000000000003';
+    const minimaxSeed = '52000000-0000-4000-8000-000000000002';
+    const deepseekSeed = '52000000-0000-4000-8000-000000000003';
+    const codexSeed = '52000000-0000-4000-8000-000000000001';
+    const custom = randomUUID();
+    const foreign = randomUUID();
+    const readPool = () =>
+      withFixturePlatformAdministrator(user, () => listModelPool(context));
+    try {
+      vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', 'admin@example.test');
+      vi.stubEnv('ALLRICE_DSH_CREDENTIALS_JSON', undefined);
+      vi.stubEnv('ALLRICE_DSH_CREDENTIALS_FILE', undefined);
+      await fixture.db`
+        insert into allrice_users (id,email,display_name,password_hash)
+        values (${user}, ${user + '@example.test'}, 'Model pool fixture', 'not-login')
+      `;
+      await expect(listModelPool(context)).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
+
+      const unobserved = await readPool();
+      expect(unobserved.connections).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: minimaxSeed, status: 'degraded' }),
+          expect.objectContaining({ id: deepseekSeed, status: 'degraded' }),
+        ]),
+      );
+      const codex = unobserved.connections.find(({ id }) => id === codexSeed);
+      expect(codex).toBeDefined();
+
+      vi.stubEnv('ALLRICE_DSH_CREDENTIALS_FILE', credentialFile);
+      expect(await readPool()).toEqual(unobserved);
+      await writeFile(credentialFile, '{', { mode: 0o600 });
+      expect(await readPool()).toEqual(unobserved);
+      await writeFile(credentialFile, '{}');
+      await chmod(credentialFile, 0o644);
+      expect(await readPool()).toEqual(unobserved);
+      await chmod(credentialFile, 0o600);
+      for (const apiKey of ['  ', 'synthetic\nkey']) {
+        vi.stubEnv(
+          'ALLRICE_DSH_CREDENTIALS_JSON',
+          JSON.stringify({
+            'deployment:minimax-default': { scope: 'deployment', apiKey },
+            'deployment:deepseek-default': { scope: 'deployment', apiKey },
+          }),
+        );
+        expect(await readPool()).toEqual(unobserved);
+      }
+      vi.stubEnv('ALLRICE_DSH_CREDENTIALS_JSON', undefined);
+      const empty = await readPool();
+      expect(
+        empty.connections.some(
+          ({ id }) => id === minimaxSeed || id === deepseekSeed,
+        ),
+      ).toBe(false);
+      expect(
+        empty.providers.some(
+          ({ id }) => id === minimaxProvider || id === deepseekProvider,
+        ),
+      ).toBe(false);
+      expect(
+        empty.models.some(
+          ({ providerId }) =>
+            providerId === minimaxProvider || providerId === deepseekProvider,
+        ),
+      ).toBe(false);
+      expect(empty.connections.find(({ id }) => id === codexSeed)).toEqual(
+        codex,
+      );
+      expect(empty.defaultSelection).toEqual(unobserved.defaultSelection);
+
+      await fixture.db`
+        insert into allrice_organizations (id,slug,name)
+        values (${organization}, ${organization}, 'Model pool fixture'),
+          (${otherOrganization}, ${otherOrganization}, 'Other organization')
+      `;
+      await fixture.db`
+        insert into allrice_model_connections
+          (id,provider_id,scope,organization_id,name,credential_reference,status,stability,priority)
+        values (${custom},${minimaxProvider},'platform',null,'Custom','deployment:minimax-default','ready','production',20),
+          (${foreign},${deepseekProvider},'organization',${otherOrganization},'Other tenant','deployment:deepseek-default','ready','production',30)
+      `;
+      const partial = await readPool();
+      expect(partial.connections).toContainEqual(
+        expect.objectContaining({ id: custom, status: 'ready' }),
+      );
+      expect(
+        partial.connections.some(
+          ({ id }) =>
+            id === foreign || id === minimaxSeed || id === deepseekSeed,
+        ),
+      ).toBe(false);
+      expect(partial.providers).toContainEqual(
+        expect.objectContaining({ id: minimaxProvider }),
+      );
+      expect(partial.models).toContainEqual(
+        expect.objectContaining({ providerId: minimaxProvider }),
+      );
+      expect(partial.providers.some(({ id }) => id === deepseekProvider)).toBe(
+        false,
+      );
+
+      vi.stubEnv(
+        'ALLRICE_DSH_CREDENTIALS_JSON',
+        JSON.stringify({
+          'deployment:minimax-default': {
+            scope: 'deployment',
+            apiKey: 'synthetic-minimax-key',
+          },
+          'deployment:deepseek-default': {
+            scope: 'deployment',
+            apiKey: 'synthetic-deepseek-key',
+          },
+        }),
+      );
+      const configured = await readPool();
+      expect(configured.connections).toEqual(
+        expect.arrayContaining([
+          expect.objectContaining({ id: minimaxSeed, status: 'ready' }),
+          expect.objectContaining({ id: deepseekSeed, status: 'degraded' }),
+        ]),
+      );
+      expect(JSON.stringify(configured)).not.toContain('synthetic-minimax-key');
+      expect(JSON.stringify(configured)).not.toContain(
+        'synthetic-deepseek-key',
+      );
+      const [seed] = await fixture.db`
+        select status,credential_reference from allrice_model_connections where id=${minimaxSeed}
+      `;
+      expect(seed).toEqual({
+        status: 'ready',
+        credential_reference: 'deployment:minimax-default',
+      });
+    } finally {
+      connection.mockRestore();
+      await rm(directory, { recursive: true, force: true });
+      await fixture.close();
+    }
+  }, 40_000);
+
   it('refreshes tenant employee details after platform changes without rewriting published versions or Run snapshots', async () => {
     vi.stubEnv('ALLRICE_ASSISTANTS_ENABLED', '0');
     const f = await createP27CodexWorkerFixture({ allowCiDatabase: true });
