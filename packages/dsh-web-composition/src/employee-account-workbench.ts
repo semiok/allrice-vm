@@ -413,22 +413,25 @@ async function waitForStartupHistory(
   binding: SessionBinding,
   signal: AbortSignal,
 ) {
-  const ready = Promise.withResolvers<SessionBinding>();
-  const update = () => {
-    const state = binding.session.getSnapshot();
-    if (
-      state.removed ||
-      state.openState === 'open' ||
-      state.openState === 'error'
-    )
-      ready.resolve(binding);
-  };
-  const off = binding.session.subscribe(update);
+  signal.throwIfAborted();
+  let off: (() => void) | undefined;
   try {
-    update();
-    return await waitForSidebarRead(ready.promise, signal);
+    const ready = new Promise<SessionBinding>((resolve) => {
+      const update = () => {
+        const state = binding.session.getSnapshot();
+        if (
+          state.removed ||
+          state.openState === 'open' ||
+          state.openState === 'error'
+        )
+          resolve(binding);
+      };
+      off = binding.session.subscribe(update);
+      update();
+    });
+    return await waitForSidebarRead(ready, signal);
   } finally {
-    off();
+    off?.();
   }
 }
 
