@@ -179,7 +179,15 @@ it('redacts credentials and system text across user, assistant and tool content'
   ).not.toContain(secret);
   expect(
     redactTrajectoryValue(
-      { h: ['Authorization', secret], nested: { apiKey: secret } },
+      {
+        h: ['Authorization', secret],
+        nested: {
+          payload: JSON.stringify({ name: 'password', value: secret }),
+          document:
+            'before ' + JSON.stringify({ key: 'password', value: secret }),
+          apiKey: secret,
+        },
+      },
       [],
     ),
   ).not.toContain(secret);

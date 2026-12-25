@@ -1153,7 +1153,8 @@ export function createDEntryNativeGateway({
                 if (
                   publishedRoot &&
                   !stopping &&
-                  !firstCloseCause &&
+                  (!firstCloseCause ||
+                    firstCloseCause === 'browser-pong-timeout') &&
                   !requestedCloseCode &&
                   (code === 1006 || code === 1011)
                 ) {
@@ -1289,6 +1290,8 @@ export function createDEntryNativeGateway({
                 );
             };
             function denyStream(streamId, releasedAccess = false) {
+              if (publishedRoot?.streamId === streamId)
+                publishedRoot = undefined;
               if (deniedStreams.size >= 256)
                 deniedStreams.delete(deniedStreams.keys().next().value);
               deniedStreams.set(streamId, releasedAccess);
@@ -1339,6 +1342,8 @@ export function createDEntryNativeGateway({
                   // Forwarding a new open transfers the ID to that endpoint.
                   retiredAccessStreams.delete(frame.streamId);
                 } else if (frame.type === 'cancel') {
+                  if (publishedRoot?.streamId === frame.streamId)
+                    publishedRoot = undefined;
                   const stream = sharedStreams.get(frame.streamId);
                   retireAccessStream(frame.streamId, stream);
                   sharedStreams.delete(frame.streamId);
@@ -2035,8 +2040,8 @@ export function createDEntryNativeGateway({
                       vmId: proof.owner.vmId,
                       threadId: source.threadId,
                     };
-                    const key = `${proof.loginSessionId}/${scope.vmId}/${scope.threadId}`;
-                    publishedRoot = { key, scope };
+                    const key = `${proof.loginSessionId}/${proof.owner.accountId}/${scope.vmId}/${scope.threadId}`;
+                    publishedRoot = { key, scope, streamId: pinnedStreamId };
                     const prior = interruptedRoots.get(key);
                     if (prior) {
                       interruptedRoots.delete(key);

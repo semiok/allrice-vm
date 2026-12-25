@@ -1,6 +1,11 @@
 const hidden = '[已脱敏]';
 const secretField =
   /(?:authorization|authheader|cookie|credential|apikey|token|secret|password|passphrase|privatekey|clientkey|ciphertext|encrypted|sessionkey|databaseurl|connectionstring|dsn|systemprompt|systeminstruction|instructions|headers|env|setenv)/i;
+const secretNameKey = /^(?:name|key|label|header|field|parameter|type)$/i;
+const embeddedName =
+  /(?:^|[{\s,;])['"]?(?:name|key|label|header|field|parameter|type)['"]?\s*[:=]\s*['"]?([a-z0-9 _.-]{1,64})/giu;
+const isSecretName = (name: string) =>
+  secretField.test(name.replace(/[^a-z0-9]/gi, ''));
 const labels =
   'authorization|proxy[-_ ]?authorization|set[-_ ]?cookie|cookie|(?:[a-z0-9]+[-_ ])?api[-_ ]?key|(?:access|refresh|oauth|id|session|bearer)[-_ ]?token|token|(?:[a-z0-9]+[-_ ])?secret(?:[-_ ]?key)?|database[-_ ]?url|connection[-_ ]?string|dsn|password|passphrase|private[-_ ]?key|ciphertext|encrypted[-_ ]?credentials?|system[-_ ]?(?:prompt|instructions?)';
 const labeledValue = new RegExp(
@@ -24,6 +29,8 @@ export function redactTrajectoryText(
     .replace(/\\x([0-9a-fA-F]{2})/g, (_, hex: string) =>
       String.fromCharCode(parseInt(hex, 16)),
     );
+  for (const match of text.replace(/\\+(?=["'])/g, '').matchAll(embeddedName))
+    if (isSecretName(match[1]!)) return hidden;
   for (const exact of privateText)
     if (exact && text.includes(exact)) text = text.replaceAll(exact, hidden);
   if (privateText.length) {
@@ -78,8 +85,16 @@ export function redactTrajectoryValue(
   let remaining = 60;
   function project(item: unknown, depth = 0): unknown {
     if (--remaining < 0 || depth > 5) return '…';
-    if (typeof item === 'string')
+    if (typeof item === 'string') {
+      if (item.length <= 64_000 && /^\s*[{[]/u.test(item)) {
+        try {
+          return project(JSON.parse(item), depth + 1);
+        } catch {
+          return redactTrajectoryText(item, privateText);
+        }
+      }
       return redactTrajectoryText(item, privateText);
+    }
     if (item === null || typeof item === 'boolean' || typeof item === 'number')
       return item;
     if (Array.isArray(item)) {
@@ -92,9 +107,9 @@ export function redactTrajectoryValue(
       if (
         entries.some(
           ([key, named]) =>
-            /^(?:name|key|label|header|field|parameter|type)$/i.test(key) &&
+            secretNameKey.test(key) &&
             typeof named === 'string' &&
-            secretField.test(named.replace(/[^a-z0-9]/gi, '')),
+            isSecretName(named),
         )
       )
         return hidden;
@@ -103,9 +118,7 @@ export function redactTrajectoryValue(
           const name = redactTrajectoryText(key, privateText).slice(0, 64);
           return [
             name,
-            secretField.test(key.replace(/[^a-z0-9]/gi, ''))
-              ? hidden
-              : project(nested, depth + 1),
+            isSecretName(key) ? hidden : project(nested, depth + 1),
           ];
         }),
       );

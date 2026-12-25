@@ -517,7 +517,24 @@ export async function actDEntryBrowserWorkspace(
     endAgent?.();
   }
   if (loginWaitSince !== undefined) {
-    answer = await live!.waitForReturn(signal);
+    try {
+      answer = await live!.waitForReturn(signal);
+    } catch (error) {
+      if (
+        !authority.signal.aborted &&
+        signal.reason instanceof DOMException &&
+        signal.reason.name === 'TimeoutError'
+      )
+        recordThreadDiagnostic({
+          key: operationId,
+          scope: op.claim.session,
+          source: 'browser',
+          status: 'failed',
+          code: 'BROWSER_LOGIN_REQUIRED',
+          durationMs: performance.now() - loginWaitSince,
+        });
+      throw error;
+    }
     recordThreadDiagnostic({
       key: operationId,
       scope: op.claim.session,

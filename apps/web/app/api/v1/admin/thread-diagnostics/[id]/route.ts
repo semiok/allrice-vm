@@ -17,9 +17,19 @@ import {
 } from '../../../../../../lib/identity/administration';
 import { sessionCookieName } from '../../../../../../lib/identity/session';
 import { brandMediaPortalDeadline } from '../../../../../../lib/d-entry/brand-media-portal';
+import { pgConcurrencyErrorResponse } from '../../../../../../lib/execution/responses';
 
 export const runtime = 'nodejs';
 export const dynamic = 'force-dynamic';
+
+function trajectoryError(error: unknown) {
+  if (error instanceof DataAccessError || error instanceof z.ZodError)
+    return administrationError(error);
+  return (
+    pgConcurrencyErrorResponse(error, { log: false, lockUnavailable: true }) ??
+    administrationError(error)
+  );
+}
 
 export async function GET(
   request: Request,
@@ -94,11 +104,16 @@ export async function GET(
           () => send(reply),
         );
       } catch (error) {
-        const failure = administrationError(error);
+        const failure = trajectoryError(error);
         send({ status: failure.status, body: await failure.text() });
       }
     });
     if (deferred) return new Response(null, { headers: administrationHeaders });
+    if (available)
+      return Response.json(
+        { error: 'TRAJECTORY_UNAVAILABLE' },
+        { status: 503, headers: administrationHeaders },
+      );
     let publishedResponse: Response | undefined;
     await publishThreadTrajectory(
       context,
@@ -107,7 +122,7 @@ export async function GET(
       portalExpiry,
       signal,
       () => {
-      publishedResponse = new Response(body, {
+        publishedResponse = new Response(body, {
           headers: {
             ...administrationHeaders,
             'Content-Type': 'application/json; charset=utf-8',
@@ -118,6 +133,6 @@ export async function GET(
     if (!publishedResponse) throw Error('Diagnostic publication declined');
     return publishedResponse;
   } catch (error) {
-    return administrationError(error);
+    return trajectoryError(error);
   }
 }

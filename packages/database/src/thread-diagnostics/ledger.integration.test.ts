@@ -13,6 +13,7 @@ import {
 } from './collector.ts';
 import {
   listThreadDiagnostics,
+  publishThreadTrajectory,
   readThreadDiagnosticTarget,
   threadDiagnosticsPageQuery,
 } from './index.ts';
@@ -138,6 +139,59 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
     const [stored] =
       await fixture.db`select count(*)::int as n from allrice_thread_diagnostics where id=${batch[0]!.id}`;
     expect(stored?.n).toBe(1);
+  });
+
+  it('orders publication after a user writer without taking the login lock first', async () => {
+    const login = await createSession(admin.actor.id);
+    const context = (await authenticateSession(login.token))!;
+    let unlockUser!: () => void;
+    let writerReady!: (pid: number) => void;
+    const release = new Promise<void>((resolve) => {
+      unlockUser = resolve;
+    });
+    const locked = new Promise<number>((resolve) => {
+      writerReady = resolve;
+    });
+    const change = fixture.db.begin(async (tx) => {
+      const [writer] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid
+        from allrice_users where id=${context.actor.id} for update`;
+      writerReady(writer!.pid);
+      await release;
+      await tx`update allrice_sessions set revoked_at=clock_timestamp() where id=${context.sessionId}`;
+    });
+    void change.catch(() => {});
+    const pid = await locked;
+    const deliver = vi.fn();
+    const publishing = publishThreadTrajectory(
+      context,
+      'd'.repeat(64),
+      null,
+      undefined,
+      AbortSignal.timeout(5_000),
+      deliver,
+    ).catch((error: unknown) => error);
+    try {
+      await vi.waitFor(
+        async () => {
+          const [blocked] = await fixture.db`select exists (
+          select 1 from pg_stat_activity where ${pid}=any(pg_blocking_pids(pid))
+        ) as blocked`;
+          expect(blocked?.blocked).toBe(true);
+        },
+        { interval: 10, timeout: 2_000 },
+      );
+      await expect(fixture.db`select id from allrice_sessions
+        where id=${context.sessionId} for update nowait`).resolves.toHaveLength(
+        1,
+      );
+    } finally {
+      unlockUser();
+      await change;
+    }
+    expect(await publishing).toMatchObject({ code: 'authorization_denied' });
+    expect(deliver).not.toHaveBeenCalled();
   });
 
   it('uses Beijing day bounds, tenant and status constraints, and a deterministic keyset', async () => {
