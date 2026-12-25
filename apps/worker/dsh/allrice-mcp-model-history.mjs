@@ -113,6 +113,7 @@ function decision(value) {
   const answers = value.answers.map((item) => ({
     selected: Array.isArray(item?.selected)
       ? item.selected.filter((option) =>
+          // r1-exempt(own-text): exact choices emitted by the native application connection card.
           [applicationCancelLabel, applicationConnectedLabel].includes(option),
         )
       : [],

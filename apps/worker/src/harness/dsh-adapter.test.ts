@@ -1,3 +1,4 @@
+import { linkDshMcpProjection } from '../../test/dsh-profile.fixture.mjs';
 import {
   HarnessEventSchema,
   UserQuestionRequestSchema,
@@ -702,12 +703,8 @@ async function schedulingRuntime(
       resolve(root, 'node_modules'),
       'dir',
     );
+    await linkDshMcpProjection(root);
     const dshRoot = resolve(import.meta.dirname, '../../dsh');
-    const mcpProjection = 'allrice-mcp-model-projection.mjs';
-    await symlink(
-      resolve(dshRoot, mcpProjection),
-      resolve(root, mcpProjection),
-    );
     const profile = await readFile(
       resolve(dshRoot, 'allrice-restricted.cordis.yml'),
       'utf8',

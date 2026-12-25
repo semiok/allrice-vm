@@ -1,3 +1,4 @@
+import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
 import { zipSync } from 'fflate';
 import { parseReferenceArchiveText } from '../../src/reference-archive.js';
 import { randomUUID } from 'node:crypto';
@@ -254,6 +255,7 @@ suite('R4b real native directory/text/image results and cold history', () => {
         join(model.root, 'node_modules'),
         'dir',
       );
+      await linkDshMcpProjection(model.root);
       // Synthetic route only. Production acceptance separately uses its unchanged default route.
       const config = await readFile(
         resolve(import.meta.dirname, '../../dsh/allrice-restricted.cordis.yml'),

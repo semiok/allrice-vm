@@ -1,4 +1,5 @@
 /** Real rc.3 attachment storage and stdio runtime; only the model is synthetic. */
+import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
 import { createHash, randomUUID } from 'node:crypto';
 import {
   mkdtemp,
@@ -142,6 +143,7 @@ describe('MET154 native prompt image admission', () => {
         join(model.root, 'node_modules'),
         'dir',
       );
+      await linkDshMcpProjection(model.root);
       const config = await readFile(
         resolve(import.meta.dirname, '../../dsh/allrice-restricted.cordis.yml'),
         'utf8',

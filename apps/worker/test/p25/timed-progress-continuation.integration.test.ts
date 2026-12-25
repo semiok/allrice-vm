@@ -1,5 +1,6 @@
 /** Real queue/progress ledger + production adapter and native Host; loopback model.
  * Worker finalization is separately exercised in subscription-worker.integration. */
+import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
 import { randomUUID } from 'node:crypto';
 import { join, resolve } from 'node:path';
 import { readFile, symlink, writeFile } from 'node:fs/promises';
@@ -383,6 +384,7 @@ suite(
           resolve(import.meta.dirname, '../../node_modules'),
           join(model.root, 'node_modules'),
         );
+        await linkDshMcpProjection(model.root);
         await writeFile(
           profile,
           (await readFile(

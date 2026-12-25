@@ -1,4 +1,5 @@
 /* global process, AbortController */
+import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
 import {
   mkdtemp,
   readFile,
@@ -95,6 +96,7 @@ export async function host({
     resolve(import.meta.dirname, '../../node_modules'),
     join(directory, 'node_modules'),
   );
+  await linkDshMcpProjection(directory);
   const profile = await readFile(
     resolve(
       import.meta.dirname,

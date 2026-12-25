@@ -107,33 +107,37 @@ export default class McpModelRuntime extends LlmRuntime {
       });
     request.signal?.throwIfAborted();
     const priorSystem = readMcpCatalogText(request.system).text;
-    const notices = [
-      withheldOperation
-        ? 'Earlier application output was withheld. Preserve recorded outcomes and never repeat an operation whose effects are unknown.'
-        : '',
-      refusedOperation
-        ? 'An earlier application action was refused and was not executed. Do not treat the refusal as an approval.'
-        : '',
-    ];
-    const system =
-      catalog || notices.some(Boolean)
-        ? [catalog, ...notices, priorSystem].filter(Boolean).join('\n\n')
-        : priorSystem;
+    const addSystemContext = catalog || withheldOperation || refusedOperation;
     const redacted =
       messages.length !== request.messages.length ||
       messages.some((message, index) => message !== request.messages[index]);
     const outgoing =
-      system !== request.system ||
+      addSystemContext ||
+      priorSystem !== request.system ||
       redacted ||
       tools?.length !== request.tools?.length ||
       previousDeclaration
         ? {
             ...request,
-            ...(system !== undefined ? { system } : {}),
+            ...(priorSystem !== undefined ? { system: priorSystem } : {}),
             messages,
             ...(tools ? { tools } : {}),
           }
         : request;
+    if (addSystemContext) {
+      outgoing.system = [
+        catalog,
+        withheldOperation
+          ? 'Earlier application output was withheld. Preserve recorded outcomes and never repeat an operation whose effects are unknown.'
+          : '',
+        refusedOperation
+          ? 'An earlier application action was refused and was not executed. Do not treat the refusal as an approval.'
+          : '',
+        priorSystem,
+      ]
+        .filter(Boolean)
+        .join('\n\n');
+    }
     if (previousDeclaration) delete outgoing.toolHistory;
     const sources = [
       ...new Map(

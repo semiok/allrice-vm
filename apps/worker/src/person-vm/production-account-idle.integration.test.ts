@@ -3436,7 +3436,11 @@ suite('production account idle ownership', () => {
   async function checkIdle(configured: number | undefined) {
     const idleMs = configured ?? PERSON_VM_IDLE_MS;
     const physicalDeadlineFirst = configured === 600_000;
-    const fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    // The cutover advisory lock is shared by every schema of a database.
+    const fixture = await createRuntimeFixtureDatabase({
+      ownSchemaOnly: true,
+      ownDatabase: true,
+    });
     const { db } = fixture;
     const mockedDb = vi.spyOn(database, 'getDatabase').mockReturnValue(db);
     const signal = new AbortController().signal;

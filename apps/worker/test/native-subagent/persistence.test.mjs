@@ -1,4 +1,5 @@
 /* global process, AbortController */
+import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
 import { fork } from 'node:child_process';
 import { once } from 'node:events';
 import { createHash } from 'node:crypto';
@@ -55,6 +56,7 @@ it('T5 excludes a second writer, then cold-resumes after SIGKILL without replay'
       '{"version":1,"records":{}}',
       { mode: 0o600 },
     );
+    await linkDshMcpProjection(directory);
     await writeFile(
       join(directory, 'profile.yml'),
       (await readFile(

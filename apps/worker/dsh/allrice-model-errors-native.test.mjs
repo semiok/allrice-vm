@@ -1,3 +1,4 @@
+import { linkDshMcpProjection } from '../test/dsh-profile.fixture.mjs';
 import { openBrandMediaRelay } from '../src/harness/brand-media-egress.ts';
 import { readDshToolResult } from '@allrice/contracts';
 /* global Buffer, process */
@@ -226,6 +227,7 @@ async function scenario({
       join(root, 'node_modules'),
       'dir',
     );
+    await linkDshMcpProjection(root);
     const source = await readFile(
       resolve(import.meta.dirname, 'allrice-restricted.cordis.yml'),
       'utf8',

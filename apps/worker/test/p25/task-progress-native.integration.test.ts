@@ -1,4 +1,5 @@
 /** Actual pinned native process and JSON-RPC, synthetic HTTP model (no paid calls). */
+import { linkDshMcpProjection } from '../dsh-profile.fixture.mjs';
 import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { createServer } from 'node:http';
@@ -103,6 +104,7 @@ describe('MET153 actual native progress wire', () => {
       });
     }`,
     );
+    await linkDshMcpProjection(root);
     const profile = join(root, 'progress.cordis.yml');
     await writeFile(
       profile,

@@ -27,6 +27,8 @@ const englishChild = /(?<![\w./-])assistants?(?![\w./-])/i;
 const protocolValues: Record<string, readonly string[]> = {
   'allrice-bootstrap-coverage.mjs': ['assistant', 'assistant:'],
   'allrice-native-display.mjs': ['assistant'],
+  // DSH journal role in model request history.
+  'allrice-mcp-model-history.mjs': ['assistant'],
   // Exact Host RPC purpose alongside compaction and session-title.
   'native-compaction.mjs': ['assistant'],
   'native-input-origin.mjs': ['assistant'],
