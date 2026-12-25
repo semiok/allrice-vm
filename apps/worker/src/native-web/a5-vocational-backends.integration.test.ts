@@ -3532,17 +3532,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ),
               ).toThrow('BROWSER_CONTROLLER_UNAVAILABLE');
             }
-            await expect(
-              db.begin((tx) =>
-                lockDEntrySidebarBrowserView(
-                  pausedIdentity,
-                  f.context.sessionId!,
-                  authorized!.view,
-                  pausedTarget,
-                  tx,
-                ),
-              ),
-            ).resolves.toBeUndefined();
             const activeLogins = new Set([f.context.sessionId!]);
             const frameTarget = {
               ...pausedIdentity,
@@ -3552,13 +3541,29 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               loginSessionId: f.context.sessionId!,
             };
             await expect(
-              db.begin((tx) =>
-                lockDEntrySidebarFrameTargets(
+              db.begin(async (tx) => {
+                // Join the heartbeat released by the rename before checking
+                // the uncontended publication path in this transaction.
+                await tx`set local lock_timeout='2s'`;
+                const [operation] = await tx`
+                  select o.id from allrice_runtime_operations o
+                  join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
+                  where w.id=${paused.id} for share of o`;
+                expect(operation?.id).toBeTruthy();
+                const view = await lockDEntrySidebarBrowserView(
+                  pausedIdentity,
+                  f.context.sessionId!,
+                  authorized!.view,
+                  pausedTarget,
+                  tx,
+                );
+                expect(view).toBeUndefined();
+                return lockDEntrySidebarFrameTargets(
                   tx,
                   [frameTarget, frameTarget],
                   activeLogins,
-                ),
-              ),
+                );
+              }),
             ).resolves.toEqual({
               allowed: new Set([0, 1]),
               pending: new Set(),
