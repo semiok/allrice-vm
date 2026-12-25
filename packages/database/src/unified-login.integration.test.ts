@@ -276,8 +276,11 @@ integration('MET-161 unified account login (isolated PostgreSQL)', () => {
     await fixture.db`update allrice_users set status='disabled' where id=${a.user.id}`;
     expect(await authenticateSession(session.token)).toBeNull();
     await expect(
-      login({ username: a.username, password: 'admin@321' }),
+      login({ username: a.username, password: 'incorrect-fixture-password' }),
     ).rejects.toMatchObject({ code: 'authentication_failed' });
+    await expect(
+      login({ username: a.username, password: 'admin@321' }),
+    ).rejects.toMatchObject({ code: 'account_disabled' });
     await fixture.db`update allrice_users set status='active' where id=${a.user.id}`;
     await fixture.db`update allrice_memberships set active=false where user_id=${a.user.id}`;
     await expect(
