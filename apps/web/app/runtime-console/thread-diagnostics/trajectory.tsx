@@ -91,6 +91,8 @@ export function ThreadTrajectoryLanes({
                   ? ''
                   : `${event.durationMs.toLocaleString('zh-CN')} ms`;
               const details = Object.entries(event.phases ?? {});
+              const expandable =
+                details.length > 0 || (lane === 'tool' && Boolean(event.text));
               return (
                 <article key={index}>
                   {event.at && (
@@ -98,31 +100,34 @@ export function ThreadTrajectoryLanes({
                       {trajectoryTime.format(new Date(event.at))}
                     </time>
                   )}
-                  {details.length || event.prompt ? (
+                  {expandable ? (
                     <details>
                       <summary>
                         <strong>{name}</strong>
                       </summary>
-                      {event.prompt && (
-                        <p>
-                          {event.prompt.bytes} 字节 · 版本{' '}
-                          {event.prompt.fingerprint}
-                        </p>
-                      )}
                       {details.map(([key, value]) => (
                         <p key={key}>
                           {phases[key] ?? key} {value.toLocaleString('zh-CN')}{' '}
                           ms
                         </p>
                       ))}
+                      {event.text && (
+                        <p className={styles.trajectoryText}>{event.text}</p>
+                      )}
                     </details>
                   ) : (
                     <strong>{name}</strong>
                   )}
+                  {event.prompt && (
+                    <p>
+                      {event.prompt.bytes.toLocaleString('zh-CN')} 字节 · 版本{' '}
+                      {event.prompt.fingerprint}
+                    </p>
+                  )}
                   {(event.code || duration) && (
                     <p>{[event.code, duration].filter(Boolean).join(' · ')}</p>
                   )}
-                  {event.text && (
+                  {!expandable && event.text && (
                     <p className={styles.trajectoryText}>{event.text}</p>
                   )}
                 </article>

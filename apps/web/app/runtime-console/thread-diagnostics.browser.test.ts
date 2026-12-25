@@ -2,6 +2,10 @@ import { createServer } from 'node:http';
 import { createRequire } from 'node:module';
 import { resolve } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
+import type {
+  Browser,
+  chromium as Chromium,
+} from '../../../worker/node_modules/playwright-core/index.js';
 import {
   authenticateSession,
   createSession,
@@ -86,7 +90,7 @@ suite(
       });
       const { chromium } = createRequire(resolve('apps/worker/package.json'))(
         'playwright-core',
-      ) as typeof import('../../../worker/node_modules/playwright-core/index.js');
+      ) as { chromium: typeof Chromium };
       let origin: string;
       const requested: string[] = [];
       let org: { id: string; name: string } | undefined;
@@ -133,7 +137,7 @@ suite(
           res.writeHead(500).end();
         }
       });
-      let browser: Awaited<ReturnType<typeof chromium.launch>> | undefined;
+      let browser: Browser | undefined;
       try {
         async function principal(email: string, name: string) {
           return ensureBootstrapPortalPrincipal({
