@@ -2825,6 +2825,55 @@ suite('MET179 employee instances (isolated PostgreSQL; no model)', () => {
     expect((await f.order()).employeeInstanceIds[0]).toBe(target.id);
   });
 
+  it('employee market blocks new research hires after installation capability removal and replays past receipts', async () => {
+    const f = await employeeMarketFixture();
+    await f.setCapacity(4);
+    await f.setPack();
+    const originalProfile = process.env.ALLRICE_DEPLOYMENT_PROFILE;
+    const originalCapabilities = process.env.ALLRICE_INSTALLATION_CAPABILITIES;
+    vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+    vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'materialsScience');
+    try {
+      expect((await f.catalog()).teams.map(({ id }) => id)).toContain(
+        'science',
+      );
+      const committedId = randomUUID();
+      const committed = await f.hire('sci-review', committedId, 'role');
+      expect(committed.status).toBe('hired');
+      const before = await rosterCounts();
+
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', '');
+      expect((await f.catalog()).teams.map(({ id }) => id)).not.toContain(
+        'science',
+      );
+      for (const [kind, templateId] of [
+        ['team', 'science'],
+        ['role', 'sci-calc'],
+      ] as const) {
+        const requestId = randomUUID();
+        await expect(f.hire(templateId, requestId, kind)).rejects.toMatchObject(
+          {
+            name: 'EmployeeMarketPackUnavailableError',
+            code: 'authorization_denied',
+          },
+        );
+        await expect(
+          readEmployeeMarketReceipt(f.context, f.workspaceId, requestId),
+        ).rejects.toMatchObject({ code: 'not_found' });
+      }
+      expect(await f.hire('sci-review', committedId, 'role')).toEqual(
+        committed,
+      );
+      await expect(
+        readEmployeeMarketReceipt(f.context, f.workspaceId, committedId),
+      ).resolves.toEqual(committed);
+      expect(await rosterCounts()).toEqual(before);
+    } finally {
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', originalProfile);
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', originalCapabilities);
+    }
+  });
+
   it('employee market serializes hiring with the last seat, an old drag, and a restore', async () => {
     const f = await employeeMarketFixture();
     const first = await f.create('First staff');

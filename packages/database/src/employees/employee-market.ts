@@ -12,6 +12,7 @@ import {
   type OfficialSkillSource,
   type RequestContext,
 } from '@allrice/contracts';
+import { installationAllows } from '@allrice/contracts/deployment';
 import type { TransactionSql } from 'postgres';
 import {
   contentPrincipalQuery,
@@ -412,6 +413,12 @@ export async function hireFromEmployeeMarket(
         reply: past.receipt,
       };
     }
+
+    if (
+      team.requiresMaterialsScience &&
+      !installationAllows('materialsScience')
+    )
+      throw new EmployeeMarketPackUnavailableError();
 
     // A live attachment admission can already hold the shared content lock
     // while requesting user authority. Retry the whole hire without waiting
