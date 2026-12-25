@@ -576,6 +576,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ['browser', 'completed'],
     ['browser', 'prelaunch_failure'],
     ['workspace', 'completed'],
+    ['workspace', 'screenshot_stage_quota_failed'],
+    ['workspace', 'screenshot_stage_write_failed'],
     ['workspace', 'heartbeat_retry'],
     ['workspace', 'capacity_admission_retry'],
     ['workspace', 'revoked'],
@@ -4604,17 +4606,67 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               });
             }
             const dispatch = await prepareWithRetry(act);
-            const next = (await dispatch()) as typeof opened;
-            expect(next.observation.revision).toBe(
-              opened.observation.revision + 1,
-            );
-            expect(next.observation.screenshotObjectId).toBeTruthy();
+            const quotaFailure = outcome === 'screenshot_stage_quota_failed';
+            const writeFailure = outcome === 'screenshot_stage_write_failed';
+            if (quotaFailure || writeFailure) {
+              if (quotaFailure)
+                await db`insert into allrice_storage_quotas(organization_id,workspace_id,limit_bytes)
+                  select ${organizationId},${workspaceId},sum(size_bytes)
+                  from allrice_storage_objects where organization_id=${organizationId}
+                    and workspace_id=${workspaceId} and state<>'deleted'`;
+              const write = vi.spyOn(LocalStorageAdapter.prototype, 'put');
+              if (writeFailure)
+                write.mockRejectedValueOnce(Error('Screenshot write failed'));
+              try {
+                await expect(dispatch()).rejects.toThrow(
+                  'BROWSER_CONTROLLER_UNAVAILABLE',
+                );
+                expect(write).toHaveBeenCalledTimes(writeFailure ? 1 : 0);
+              } finally {
+                write.mockRestore();
+              }
+              expect(opened.observation.screenshotObjectId).toBeTruthy();
+              expect(
+                await db`select observation from allrice_browser_workspaces
+                  where id=${opened.workspaceId}`,
+              ).toEqual([{ observation: opened.observation }]);
+              expect(
+                await db`select o.snapshot->>'status' as status,i.result,
+                  r.disposition,u.settled_amount::int
+                  from allrice_browser_operation_inputs i
+                  join allrice_runtime_operations o on o.id=i.operation_id
+                  join allrice_runtime_operation_receipts r on r.operation_id=o.id
+                    and r.payload->'signal'->>'type'='operation.stopped'
+                  join allrice_runtime_reservations u on u.operation_id=o.id
+                    and u.metric='tool_calls'
+                  where i.browser_workspace_id=${opened.workspaceId}
+                    and i.payload#>>'{action,type}'='click'`,
+              ).toEqual([
+                {
+                  status: 'canceled',
+                  result: { stopped: true },
+                  disposition: 'applied',
+                  settled_amount: 1,
+                },
+              ]);
+              expect(
+                await db`select id from allrice_storage_objects
+                  where organization_id=${organizationId} and workspace_id=${workspaceId}
+                    and category='exports' and media_type='image/png' and state='ready'`,
+              ).toEqual([{ id: opened.observation.screenshotObjectId }]);
+            } else {
+              const next = (await dispatch()) as typeof opened;
+              expect(next.observation.revision).toBe(
+                opened.observation.revision + 1,
+              );
+              expect(next.observation.screenshotObjectId).toBeTruthy();
+              const stale = await witness(act.arguments);
+              await expect(prepareWithRetry(stale)).rejects.toThrow(
+                'browser_authority_unavailable',
+              );
+            }
             expect(browser).toHaveBeenCalledOnce();
             expect(perform).toHaveBeenCalledTimes(2);
-            const stale = await witness(act.arguments);
-            await expect(prepareWithRetry(stale)).rejects.toThrow(
-              'browser_authority_unavailable',
-            );
             if (outcome === 'revoked') {
               await revokeSession(f.login.token);
               await closing.promise;

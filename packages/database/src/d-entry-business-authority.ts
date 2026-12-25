@@ -596,28 +596,38 @@ export async function withDEntryBusinessAuthority<T>(
     };
     const authorized = await readContentPrincipal(principal, tx, true);
     if (!authorized?.writable) return deny();
-    // Pin the current roster before reading the profile so an edit cannot
-    // split the two reads and turn a valid lease renewal into a denial.
-    const roster = await readCurrentPersonVmWakeEmployee(
-      tx,
-      host,
-      session.employeeInstanceId,
-      request.waitForEmployeeLocks ? 'publication' : 'dispatch',
-      active,
-    );
+    // Pin the roster before reading the profile for live browser leases so
+    // a concurrent rename cannot split the two reads.
+    const pinnedRoster = request.waitForEmployeeLocks
+      ? await readCurrentPersonVmWakeEmployee(
+          tx,
+          host,
+          session.employeeInstanceId,
+          'publication',
+          active,
+        )
+      : undefined;
     // Preserve the employee lookup's domain error for an archived instance.
     const employee = await getEmployeeInstance(
       principal,
       session.employeeInstanceId,
       tx,
     );
-    if (
-      !roster ||
-      roster.workspaceId !== session.workspaceId ||
-      roster.employeeRevision !== employee.revision ||
-      roster.employeeVersionId !== employee.source.employeeVersionId
-    )
-      return deny();
+    const expected = {
+      workspaceId: session.workspaceId,
+      employeeInstanceId: session.employeeInstanceId,
+      employeeRevision: employee.revision,
+      employeeVersionId: employee.source.employeeVersionId,
+    };
+    const rosterCurrent =
+      pinnedRoster === undefined
+        ? await readPersonVmWakeRoster(tx, host, [expected], 'dispatch')
+        : pinnedRoster &&
+          pinnedRoster.employeeInstanceId === expected.employeeInstanceId &&
+          pinnedRoster.workspaceId === expected.workspaceId &&
+          pinnedRoster.employeeRevision === expected.employeeRevision &&
+          pinnedRoster.employeeVersionId === expected.employeeVersionId;
+    if (!rosterCurrent) return deny();
     const [assignment] = await tx<{ employee_id: string }[]>`
         select employee_id from allrice_employee_assignments
         where id=${employee.assignmentId} and organization_id=${session.organizationId}

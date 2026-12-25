@@ -476,9 +476,21 @@ export async function actDEntryBrowserWorkspace(
         controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
       }
     }
-    const publish = screenshot
-      ? await stageScreenshot({ ...authority, signal }, storage, screenshot, db)
-      : undefined;
+    let publish: Awaited<ReturnType<typeof stageScreenshot>> | undefined;
+    if (screenshot) {
+      try {
+        publish = await stageScreenshot(
+          { ...authority, signal },
+          storage,
+          screenshot,
+          db,
+        );
+      } catch {
+        // The browser already executed the action. Settle its stopped receipt
+        // and usage even when the screenshot could not be staged.
+        observation = null;
+      }
+    }
     committing = true;
     const latest = await finishDEntryBrowserAction(
       op,
