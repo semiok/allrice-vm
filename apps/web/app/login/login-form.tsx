@@ -27,10 +27,12 @@ import { loginDestination } from '../../lib/portal/login-destination';
 import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
 import type { LoginFormElementWithFallback } from './login-fallback-script';
 import {
+  accountDisabledLoginFailureIndex,
   accountDisabledLoginMessage,
   isAccountDisabledLoginFailure,
   loginFailure,
   loginFallbackCopy,
+  loginFallbackError,
   loginUnavailable,
 } from './login-failure';
 
@@ -54,6 +56,7 @@ export function LoginForm(props: {
   const [pending, setPending] = useState(false);
   const [ready, setReady] = useState(false);
   const fallbackAuthVersion = useRef(authChanges.current);
+  const fallbackEntry = useRef(entry);
 
   useEffect(() => {
     const controller = new AbortController();
@@ -93,19 +96,26 @@ export function LoginForm(props: {
     }
     const handoff = fallback.handoff();
     setShowPassword(handoff.showPassword);
-    if (handoff.error === accountDisabledLoginMessage && !handoff.inline) {
+    if (
+      handoff.failure === accountDisabledLoginFailureIndex &&
+      !handoff.inline
+    ) {
       if (authChanges.current === fallbackAuthVersion.current)
         setDisabledToast(true);
-    } else if (handoff.error) setError(handoff.error);
+    } else if (handoff.failure >= 0)
+      setError(loginFallbackError(handoff.failure, fallbackEntry.current));
     if (handoff.submission) setPending(true);
     setReady(true);
     if (handoff.submission !== 1) return;
     return handoff.onSettled((result) => {
       if (!result.ok) {
-        if (result.error === accountDisabledLoginMessage) {
+        if (result.failure === accountDisabledLoginFailureIndex) {
           if (authChanges.current === fallbackAuthVersion.current)
             setDisabledToast(true);
-        } else setError(result.error ?? loginUnavailable);
+        } else
+          setError(
+            loginFallbackError(result.failure ?? 0, fallbackEntry.current),
+          );
         setPending(false);
       }
     });

@@ -1,6 +1,7 @@
 import { accountDisabledCode } from '@allrice/contracts';
 
 export const accountDisabledLoginMessage = '你的账号已冻结，请联系管理员';
+export const accountDisabledLoginFailureIndex = 11;
 
 export function isAccountDisabledLoginFailure(status: number, code: unknown) {
   return status === 403 && code === accountDisabledCode;
@@ -8,7 +9,7 @@ export function isAccountDisabledLoginFailure(status: number, code: unknown) {
 
 export const loginUnavailable = '暂时登录不了，请稍后再试。';
 const loginErrorIndex: Record<string, number> = {
-  ['403:' + accountDisabledCode]: 11,
+  ['403:' + accountDisabledCode]: accountDisabledLoginFailureIndex,
   '403:AUTHORIZATION_DENIED': 1,
   '401:AUTHENTICATION_REQUIRED': 2,
   '400:VALIDATION_FAILED': 2,
@@ -21,6 +22,15 @@ function loginErrors(entry: { adminHost: string; employeeHost: string }) {
     '账号或密码不对，请检查后重新输入。',
     '尝试次数太多，请稍后再试。',
   ];
+}
+
+export function loginFallbackError(
+  index: number,
+  entry: { adminHost: string; employeeHost: string },
+) {
+  return index === accountDisabledLoginFailureIndex
+    ? accountDisabledLoginMessage
+    : (loginErrors(entry)[index] ?? '');
 }
 
 /** What went wrong in plain words. The form also renders this map for fallback. */
