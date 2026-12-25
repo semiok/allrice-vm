@@ -339,21 +339,22 @@ export function createModelStreamService(input: {
         Object.freeze(call.execution);
         Object.freeze(call.native);
         input.bind?.(Object.freeze(call), signal);
+        const owned = managed;
         return {
           context: call.context,
-          ...(managed && {
+          ...(owned && {
             async close() {
-              managed.close();
+              owned.close();
             },
           }),
           async dispatch(response, active) {
-            if (!managed)
+            if (!owned)
               return input.model.handle(request, response, call, active);
-            let preparation: ReturnType<typeof managed.consume>;
+            let preparation: ReturnType<typeof owned.consume>;
             try {
               if (active !== signal || !input.redeemManaged)
                 throw new ModelGatewayError('AUTHORIZATION_DENIED');
-              preparation = managed.consume(request, active);
+              preparation = owned.consume(request, active);
               await input.redeemManaged(call, active);
             } catch (error) {
               diagnose(error, call);
