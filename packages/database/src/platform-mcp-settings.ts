@@ -13,7 +13,10 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { requirePlatformAdmin } from './platform-authority.ts';
+import {
+  requireCurrentPlatformAdmin,
+  requirePlatformAdmin,
+} from './platform-authority.ts';
 import { encryptionKey, seal, unseal } from './mcp-credentials.ts';
 import { mcpDeploymentConfigured } from './mcp-installation.ts';
 
@@ -88,14 +91,14 @@ export async function updateGithubMcpSettings(
 ) {
   const value = UpdateGithubMcpSettingsSchema.parse(input);
   if (
-    !installationAllows('github') ||
+    !githubDeploymentConfigured() ||
     !approvedGithubCallback(value.callbackUrl)
   )
     throw new McpError('MCP_DENIED');
 
   const db = options.database ?? getDatabase();
   await db.begin(async (tx) => {
-    const actor = await requirePlatformAdmin(context, tx);
+    const actor = await requireCurrentPlatformAdmin(context, tx);
     await tx`select pg_advisory_xact_lock(hashtext(${settingsKey}))`;
     const previous = await read(tx);
     if ((previous?.revision ?? 0) !== value.expectedRevision)
@@ -130,7 +133,7 @@ export async function readGithubMcpOAuthClient(
   sql: Sql,
   credentialKey: Buffer,
 ) {
-  if (!installationAllows('github'))
+  if (!githubDeploymentConfigured())
     throw new McpError('MCP_CREDENTIAL_UNAVAILABLE');
   const data = await read(sql);
   if (!data || !approvedGithubCallback(data.callbackUrl))

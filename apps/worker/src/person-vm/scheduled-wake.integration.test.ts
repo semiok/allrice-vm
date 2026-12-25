@@ -1088,6 +1088,67 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     });
   });
 
+  it('claims the next due account while the oldest person lease is held', async () => {
+    const oldest = await fixture();
+    const next = await fixture();
+    const oldestPlan = randomUUID();
+    const nextPlan = randomUUID();
+    for (const [f, plan] of [
+      [oldest, oldestPlan],
+      [next, nextPlan],
+    ] as const) {
+      expect(
+        await f.module().prepareStopWithWake(f.binding, plan, signal),
+      ).toMatchObject({ ok: true });
+      await f.stop(plan);
+    }
+    await db`update person_vm_scheduled_wakes set
+      wake_at=now()-interval '3 minutes',target_at=now()-interval '1 minute'
+      where plan_id=${oldestPlan}`;
+    await db`update person_vm_scheduled_wakes set
+      wake_at=now()-interval '2 minutes',target_at=now()
+      where plan_id=${nextPlan}`;
+    const store = oldest.store();
+    await db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended('person-vm:' || ${oldest.binding.personId}::text,0))`;
+      const claim = await store.claim(300_000);
+      expect(claim?.planId).toBe(nextPlan);
+      expect(await store.settle(claim!, { state: 'ready' })).toBe(true);
+    });
+    const claim = await store.claim(300_000);
+    expect(claim?.planId).toBe(oldestPlan);
+    expect(await store.settle(claim!, { state: 'ready' })).toBe(true);
+    expect(await store.claim(300_000)).toBeNull();
+  });
+
+  it('yields an admitted wake to a concurrent rollout publication without waiting on its policy lock', async () => {
+    const f = await fixture();
+    await publishFixtureAuthority(f);
+    const plan = randomUUID();
+    expect(
+      await f.module().prepareStopWithWake(f.binding, plan, signal),
+    ).toMatchObject({ ok: true });
+    await f.stop(plan);
+    const store = f.store();
+    const claim = await store.claim(300_000);
+    expect(claim?.planId).toBe(plan);
+    const dispatch = vi.fn(async () => {});
+    await db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended('d_entry_rollout_policy',0))`;
+      await expect(
+        store.withClaimAuthority(claim!, signal, dispatch),
+      ).rejects.toMatchObject({
+        code: '55P03',
+        message: 'D entry release policy is being published',
+      });
+      await tx`select plan_id from person_vm_scheduled_wakes where plan_id=${plan} for update nowait`;
+    });
+    expect(dispatch).not.toHaveBeenCalled();
+    await store.withClaimAuthority(claim!, signal, dispatch);
+    expect(dispatch).toHaveBeenCalledOnce();
+    expect(await store.settle(claim!, { state: 'ready' })).toBe(true);
+  });
+
   it('restores the background retry deadline when a foreground capacity check refuses the new epoch', async () => {
     const x = await retainedFixture(1);
     await fixture(); // A separate VM still owns the one physical slot.

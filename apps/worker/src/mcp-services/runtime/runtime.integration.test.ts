@@ -1346,7 +1346,6 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
         expect(
           await readMcpRuntimeReceipt(other, 'gmail', receiptId, f.db),
         ).toBeNull();
-        await f.db`update allrice_user_mcp_operation_receipts set created_at=clock_timestamp()-interval '61 seconds' where id=${receiptId}`;
         expect(
           (
             await acknowledgeMcpRuntimeReceipt(

@@ -352,8 +352,7 @@ export function acknowledgeMcpRuntimeReceipt(
       settled_at=coalesce(settled_at, clock_timestamp()),
       acknowledged_at=clock_timestamp()
       where ${appFilter(tx, scope)} and id=${id} and acknowledged_at is null
-        and (outcome='succeeded' or (${pendingMcpOutcome(tx)}
-          and created_at <= clock_timestamp() - interval '60 seconds'))
+        and (outcome='succeeded' or ${pendingMcpOutcome(tx)})
       returning task_id`;
     if (checked)
       await stageDEntryTaskWake(tx, {

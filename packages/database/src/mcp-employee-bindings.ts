@@ -241,11 +241,12 @@ export function createEmployeeMcpBindingStore(
               ${target ? tx`and c.binding_id=${target}` : tx``}
               and ${installedMcpEndpoint(tx, tx`c.endpoint`)}
               and not exists(select 1 from allrice_mcp_member_connections x where x.binding_id=c.binding_id and x.user_id=${scope.actorId} and not x.connected)
+            order by c.binding_id
             on conflict(organization_id,workspace_id,employee_id,employee_version_id,connector_binding_id) do nothing`;
         const rows = await tx<
           Binding[]
         >`select * from allrice_employee_mcp_bindings where organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId} and employee_id=${eid} and employee_version_id=${vid} and enabled
-          ${target ? tx`and connector_binding_id=${target}` : tx``} for share`;
+          ${target ? tx`and connector_binding_id=${target}` : tx``} order by id for share`;
         return [...rows];
       };
       const authorizations = transaction

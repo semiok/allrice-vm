@@ -228,6 +228,7 @@ async function readWakeRosterEntries(
     tx,
     Boolean(lock),
     signal,
+    Boolean(lock) && lock !== 'publication',
   );
   signal?.throwIfAborted();
   if (!ids.length && !released) return null;
@@ -1048,7 +1049,9 @@ export function createPostgresPersonVmScheduledWakeStore(
     /** Expiry permits reclaim of intent only. The boot port checks the claim
      * again under the VM lease before touching the exact stopped source.
      * Start from the VM's committed stop so abandoned preparations stay in
-     * the audit history without becoming candidates on every tick. */
+     * the audit history without becoming candidates on every tick. Try the
+     * person advisory lock in due order before the limit. The sorted row-lock
+     * stream skips busy rows without taking advisory locks on the entire queue. */
     claim(leaseMs: number): Promise<ScheduledWakeClaim | null> {
       return sql.begin(async (tx) => {
         if (lane === 'account') {
@@ -1076,20 +1079,25 @@ export function createPostgresPersonVmScheduledWakeStore(
             claim_until=now()+${leaseMs}::double precision * interval '1 millisecond',
             retry_at=null,attempts=w.attempts+1,reason=null,updated_at=now()
           from (
-            select p.plan_id, vm.instance_id, vm.lease_epoch from person_virtual_machines vm
-            cross join lateral (${wakeReceipt(tx)}) receipt
-            join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
-            where vm.phase in ('stopped','cold') and vm.disk_retained
-              and p.revoked_at is null and receipt.result='succeeded'
-              and vm.egress_receipt is null and vm.lease_owner is null
-              and jsonb_array_length(vm.holds)=0
-              and ${matchesWakeLane(tx, lane)}
-              and coalesce(p.retry_at,p.wake_at)<=now()
-              and (p.state='waiting' or (p.state='claimed' and p.claim_until<=now()))
-            order by coalesce(p.retry_at,p.wake_at),p.person_id
-            limit 1 for update of p skip locked
+            select eligible.plan_id, eligible.instance_id, eligible.lease_epoch
+            from (
+              select p.plan_id, p.person_id, vm.instance_id, vm.lease_epoch
+              from person_virtual_machines vm
+              cross join lateral (${wakeReceipt(tx)}) receipt
+              join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
+              where vm.phase in ('stopped','cold') and vm.disk_retained
+                and p.revoked_at is null and receipt.result='succeeded'
+                and vm.egress_receipt is null and vm.lease_owner is null
+                and jsonb_array_length(vm.holds)=0
+                and ${matchesWakeLane(tx, lane)}
+                and coalesce(p.retry_at,p.wake_at)<=now()
+                and (p.state='waiting' or (p.state='claimed' and p.claim_until<=now()))
+              order by coalesce(p.retry_at,p.wake_at),p.person_id
+              for update of p skip locked
+            ) as eligible
+            where pg_try_advisory_xact_lock(hashtextextended('person-vm:' || eligible.person_id::text,0))
+            limit 1
           ) as due where w.plan_id=due.plan_id
-            and pg_try_advisory_xact_lock(hashtextextended('person-vm:' || w.person_id::text,0))
           returning w.*,due.instance_id as stopped_instance,due.lease_epoch as stopped_epoch`;
         if (!row?.target_at) return null;
         await audit(tx, row, claimId, 'claim', 'started');

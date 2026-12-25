@@ -764,6 +764,83 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     expect(f.service.state.refreshes).toBe(1);
     expect(f.service.state.calls).toBe(1);
   }, 15000);
+  it('serializes overlapping freezes of the same managed application bindings in stable order', async () => {
+    const f = await fixture();
+    const scope = {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+      actorId: f.user,
+    };
+    const store = McpConnections.createMcpStore({
+      database: db,
+      memberManaged: true,
+      credentialKey: 'af'.repeat(32),
+    });
+    const ids = [];
+    for (const name of ['Records A', 'Records B']) {
+      const connection = await store.create(f.context, {
+        workspaceId: f.workspace,
+        name,
+        endpoint: 'https://fixture.example.test/' + randomUUID(),
+      });
+      const lease = await store.claimDiscovery(f.worker);
+      expect(lease?.connectionId).toBe(connection.id);
+      await store.completeDiscovery(lease!, {
+        tools: [
+          {
+            name: 'records.list',
+            description: 'Fixture',
+            inputSchema: { type: 'object' },
+            outputSchema: null,
+          },
+        ],
+      });
+      ids.push(connection.id);
+    }
+    let peer: ReturnType<typeof f.employeeBindings.freeze> | undefined;
+    try {
+      await db.begin(async (tx) => {
+        const own = await f.employeeBindings.freeze(
+          scope,
+          f.employee,
+          f.version,
+          tx,
+        );
+        expect(
+          new Set(
+            own
+              .filter((entry) => ids.includes(entry.connectionId))
+              .map((entry) => entry.connectionId),
+          ),
+        ).toEqual(new Set(ids));
+        peer = f.employeeBindings.freeze(scope, f.employee, f.version);
+        void peer.catch(() => {});
+        await waitUntil(async () => {
+          const [blocked] = await tx`select query from pg_stat_activity
+            where pg_backend_pid() = any(pg_blocking_pids(pid))
+              and lower(query) like 'insert into allrice_employee_mcp_bindings%'
+            limit 1`;
+          if (!blocked) return false;
+          expect(blocked.query).toContain('order by c.binding_id');
+          return true;
+        });
+      });
+      expect(
+        new Set(
+          (await peer)
+            ?.filter((entry) => ids.includes(entry.connectionId))
+            .map((entry) => entry.connectionId),
+        ),
+      ).toEqual(new Set(ids));
+      const rows =
+        await db`select connector_binding_id from allrice_employee_mcp_bindings
+        where employee_id=${f.employee} and connector_binding_id=any(${ids}::uuid[])`;
+      expect(rows).toHaveLength(2);
+    } finally {
+      await peer?.catch(() => {});
+    }
+  });
+
   it('successful login automatically answers the persisted native question and requeues the original task exactly once', async () => {
     const f = await fixture();
     const store = McpConnections.createMcpStore({
@@ -846,6 +923,26 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       bearerToken: f.service.state.token,
     });
     await discover();
+    vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
+    try {
+      await resumeManagedMcpConnections(20, db);
+      expect(
+        await db`select id from allrice_conversation_commands where session_id=${f.session}`,
+      ).toHaveLength(0);
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
+      await db`update allrice_mcp_binding_config set endpoint=${MCP_APPS.github.endpoint} where binding_id=${connection.id}`;
+      await resumeManagedMcpConnections(20, db);
+      expect(
+        await db`select id from allrice_conversation_commands where session_id=${f.session}`,
+      ).toHaveLength(0);
+    } finally {
+      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'dev');
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', undefined);
+      await db`update allrice_mcp_binding_config set endpoint=${connection.endpoint} where binding_id=${connection.id}`;
+    }
     await resumeManagedMcpConnections(20, db);
     await resumeManagedMcpConnections(20, db);
     const commands =

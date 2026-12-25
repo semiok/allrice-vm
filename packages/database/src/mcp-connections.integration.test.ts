@@ -1,5 +1,5 @@
 import { authorizeFixturePlatformAdministrator } from './platform-authority.fixture.ts';
-import { randomUUID } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { readFile, readdir } from 'node:fs/promises';
 import postgres from 'postgres';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
@@ -12,6 +12,7 @@ import {
 import { createMcpStore } from './mcp-connections.ts';
 import {
   githubMcpOAuthReady,
+  readGithubMcpOAuthClient,
   getGithubMcpSettings,
   updateGithubMcpSettings,
   McpSettingsConflict,
@@ -40,9 +41,12 @@ async function fixture() {
   await db`insert into allrice_organizations(id,slug,name) values(${organizationId},${`p16-${organizationId}`},'P16 test')`;
   await db`insert into allrice_workspaces(id,organization_id,slug,name) values(${workspaceId},${organizationId},'default','P16 test')`;
   await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role) values(${organizationId},${workspaceId},${userId},'admin')`;
+  const sessionId = randomUUID();
+  await db`insert into allrice_sessions(id,user_id,token_hash,expires_at)
+    values(${sessionId},${userId},${randomBytes(32).toString('hex')},now()+interval '1 hour')`;
   const context: RequestContext = {
     requestId: randomUUID(),
-    sessionId: randomUUID(),
+    sessionId,
     actor: { type: 'user', id: userId },
     organizationId,
     workspaceId,
@@ -153,7 +157,20 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
       const saved = await updateGithubMcpSettings(f.context, input, options);
       expect(saved).toMatchObject({ ready: true, callbackUrl });
       expect(await githubMcpOAuthReady(db)).toBe(true);
+      const rewrite = () =>
+        updateGithubMcpSettings(
+          f.context,
+          { ...input, expectedRevision: saved.revision },
+          options,
+        );
+      const loadClient = () =>
+        readGithubMcpOAuthClient(db, Buffer.from(key, 'hex'));
+      await expect(loadClient()).resolves.toMatchObject({ callbackUrl });
       vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
+      await expect(rewrite()).rejects.toMatchObject({ code: 'MCP_DENIED' });
+      await expect(loadClient()).rejects.toMatchObject({
+        code: 'MCP_CREDENTIAL_UNAVAILABLE',
+      });
       expect(await githubMcpOAuthReady(db)).toBe(false);
       expect(await getGithubMcpSettings(f.context, db)).toMatchObject({
         secretConfigured: true,
@@ -165,22 +182,21 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
       vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
       for (const capabilities of ['github', 'cloudMcp']) {
         vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', capabilities);
+        await expect(rewrite()).rejects.toMatchObject({ code: 'MCP_DENIED' });
+        await expect(loadClient()).rejects.toMatchObject({
+          code: 'MCP_CREDENTIAL_UNAVAILABLE',
+        });
         expect(await githubMcpOAuthReady(db)).toBe(false);
         expect(await getGithubMcpSettings(f.context, db)).toMatchObject({
           secretConfigured: true,
           ready: false,
         });
       }
-      await expect(
-        updateGithubMcpSettings(
-          f.context,
-          {
-            ...input,
-            expectedRevision: saved.revision,
-          },
-          options,
-        ),
-      ).rejects.toMatchObject({ code: 'MCP_DENIED' });
+      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'github,cloudMcp');
+      await db`update allrice_sessions set revoked_at=now() where id=${f.context.sessionId}`;
+      await expect(rewrite()).rejects.toMatchObject({
+        code: 'authorization_denied',
+      });
       expect((await getGithubMcpSettings(f.context, db)).revision).toBe(
         saved.revision,
       );
