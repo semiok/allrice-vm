@@ -1036,7 +1036,16 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
           expect(
             await page.locator('[data-entry-scene="workspace-start"]').count(),
           ).toBe(0);
-          expect(await editor(a.nativeSessionId).isVisible()).toBe(true);
+          expect(
+            await nativeConversation(page)
+              .and(
+                page.locator(
+                  `[data-conversation-session="${a.nativeSessionId}"]`,
+                ),
+              )
+              .isVisible(),
+          ).toBe(true);
+          expect(await editor(a.nativeSessionId).isVisible()).toBe(false);
           await page.evaluate(() => {
             window.__a6Creation!.receipt.resolve('ready');
           });
