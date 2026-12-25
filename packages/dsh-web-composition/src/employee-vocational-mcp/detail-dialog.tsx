@@ -119,7 +119,9 @@ export function McpServiceDetailDialog({
       {(expired || cleanupPending) && (
         <StatusNotice tone="warning">
           {expired
-            ? '授权已过期，重新授权后员工可继续使用。'
+            ? service.appKey === 'feishu'
+              ? '请重新授权飞书业务权限，员工才能使用飞书工具。'
+              : '授权已过期，重新授权后员工可继续使用。'
             : '旧授权仍在清理中，你可以重新授权。'}
           {expired && cleanupPending && '旧授权仍在清理中。'}
         </StatusNotice>

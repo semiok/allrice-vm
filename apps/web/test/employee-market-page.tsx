@@ -15,10 +15,11 @@ import '../app/styles/sidebar-palette.css';
 
 const parameters = new URLSearchParams(location.search);
 applyTheme(parameters.get('theme') === 'dark' ? 'dark' : 'light');
-const scopeId = crypto.randomUUID();
 
 function Page() {
-  const [workspace, setWorkspace] = useState<Workspace | null>(null);
+  const [workspace, setWorkspace] = useState<
+    (Workspace & { loginSessionId: string }) | null
+  >(null);
   const [version, setVersion] = useState(0);
   const [market, setMarket] = useState(true);
   const [sidebar, setSidebar] = useState(innerWidth > 767);
@@ -42,8 +43,10 @@ function Page() {
     return () => controller.abort();
   }, [version]);
   const owner = {
-    scopeId,
-    headers: {},
+    scopeId: workspace?.loginSessionId ?? '',
+    headers: {
+      'x-allrice-expected-session-id': workspace?.loginSessionId ?? '',
+    },
     onDirectoryChanged: refresh,
     onEmployeeChanged: refresh,
     onSessionChanged() {},

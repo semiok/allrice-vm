@@ -8,6 +8,7 @@ import type * as Database from '@allrice/database';
 import type * as McpDatabase from '@allrice/database/mcp-services';
 import type * as WorkerClient from './mcp-services-worker';
 import {
+  acknowledgeMcpServiceReceipt,
   connectMcpService,
   getMcpOAuthCallback,
   getMcpServices,
@@ -25,6 +26,8 @@ const mocks = vi.hoisted(() => ({
   oauthPublication: vi.fn(),
   oauthReturn: vi.fn(),
   portalDeadline: vi.fn(),
+  readReceipt: vi.fn(),
+  acknowledgeReceipt: vi.fn(),
 }));
 vi.mock('../identity/session', () => ({
   bindRequestContext: () => mocks.authority,
@@ -72,6 +75,8 @@ vi.mock('@allrice/database/mcp-services', async (importOriginal) => ({
   readMcpServiceEmployeesForPublication: mocks.matrix,
   readMcpOAuthPublication: mocks.oauthPublication,
   readMcpOAuthReturn: mocks.oauthReturn,
+  readMcpRuntimeReceipt: mocks.readReceipt,
+  acknowledgeMcpRuntimeReceipt: mocks.acknowledgeReceipt,
 }));
 
 const organizationId = '222daab2-ad2e-4629-ae24-07c2d5b5f743';
@@ -90,6 +95,8 @@ const origin = 'https://allrice.example.test';
 const state = 'V'.repeat(43);
 const callbackPath = '/api/v1/mcp/oauth/feishu/callback';
 const callbackRoute = { params: Promise.resolve({ provider: 'feishu' }) };
+const receiptId = '6c2c4270-0655-495a-a440-6db8ac8e2770';
+const receiptRoute = { params: Promise.resolve({ app: 'feishu', receiptId }) };
 
 describe('MCP service HTTP resources', () => {
   beforeEach(() => {
@@ -248,6 +255,56 @@ describe('MCP service HTTP resources', () => {
       'github',
     ]);
     expect(requestMcpServicesWorker).toHaveBeenCalledOnce();
+  });
+
+  it('reports a live dispatch conflict, keeps hidden receipts hidden and accepts an already checked receipt', async () => {
+    const post = () =>
+      acknowledgeMcpServiceReceipt(
+        new Request(
+          origin + '/api/v1/me/mcp-services/feishu/receipts/' + receiptId,
+          {
+            method: 'POST',
+            headers: { origin, 'content-type': 'application/json' },
+            body: JSON.stringify({ checkedProvider: true }),
+          },
+        ),
+        receiptRoute,
+      );
+    const row = {
+      id: receiptId,
+      tool: 'mcp__feishu__send_message',
+      provider_reference: null,
+    };
+    mocks.readReceipt.mockResolvedValueOnce({
+      ...row,
+      outcome: 'dispatching',
+      acknowledged_at: null,
+    });
+    const busy = await post();
+    expect(busy.status).toBe(409);
+    expect(await busy.json()).toEqual({ code: 'MCP_RECEIPT_NOT_READY' });
+
+    mocks.readReceipt.mockResolvedValueOnce(null);
+    const hidden = await post();
+    expect(hidden.status).toBe(200);
+    expect(await hidden.json()).toEqual({ receipt: null });
+
+    mocks.readReceipt.mockResolvedValue({
+      ...row,
+      outcome: 'user_checked',
+      acknowledged_at: new Date(),
+    });
+    for (const response of [await post(), await post()]) {
+      expect(response.status).toBe(200);
+      expect(await response.json()).toEqual({
+        receipt: {
+          id: receiptId,
+          tool: row.tool,
+          outcome: 'user_checked',
+          providerReference: null,
+        },
+      });
+    }
   });
 
   it('rejects cross-origin and wrong-login writes before touching employee exclusions', async () => {

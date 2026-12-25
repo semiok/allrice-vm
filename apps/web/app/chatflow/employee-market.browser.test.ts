@@ -39,9 +39,9 @@ import {
 import { GET as details } from '../api/v1/employee-instances/[id]/content/route.ts';
 import { POST as lifecycle } from '../api/v1/employee-instances/[id]/lifecycle/route.ts';
 
-function testGate() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((ready) => {
+function testGate<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((ready) => {
     resolve = ready;
   });
   return { promise, resolve };
@@ -179,6 +179,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
         );
         result = Response.json({
           ...workspace,
+          loginSessionId: auth.context!.sessionId,
           writable: true,
           canAdminister: false,
           employeeProfiles: [],
@@ -464,18 +465,141 @@ suite('employee market with Chromium and the real recruitment API', () => {
         name: '工作台助手',
         exact: true,
       });
-      const firstBox = (await first.boundingBox())!;
-      const moveBox = (await move.boundingBox())!;
-      await page.mouse.move(moveBox.x + 10, moveBox.y + 10);
-      await page.mouse.down();
-      await page.mouse.move(firstBox.x + 13, firstBox.y + 5, { steps: 14 });
-      await page.mouse.move(firstBox.x + 16, firstBox.y + 5);
-      await page.mouse.up();
-      await expect
-        .poll(() =>
-          rows.first().getByRole('treeitem').getAttribute('aria-label'),
-        )
-        .toBe('工作台助手');
+      const firstName = () =>
+        rows.first().getByRole('treeitem').getAttribute('aria-label');
+      const orderPath = '/api/v1/employee-instances/sidebar-order';
+      const orderPattern = '**' + orderPath;
+      const readIds = () =>
+        rows.evaluateAll((items) =>
+          items.map((row) => (row as HTMLElement).dataset.employeeHeading!),
+        );
+      for (const result of [
+        'network-error',
+        'switch-session',
+        'conflict',
+        'saved',
+      ] as const) {
+        const entered = testGate<Route>();
+        const release = testGate();
+        const handler = async (route: Route) => {
+          expect(route.request().method()).toBe('PATCH');
+          entered.resolve(route);
+          await release.promise;
+          if (result === 'network-error') await route.abort('failed');
+          else if (result === 'switch-session')
+            await route.abort('aborted').catch(() => {});
+          else await route.continue();
+        };
+        await page.route(orderPattern, handler);
+        const frame = await page.evaluateHandle(() => ({
+          orderAfterDrop: new Promise<string | null>((resolve) => {
+            window.addEventListener(
+              'drop',
+              () => {
+                requestAnimationFrame(() => {
+                  resolve(
+                    document
+                      .querySelector(
+                        '[data-employee-heading] [role="treeitem"]',
+                      )
+                      ?.getAttribute('aria-label') ?? null,
+                  );
+                });
+              },
+              { capture: true, once: true },
+            );
+          }),
+        }));
+        try {
+          const priorIds = await readIds();
+          const firstBox = (await first.boundingBox())!;
+          const moveBox = (await move.boundingBox())!;
+          await page.mouse.move(moveBox.x + 10, moveBox.y + 10);
+          await page.mouse.down();
+          await page.mouse.move(firstBox.x + 13, firstBox.y + 5, { steps: 14 });
+          await page.mouse.move(firstBox.x + 16, firstBox.y + 5);
+          await page.mouse.up();
+          const paused = await entered.promise;
+          expect(
+            await frame.evaluate(({ orderAfterDrop }) => orderAfterDrop),
+          ).toBe('工作台助手');
+          expect(await firstName()).toBe('工作台助手');
+          const notice = sidebar.getByRole('status');
+          if (result === 'network-error') {
+            release.resolve();
+            await notice.filter({ hasText: 'Failed to fetch' }).waitFor();
+            expect(await readIds()).toEqual(priorIds);
+          } else if (result === 'switch-session') {
+            const aborted = page.waitForEvent(
+              'requestfailed',
+              (request) => request === paused.request(),
+            );
+            const oldLogin = auth.context!.sessionId!;
+            expect(
+              paused.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(oldLogin);
+            auth.context = (await authenticateSession(
+              (await createSession(owner.user.id)).token,
+              {
+                organizationId: owner.organizationId,
+                workspaceId: owner.workspaceId,
+              },
+            ))!;
+            expect(auth.context.sessionId).not.toBe(oldLogin);
+            const stale = await page.request.patch(origin + orderPath, {
+              headers: { origin, 'x-allrice-expected-session-id': oldLogin },
+              data: paused.request().postDataJSON(),
+            });
+            expect(stale.status()).toBe(401);
+            await page.evaluate(() =>
+              window.dispatchEvent(new Event('fixture-directory-changed')),
+            );
+            expect((await aborted).failure()?.errorText).toBe(
+              'net::ERR_ABORTED',
+            );
+            expect(await readIds()).toEqual(priorIds);
+            expect(await notice.count()).toBe(0);
+          } else {
+            const receipt = page.waitForResponse(
+              (response) => response.request() === paused.request(),
+            );
+            if (result === 'conflict') {
+              const { workspaceId, expectedRevision } = paused
+                .request()
+                .postDataJSON();
+              const concurrentIds = [
+                priorIds[0],
+                ...priorIds.slice(1).reverse(),
+              ];
+              const competing = await page.request.patch(origin + orderPath, {
+                headers: { origin },
+                data: {
+                  workspaceId,
+                  expectedRevision,
+                  employeeInstanceIds: concurrentIds,
+                },
+              });
+              expect(competing.status()).toBe(200);
+              release.resolve();
+              const conflict = await receipt;
+              expect(conflict.status()).toBe(409);
+              expect((await conflict.json()).employeeInstanceIds).toEqual(
+                concurrentIds,
+              );
+              await notice.filter({ hasText: '员工顺序已更新' }).waitFor();
+              expect(await readIds()).toEqual(concurrentIds);
+            } else {
+              release.resolve();
+              expect((await receipt).status()).toBe(200);
+              expect(await firstName()).toBe('工作台助手');
+            }
+          }
+        } finally {
+          release.resolve();
+          await frame.dispose();
+          await page.unroute(orderPattern, handler);
+        }
+      }
       await page.reload();
       await expect
         .poll(() =>
@@ -679,11 +803,113 @@ suite('employee market with Chromium and the real recruitment API', () => {
               element.ownerDocument.body.hasAttribute('data-ds-dark-theme'),
             ),
           ).toBe(theme === 'dark');
+          const back = market.getByRole('button', {
+            name: '返回聊天',
+            exact: true,
+          });
+          expect(await back.getAttribute('data-variant')).toBe('outline');
+          expect((await back.locator('svg').boundingBox())?.width).toBe(16);
           expect(
-            await page
-              .getByRole('heading', { name: '员工市场', exact: true })
-              .evaluate((element) => getComputedStyle(element).fontSize),
-          ).toBe('24px');
+            await back.evaluate((button) => {
+              const topbar = getComputedStyle(button.parentElement!);
+              return [
+                topbar.minBlockSize,
+                topbar.paddingBlockStart,
+                topbar.paddingInlineStart,
+                topbar.borderBlockEndWidth,
+              ];
+            }),
+          ).toEqual(['56px', '8px', width === 1440 ? '24px' : '16px', '1px']);
+          const header = market.getByRole('heading', {
+            name: '员工市场',
+            exact: true,
+          });
+          const layout = await header.evaluate((title) => {
+            const header = title.closest('header')!;
+            const subtitle = header.querySelector('p')!;
+            const inner = getComputedStyle(header.parentElement!);
+            return {
+              titleSize: getComputedStyle(title).fontSize,
+              subtitleSize: getComputedStyle(subtitle).fontSize,
+              subtitleColor: getComputedStyle(subtitle).color,
+              headerSpace: getComputedStyle(header).marginBlockEnd,
+              maxWidth: inner.maxInlineSize,
+              sidePadding: parseFloat(inner.paddingInlineStart),
+            };
+          });
+          expect(layout).toMatchObject({
+            titleSize: '24px',
+            subtitleSize: '14px',
+            headerSpace: width === 1440 ? '24px' : '16px',
+            maxWidth: '1248px',
+            sidePadding: width === 1440 ? 40 : 16,
+          });
+          const tabs = market.getByRole('tablist', { name: '招聘类型' });
+          expect(await tabs.getAttribute('data-variant')).toBeNull();
+          const activeTab = tabs.getByRole('tab', {
+            name: '团队招聘 5',
+            exact: true,
+          });
+          const segmented = await activeTab.evaluate((tab) => {
+            const track = getComputedStyle(tab.parentElement!);
+            const selected = getComputedStyle(tab, '::before');
+            const count = getComputedStyle(tab.lastElementChild!);
+            return {
+              trackRadius: parseFloat(track.borderTopLeftRadius),
+              selectedRadius: parseFloat(selected.borderTopLeftRadius),
+              selectedFill: selected.backgroundColor,
+              trackFill: track.backgroundColor,
+              tabSize: getComputedStyle(tab).fontSize,
+              countSize: count.fontSize,
+              countColor: count.color,
+              countDigits: count.fontVariantNumeric,
+            };
+          });
+          expect(segmented.trackRadius).toBeGreaterThan(0);
+          expect(segmented.selectedRadius).toBeGreaterThan(0);
+          expect(segmented.selectedFill).not.toBe(segmented.trackFill);
+          expect(segmented).toMatchObject({
+            selectedFill: expect.not.stringMatching(/^rgba\(0, 0, 0, 0\)$/),
+            trackFill: expect.not.stringMatching(/^rgba\(0, 0, 0, 0\)$/),
+            tabSize: '14px',
+            countSize: '14px',
+            countColor: layout.subtitleColor,
+            countDigits: 'tabular-nums',
+          });
+          const rail = market.getByRole('navigation', { name: '职能' });
+          const all = rail.getByRole('button', { name: '全部 5', exact: true });
+          expect(await all.getAttribute('aria-pressed')).toBe('true');
+          const facet = await all.evaluate((button) => {
+            const style = getComputedStyle(button);
+            const highlight = getComputedStyle(button, '::before');
+            const probe = document.createElement('span');
+            probe.style.backgroundColor =
+              'var(--dsw-alias-interactive-bg-active)';
+            button.appendChild(probe);
+            const active = getComputedStyle(probe).backgroundColor;
+            probe.remove();
+            return {
+              fontSize: style.fontSize,
+              divider: getComputedStyle(button.parentElement!)
+                .borderInlineEndWidth,
+              border: highlight.borderTopColor,
+              fill: highlight.backgroundColor,
+              active,
+            };
+          });
+          expect(facet.fontSize).toBe('14px');
+          expect(facet.divider).toBe(width === 1440 ? '1px' : '0px');
+          expect(facet.border).toBe('rgba(0, 0, 0, 0)');
+          expect(facet.fill).toBe(facet.active);
+          expect(
+            await market
+              .getByText('从市场调研与内容生产，到品牌策略与传播提案。', {
+                exact: true,
+              })
+              .evaluate(
+                (description) => getComputedStyle(description).fontSize,
+              ),
+          ).toBe('14px');
           const hiredMarker = (label: string) =>
             page
               .getByRole('button', { name: new RegExp('^' + label) })
@@ -743,6 +969,13 @@ suite('employee market with Chromium and the real recruitment API', () => {
             exact: true,
           });
           await role.waitFor();
+          const selectedRoleTab = tabs.getByRole('tab', {
+            name: '岗位招聘 10',
+            exact: true,
+          });
+          expect(await selectedRoleTab.getAttribute('aria-selected')).toBe(
+            'true',
+          );
           await expectNoHorizontalOverflow();
           expect(
             (await role.locator('svg[data-employee-avatar]').boundingBox())

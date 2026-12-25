@@ -5710,6 +5710,50 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
     });
   });
 
+  it('stops and retains the VM after an orphan MCP dispatch ages out', async () => {
+    const f = await setup();
+    const { db, host, tenant } = f;
+    const id = randomUUID(),
+      employee = randomUUID(),
+      session = randomUUID();
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_user_mcp_connections
+        (organization_id,workspace_id,person_id,app_key,provider,status,connection_generation,
+         credential_revision,external_account_label,oauth_app_id,oauth_app_revision,composio_connected_account_id)
+        values (${host.organizationId},${tenant.workspace},${host.personId},'gmail',
+          'composio','active',1,1,'fixture mailbox','fixture-gmail-config',0,'ca_fixture_account')`;
+      await tx`insert into allrice_user_mcp_operation_receipts
+        (id,organization_id,workspace_id,person_id,app_key,employee_instance_id,native_session_id,
+         task_id,tool,connection_generation,arguments_digest,outcome)
+        values (${id},${host.organizationId},${tenant.workspace},${host.personId},'gmail',
+          ${employee},${session},${randomUUID()},'send_email',1,${'a'.repeat(64)},'dispatching')`;
+      await tx`insert into allrice_d_entry_a2_write_operations
+        (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
+         vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
+        values (${id},${host.organizationId},${tenant.workspace},${host.personId},${employee},${employee},
+          ${host.vmId},${host.instanceId},${host.leaseEpoch},${host.generation},${f.jobId},${session})`;
+    });
+
+    await expect(f.drain()).rejects.toMatchObject({ code: 'VM_ACTIVE' });
+    expect(f.h.log).not.toContain('native:stop');
+    await db`update allrice_user_mcp_operation_receipts
+      set created_at=statement_timestamp()-interval '61 seconds' where id=${id}`;
+    expect(
+      await db`select finished_at from allrice_d_entry_a2_write_operations where operation_id=${id}`,
+    ).toEqual([{ finished_at: null }]);
+
+    await f.drain();
+    expect(f.h.log.filter((step) => step === 'native:stop')).toHaveLength(1);
+    await expect(f.store.read(host.personId)).resolves.toMatchObject({
+      phase: 'stopped',
+      diskRetained: true,
+      leaseOwner: null,
+    });
+    expect(
+      await db`select completion_kind from allrice_d_entry_a2_write_operations where operation_id=${id}`,
+    ).toEqual([{ completion_kind: 'vm-stopped' }]);
+  });
+
   it('refuses a once schedule which delivers between native activity and the inactive catalog row', async () => {
     const f = await setup();
     f.native.readIdleSample

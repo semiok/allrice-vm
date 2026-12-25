@@ -64,19 +64,28 @@ function createHarness(
       _attachmentIds: readonly string[],
       mode: 'queue' | 'steer',
       signal?: AbortSignal,
+      accept?: () => void,
     ) {
-      const submission = session.beginSubmission({ mode, text });
+      const accepted = Promise.withResolvers<undefined>();
+      const onAccept = () => {
+        accept?.();
+        accepted.resolve(undefined);
+      };
+      const submission = session.beginSubmission({ mode, text, onAccept });
       if (options?.failBeforePrompt) {
         submission.abandon();
         return { kind: 'error' as const };
       }
-      const outcome = await session.prompt(
-        [{ type: 'text', text }],
-        mode,
-        signal,
-        submission.requestId,
-      );
-      if (!outcome.ok) return { kind: 'error' as const };
+      const outcome = await Promise.race([
+        session
+          .prompt([{ type: 'text', text }], mode, signal, submission.requestId)
+          .then((result) => {
+            if (result.ok && accept) onAccept();
+            return result;
+          }),
+        accepted.promise,
+      ]);
+      if (outcome && !outcome.ok) return { kind: 'error' as const };
       return { kind: 'success' as const };
     }
   }
@@ -147,6 +156,107 @@ function createHarness(
 }
 
 describe('bindCancelledQueuedPromptConvergence', () => {
+  it('tracks the pre-receipt composer echo until Inbox acceptance, without accepting or releasing its attachments early', async () => {
+    const receipt = Promise.withResolvers<unknown>();
+    const harness = createHarness(() => receipt.promise);
+    let acceptFromInbox: (() => void) | undefined;
+    const origin = {
+      ...harness.session,
+      getSnapshot: () => ({
+        blank: false,
+        running: true,
+        pendingSubmissions: [],
+      }),
+      beginSubmission(input: { onAccept: () => void }) {
+        acceptFromInbox = input.onAccept;
+        return harness.session.beginSubmission();
+      },
+    };
+    const retire = vi.fn();
+    const observe = vi.fn(() => retire);
+    await harness.root.plugin((ctx) => {
+      bindCancelledQueuedPromptConvergence(ctx, undefined, undefined, observe);
+    });
+    const conversation = harness.root.get(
+      'conversation',
+    ) as unknown as FakeConversationLike;
+    const accept = vi.fn(() => expect(retire).not.toHaveBeenCalled());
+    const sending = conversation.sendSession(
+      origin,
+      '追问',
+      ['att-1'],
+      'queue',
+      undefined,
+      accept,
+    );
+
+    try {
+      expect(observe).toHaveBeenCalledExactlyOnceWith(origin, 'req-1');
+      expect(accept).not.toHaveBeenCalled();
+      expect(retire).not.toHaveBeenCalled();
+      expect(harness.released).toEqual([]);
+
+      expect(acceptFromInbox).toBeDefined();
+      acceptFromInbox?.();
+      expect(accept).toHaveBeenCalledOnce();
+      expect(retire).toHaveBeenCalledOnce();
+      await expect(sending).resolves.toEqual({ kind: 'success' });
+      expect(retire).toHaveBeenCalledOnce();
+    } finally {
+      receipt.resolve({
+        ok: false,
+        error: { code: 'gateway/unavailable', message: 'lost receipt' },
+      });
+      await sending;
+    }
+  });
+
+  it.each([
+    { blank: false, mode: 'queue', shouldObserve: true },
+    { blank: false, mode: 'steer', shouldObserve: false },
+    { blank: true, mode: 'queue', shouldObserve: false },
+  ] as const)(
+    'retires a rejected echo without settling the native draft ($mode, blank=$blank)',
+    async ({ blank, mode, shouldObserve }) => {
+      const harness = createHarness(async () => ({
+        ok: false,
+        error: { code: 'gateway/unavailable', message: 'refused' },
+      }));
+      const retire = vi.fn();
+      const observe = vi.fn(() => retire);
+      await harness.root.plugin((ctx) => {
+        bindCancelledQueuedPromptConvergence(
+          ctx,
+          undefined,
+          undefined,
+          observe,
+        );
+      });
+      const origin = {
+        ...harness.session,
+        getSnapshot: () => ({ blank, running: !blank, pendingSubmissions: [] }),
+      };
+      const conversation = harness.root.get(
+        'conversation',
+      ) as unknown as FakeConversationLike;
+      const accept = vi.fn();
+      await expect(
+        conversation.sendSession(
+          origin,
+          '保留草稿',
+          ['att-1'],
+          mode,
+          undefined,
+          accept,
+        ),
+      ).resolves.toEqual({ kind: 'error' });
+      expect(accept).not.toHaveBeenCalled();
+      expect(observe).toHaveBeenCalledTimes(Number(shouldObserve));
+      expect(retire).toHaveBeenCalledTimes(Number(shouldObserve));
+      expect(harness.released).toEqual([]);
+    },
+  );
+
   it('waits for a readable queue before the first native send and checks the restored receipt', async () => {
     const harness = createHarness(async () => ({ ok: true }));
     Object.assign(harness.session, { getSnapshot: () => ({ blank: true }) });
@@ -555,5 +665,6 @@ type FakeConversationLike = {
     attachmentIds: readonly string[],
     mode: 'queue' | 'steer',
     signal?: AbortSignal,
+    accept?: () => void,
   ): Promise<{ kind: 'success' | 'error' }>;
 };

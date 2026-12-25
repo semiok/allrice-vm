@@ -24,6 +24,7 @@ import {
   accountMcpPath,
   accountMcpPinKey,
   accountMcpResultKey,
+  accountMcpUnknownWriteResult,
   accountMcpScopeHeader,
   accountMcpWire,
   encodeMcpHeader,
@@ -54,6 +55,7 @@ type AgentState = {
   task: AccountMcpTask | null;
   allowed: boolean;
   mounts: Map<string, Mount>;
+  uncertainWrites?: { taskId: string; apps: Set<AccountMcpPin['appKey']> };
   host?: NativeMcp.McpClientHost;
   pending?: Promise<boolean>;
 };
@@ -260,8 +262,7 @@ export function registerAccountMcp(input: {
               : undefined,
           )
           .catch(() => {
-            // The app slot stays reserved until the original recipient confirms
-            // or the user records a manual provider check.
+            // The original receipt remains available for the exact call.
           });
       },
       { global: true },
@@ -512,6 +513,13 @@ export function registerAccountMcp(input: {
 
         const operation = accountMcpOperationId(proof);
         const writing = mount.writes.includes(rawName);
+        const appKey = mount.pin.appKey;
+        if (
+          writing &&
+          state.uncertainWrites?.taskId === task.taskId &&
+          state.uncertainWrites.apps.has(appKey)
+        )
+          return accountMcpUnknownWriteResult();
         function control(
           method: 'allrice/authorize-attachment' | 'allrice/recover',
         ) {
@@ -600,7 +608,7 @@ export function registerAccountMcp(input: {
           },
           next,
         );
-        if (result.isError && (unknown || (writing && sent && !known))) {
+        if (result.isError && writing && (unknown || (sent && !known))) {
           let confirmed = false;
           if (!unknown && !exec.signal.aborted) {
             const reply = await control('allrice/recover').catch(
@@ -614,10 +622,21 @@ export function registerAccountMcp(input: {
             if (outcome === 'rejected') return result;
             confirmed = outcome === 'succeeded';
           }
-          const status = confirmed
-            ? '应用已确认原操作成功，原结果交付待核对。'
-            : '应用写入或外发结果待核对。';
-          const text = `${status}请查看原回执 /api/v1/me/mcp-services/${mount.pin.appKey}/receipts/${unknown ?? operation}。`;
+          if (!confirmed) {
+            // A transport failure can hide even the reservation reply.
+            // Remember it for this guest's current task without waiting
+            // for a second model call to discover the receipt.
+            if (state.task?.taskId === task.taskId) {
+              if (state.uncertainWrites?.taskId !== task.taskId)
+                state.uncertainWrites = {
+                  taskId: task.taskId,
+                  apps: new Set(),
+                };
+              state.uncertainWrites.apps.add(appKey);
+            }
+            return accountMcpUnknownWriteResult();
+          }
+          const text = '应用已确认原操作成功，请到对应应用查看结果。';
           return {
             ...result,
             content: [{ type: 'text', text }],
@@ -626,9 +645,7 @@ export function registerAccountMcp(input: {
               message: text,
               info: {
                 name: 'Error',
-                code: confirmed
-                  ? 'TOOL_ALREADY_EXECUTED'
-                  : 'TOOL_OUTCOME_UNKNOWN',
+                code: 'TOOL_ALREADY_EXECUTED',
               },
             },
           };

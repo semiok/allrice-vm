@@ -19,9 +19,13 @@ import {
   type StorageObject,
   type RequestContext,
 } from '@allrice/contracts';
+import { McpServiceAppKeySchema } from '@allrice/contracts/mcp-services';
 import type { PersonVmBinding } from '@allrice/person-vm';
 import { assertWorkbenchSession, readArtifact } from './artifact-review.ts';
-import { readPersonVmWakeRoster } from './capabilities/person-vm-scheduled-wake.ts';
+import {
+  readCurrentPersonVmWakeEmployee,
+  readPersonVmWakeRoster,
+} from './capabilities/person-vm-scheduled-wake.ts';
 import {
   readContentPrincipal,
   type ContentIdentity,
@@ -42,6 +46,7 @@ import {
 import { joinCallerSave } from './business-runtime/caller-transaction.ts';
 import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
+import { mcpDispatchCutoff } from './mcp-services/dispatch-cutoff.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
 import { dEntryGoalRoundFromModelReceipt } from './d-entry-goal-evidence.ts';
 import { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
@@ -108,7 +113,10 @@ export type DEntryBusinessAccessRequest = Omit<
   DEntryBusinessRequest,
   'source'
 > &
-  Readonly<{ source: DEntryBusinessSource | DEntryScheduledAdmission }>;
+  Readonly<{
+    source: DEntryBusinessSource | DEntryScheduledAdmission;
+    waitForEmployeeLocks?: true;
+  }>;
 
 export type DEntryEmployeeBusinessOrigin = Readonly<{
   subject: Extract<DEntryExecutionSubject, { kind: 'employee' }>;
@@ -445,7 +453,15 @@ export async function hasUnsettledDEntryRootEffects(
     for (const { id } of runs)
       continuing.push(...(await continuingProjectServiceIds(tx, id)));
   }
+  // Bound receipt reads by the application's recent dispatch range before
+  // joining the root, so completed tasks do not drive a historical scan.
   const [pending] = await tx`
+    with recent_mcp_dispatches as materialized (
+      select task_id from allrice_user_mcp_operation_receipts
+      where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
+        and person_id=${root.personId} and app_key=any(${McpServiceAppKeySchema.options}::text[])
+        and outcome='dispatching' and created_at > ${mcpDispatchCutoff(tx)}
+    )
     select r.id ${scopedRuns}
       and (r.state in ('queued','running','waiting_approval','needs_attention')
         or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
@@ -459,10 +475,8 @@ export async function hasUnsettledDEntryRootEffects(
           ) or (coalesce(a.receipt->>'outcome','unknown')='unknown'
             and a.recovery_evidence_ref is null))))
     union all
-    select q.id from allrice_d_entry_task_queue q
-    join allrice_user_mcp_operation_receipts receipt on receipt.task_id=q.id
-      and receipt.organization_id=q.organization_id and receipt.workspace_id=q.workspace_id
-      and receipt.person_id=q.person_id and receipt.outcome in ('dispatching','unknown')
+    select q.id from recent_mcp_dispatches receipt
+    join allrice_d_entry_task_queue q on q.id=receipt.task_id
     where q.organization_id=${root.organizationId} and q.workspace_id=${root.workspaceId}
       and q.person_id=${root.personId} and q.vm_id=${root.vmId}
       and q.thread_id=${root.threadId} and q.native_session_id=${root.nativeSessionId}
@@ -590,27 +604,38 @@ export async function withDEntryBusinessAuthority<T>(
     };
     const authorized = await readContentPrincipal(principal, tx, true);
     if (!authorized?.writable) return deny();
+    // Pin the roster before reading the profile for live browser leases so
+    // a concurrent rename cannot split the two reads.
+    const pinnedRoster = request.waitForEmployeeLocks
+      ? await readCurrentPersonVmWakeEmployee(
+          tx,
+          host,
+          session.employeeInstanceId,
+          'publication',
+          active,
+        )
+      : undefined;
+    // Preserve the employee lookup's domain error for an archived instance.
     const employee = await getEmployeeInstance(
       principal,
       session.employeeInstanceId,
       tx,
     );
-    if (
-      !(await readPersonVmWakeRoster(
-        tx,
-        host,
-        [
-          {
-            workspaceId: session.workspaceId,
-            employeeInstanceId: session.employeeInstanceId,
-            employeeRevision: employee.revision,
-            employeeVersionId: employee.source.employeeVersionId,
-          },
-        ],
-        'dispatch',
-      ))
-    )
-      return deny();
+    const expected = {
+      workspaceId: session.workspaceId,
+      employeeInstanceId: session.employeeInstanceId,
+      employeeRevision: employee.revision,
+      employeeVersionId: employee.source.employeeVersionId,
+    };
+    const rosterCurrent =
+      pinnedRoster === undefined
+        ? await readPersonVmWakeRoster(tx, host, [expected], 'dispatch')
+        : pinnedRoster &&
+          pinnedRoster.employeeInstanceId === expected.employeeInstanceId &&
+          pinnedRoster.workspaceId === expected.workspaceId &&
+          pinnedRoster.employeeRevision === expected.employeeRevision &&
+          pinnedRoster.employeeVersionId === expected.employeeVersionId;
+    if (!rosterCurrent) return deny();
     const [assignment] = await tx<{ employee_id: string }[]>`
         select employee_id from allrice_employee_assignments
         where id=${employee.assignmentId} and organization_id=${session.organizationId}

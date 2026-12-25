@@ -7,12 +7,27 @@ import {
 
 export const accountMcpPath = '/v1/account-mcp';
 export const accountMcpResultKey = 'allrice/mcp-result';
+export const accountMcpUnknownOutcomeCode = 'MCP_WRITE_OUTCOME_UNKNOWN';
+export const accountMcpUnknownOutcomeMessage =
+  '刚才网络或应用响应异常，无法确认操作是否已在应用中生效。为防止重复执行，本轮已停止自动重试。请用一句话提示用户去对应应用查看，如需重发，请在下一条消息中告知。';
 export const accountMcpToolRecord = 'plugin:allrice/mcp-tool-result';
 export const accountMcpDispatchRecord = 'plugin:allrice/mcp-dispatch';
 export const accountMcpCallKey = 'allrice/call';
 export const accountMcpScopeHeader = 'x-allrice-mcp-scope';
 export const accountMcpFileLimit = 8 * 1024 * 1024;
 export const accountMcpHistoryLimit = mcpModelHistoryLimit;
+
+export function accountMcpUnknownWriteResult() {
+  // The MCP ledger and same-task guard stop writes while the model can reply.
+  return {
+    isError: true as const,
+    content: [{ type: 'text' as const, text: accountMcpUnknownOutcomeMessage }],
+    error: {
+      message: accountMcpUnknownOutcomeMessage,
+      info: { name: 'Error', code: accountMcpUnknownOutcomeCode },
+    },
+  };
+}
 
 export const accountMcpApps = [
   'feishu',

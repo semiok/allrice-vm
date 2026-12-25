@@ -8,12 +8,17 @@ import { displayCitationText } from '../../../apps/web/lib/chatflow/document-rea
 // text leaves are the presentation boundary, after its code and math nodes
 // have been separated and without changing a Session event or a reply receipt.
 export function observeNativeSearchCitations(root: HTMLElement) {
-  const assistant = '[data-chat-flow-kind="assistant-step"]';
+  const searchText = [
+    '[data-chat-flow-kind="assistant-step"]',
+    '[data-web="search"]',
+    // rc.4 marks ToolDetails Markdown with a generated _prose class.
+    '[data-step-process-content] [data-tool] [class$="_prose"]',
+  ].join(', ');
   const literal = 'code, pre, math, .katex, .md-math, [contenteditable]';
   const projected = new WeakMap<Text, { raw: string; display: string }>();
   const clean = (text: Text) => {
     const parent = text.parentElement;
-    if (!parent?.closest(assistant) || parent.closest(literal)) return;
+    if (!parent?.closest(searchText) || parent.closest(literal)) return;
     let first = text;
     while (first.previousSibling instanceof Text) first = first.previousSibling;
     const run: { node: Text; raw: string }[] = [];
@@ -43,9 +48,9 @@ export function observeNativeSearchCitations(root: HTMLElement) {
   const visit = (node: Node) => {
     if (node instanceof Text) return clean(node);
     if (!(node instanceof HTMLElement)) return;
-    const rows = node.closest(assistant)
+    const rows = node.closest(searchText)
       ? [node]
-      : node.querySelectorAll(assistant);
+      : node.querySelectorAll(searchText);
     for (const row of rows) {
       const walker = document.createTreeWalker(row, NodeFilter.SHOW_TEXT);
       while (walker.nextNode()) clean(walker.currentNode as Text);

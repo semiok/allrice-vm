@@ -567,9 +567,12 @@ async function projectMcpReceipt(
   context: Awaited<ReturnType<typeof authority>>,
   app: McpServiceAppKey,
   id: string | null,
-  tx?: McpServiceReadTransaction,
+  tx: McpServiceReadTransaction,
+  requireAcknowledged = false,
 ) {
   const row = await readMcpRuntimeReceipt(context, app, id, tx);
+  if (requireAcknowledged && row && !row.acknowledged_at)
+    throw new McpServiceError('MCP_RECEIPT_NOT_READY');
   return {
     receipt: row && {
       id: row.id,
@@ -623,6 +626,8 @@ export function acknowledgeMcpServiceReceipt(
       ),
       signal: request.signal,
     });
-    await publish(context, (tx) => projectMcpReceipt(context, app, id, tx));
+    await publish(context, (tx) =>
+      projectMcpReceipt(context, app, id, tx, true),
+    );
   });
 }

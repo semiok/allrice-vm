@@ -90,6 +90,73 @@ it('projects real search text and only portable citation fields from the pinned 
   expect(assertCurrent).toHaveBeenCalledOnce();
 });
 
+it('removes hosted citations and separates excerpt rules without rewriting Markdown literals', async () => {
+  const { route, call } = fixture();
+  const marker = '\uE200cite\uE202turn0search0\uE202turn12news34\uE201';
+  const otherMarker = '\uE200cite\uE202opaque\uE201';
+  const snippet = 'An uncited excerpt from the search source.';
+  const unchanged = [
+    'Actual Setext heading',
+    '----',
+    '',
+    '| Key | Value |',
+    '| --- | --- |',
+    '| A | B |',
+    '',
+    '~~~ts',
+    marker,
+    '---',
+    '~~~~',
+    '',
+    '    ' + marker,
+    '    ---',
+    '',
+  ];
+  const output = [
+    '[A public source](https://example.org/guide)' + marker,
+    '---' + marker,
+    snippet,
+    '-----',
+    '| last | table row |',
+    '---',
+    ...unchanged,
+    'Example ' +
+      String.fromCharCode(96) +
+      marker +
+      String.fromCharCode(96) +
+      ' ' +
+      otherMarker,
+  ].join('\r\n');
+  call.mockResolvedValueOnce({
+    output,
+    results: [{ url: 'https://example.org/guide', snippet }],
+    truncated: true,
+  });
+
+  await expect(
+    route.search({ query: 'public guide' }, new AbortController().signal),
+  ).resolves.toMatchObject({
+    ok: true,
+    value: {
+      content: [
+        '[A public source](https://example.org/guide)',
+        '',
+        '---',
+        snippet,
+        '',
+        '-----',
+        '| last | table row |',
+        '',
+        '---',
+        ...unchanged,
+        output.split('\r\n').at(-1),
+      ].join('\r\n'),
+      sources: [{ url: 'https://example.org/guide', snippet }],
+      truncated: true,
+    },
+  });
+});
+
 it.each(['slot_resolve', 'slot_renew', 'codex_broker'] as const)(
   'reports the original error at %s',
   async (stage) => {

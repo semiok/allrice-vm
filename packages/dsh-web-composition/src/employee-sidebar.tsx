@@ -406,6 +406,8 @@ export const EmployeeSidebar = memo(function EmployeeSidebar({
       />
       {compact &&
         activePanelId !== null &&
+        activePanelId !== employeeMarketPanel &&
+        activePanelId !== port.vocationalSkillsPanel &&
         typeof document !== 'undefined' &&
         createPortal(
           <div

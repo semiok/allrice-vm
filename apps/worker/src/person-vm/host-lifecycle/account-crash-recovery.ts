@@ -1,4 +1,5 @@
 import {
+  activeDEntryA2Write,
   dEntryHostToolOperationOrigins,
   readDEntryUpgradeBatch,
   readDEntryUpgradeQueue,
@@ -120,9 +121,9 @@ export function createAccountCrashRecovery(input: {
                     // Keep its receipt and check work across the retained VM,
                     // including writes and tools from older Host generations.
                     const [effect] = await tx`
-                      select 1 from allrice_d_entry_a2_write_operations
+                      select 1 from allrice_d_entry_a2_write_operations w
                       where organization_id=${binding.organizationId} and person_id=${binding.personId}
-                        and vm_id=${binding.vmId} and finished_at is null
+                        and vm_id=${binding.vmId} and ${activeDEntryA2Write(tx, 'w')}
                       union all
                       select 1 ${dEntryHostToolOperationOrigins(tx, binding)}
                       limit 1`;
