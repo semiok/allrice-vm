@@ -726,8 +726,8 @@ suite('real AllRice sidebar in installed native profiles', () => {
         name: 'Rice的员工操作',
         exact: true,
       });
-      const togglePaint = () =>
-        toggle.evaluate((button) => {
+      const togglePaint = (row = toggle) =>
+        row.evaluate((button) => {
           const card = button.closest('[data-employee-heading]')!;
           const paint = getComputedStyle(button);
           const before = getComputedStyle(button, '::before');
@@ -776,7 +776,12 @@ suite('real AllRice sidebar in installed native profiles', () => {
             ),
             width: bounds.width,
             height: bounds.height,
-            radius: style.borderTopLeftRadius,
+            radii: [
+              style.borderTopLeftRadius,
+              style.borderTopRightRadius,
+              style.borderBottomRightRadius,
+              style.borderBottomLeftRadius,
+            ],
             icon: getComputedStyle(icon).color,
             primary: getComputedStyle(card).color,
             glyphOffsetX: Math.abs(
@@ -797,7 +802,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
         const style = await actionPaint(action);
         expect.soft(style.width).toBe(24);
         expect.soft(style.height).toBe(24);
-        expect.soft(style.radius).toBe('6px');
+        expect.soft(style.radii).toEqual(['6px', '6px', '6px', '6px']);
         expect.soft(style.icon).toBe(style.primary);
         expect.soft(style.delta).toBeGreaterThanOrEqual(12);
         expect.soft(style.glyphOffsetX).toBeLessThanOrEqual(0.5);
@@ -850,6 +855,16 @@ suite('real AllRice sidebar in installed native profiles', () => {
           .toBe('true');
         await assertFeedback(menu);
         await view.keyboard.press('Escape');
+        const inactive = sidebar
+          .locator('[data-employee-heading="writer"]')
+          .getByRole('treeitem');
+        await view.mouse.move(900, 900);
+        const idleFill = (await togglePaint(inactive)).cardFill;
+        await inactive.hover();
+        const inactiveHover = await togglePaint(inactive);
+        expect.soft(inactiveHover.cardFill).not.toBe(idleFill);
+        expect.soft(inactiveHover.painted).toBe(false);
+        expect.soft(inactiveHover.height).toBe(inactiveHover.cardHeight);
 
         const empty = sidebar.getByRole('region', {
           name: '空员工',

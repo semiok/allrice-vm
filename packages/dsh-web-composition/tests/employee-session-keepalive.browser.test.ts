@@ -1930,9 +1930,11 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await expect
             .poll(() => fromHistory.evaluate((gate) => gate.status()))
             .toEqual({ reads: 0, creations: 1 });
-          await page
-            .locator('[data-employee-entry-status="account-preparing"]')
-            .waitFor();
+          expect(
+            await page
+              .locator('[data-employee-entry-status="account-preparing"]')
+              .count(),
+          ).toBe(0);
           expect(
             await page.locator('[data-allrice-session-draft]').count(),
           ).toBe(0);
@@ -1942,7 +1944,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 `[data-conversation-session="${seeds[9]!.sessionId}"] [data-composer-input][contenteditable="true"]`,
               )
               .isVisible(),
-          ).toBe(false);
+          ).toBe(true);
           await show(9);
           await history(9);
         } finally {

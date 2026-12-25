@@ -2551,6 +2551,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         ).toBe(0);
         expect(request!.failure()).toBeNull();
         expect(blankRoots.size).toBe(0);
+        expect(
+          await nativeConversation(page)
+            .and(
+              page.locator(
+                `[data-conversation-session="${first.root.nativeSessionId}"]`,
+              ),
+            )
+            .isVisible(),
+        ).toBe(true);
         release.resolve();
         await page.clock.resume();
         await wait.waitFor({ state: 'detached' });
@@ -2558,6 +2567,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           '[data-composer-input][contenteditable="true"]',
         );
         await box.waitFor();
+        await expect
+          .poll(() => box.evaluate((input) => input === document.activeElement))
+          .toBe(true);
         expect(blankRoots.size).toBe(1);
         const hidden = await page.evaluate(
           () => window.__f0.selection().thread,
@@ -2645,9 +2657,33 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         expect(Math.abs(heroBox.y - historyBox.y)).toBeLessThanOrEqual(0.5);
         expect(heroBox.width).toBe(historyBox.width);
         expect(heroBox.height).toBe(historyBox.height);
+        const blankThread = await page.evaluate(
+          () => window.__f0.selection().thread,
+        );
         await opener.click();
         await directory.waitFor();
         expect(await opener.count()).toBe(0);
+        await clickSidebarNewSession(
+          directory.getByRole('button', {
+            name: '和 ' + name.b + ' 开新会话',
+            exact: true,
+          }),
+        );
+        await directory.waitFor({ state: 'hidden' });
+        const composer = hero.locator(
+          '[data-composer-input][contenteditable="true"]',
+        );
+        await expect
+          .poll(() =>
+            composer.evaluate((node) => node === document.activeElement),
+          )
+          .toBe(true);
+        expect(await page.evaluate(() => window.__f0.selection().thread)).toBe(
+          blankThread,
+        );
+        expect(blankRoots.size).toBe(1);
+        await opener.click();
+        await directory.waitFor();
         await page.route('**/api/v1/employee-market?*', (route) =>
           route.fulfill({
             json: { materialsScienceEnabled: false, canHire: false, teams: [] },

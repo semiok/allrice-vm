@@ -17,24 +17,18 @@ const parameters = new URLSearchParams(location.search);
 applyTheme(parameters.get('theme') === 'dark' ? 'dark' : 'light');
 
 function Page() {
-  const [workspace, setWorkspace] = useState<Workspace | null>(null);
-  const [scopeId, setScopeId] = useState(() => crypto.randomUUID());
+  const [workspace, setWorkspace] = useState<
+    (Workspace & { loginSessionId: string }) | null
+  >(null);
   const [version, setVersion] = useState(0);
   const [market, setMarket] = useState(true);
   const [sidebar, setSidebar] = useState(innerWidth > 767);
   const refresh = () => setVersion((value) => value + 1);
   useEffect(() => {
     const refreshDirectory = () => setVersion((value) => value + 1);
-    const switchSession = () => setScopeId(crypto.randomUUID());
     window.addEventListener('fixture-directory-changed', refreshDirectory);
-    window.addEventListener('fixture-order-session-changed', switchSession);
-    return () => {
+    return () =>
       window.removeEventListener('fixture-directory-changed', refreshDirectory);
-      window.removeEventListener(
-        'fixture-order-session-changed',
-        switchSession,
-      );
-    };
   }, []);
   useEffect(() => {
     const controller = new AbortController();
@@ -49,8 +43,10 @@ function Page() {
     return () => controller.abort();
   }, [version]);
   const owner = {
-    scopeId,
-    headers: {},
+    scopeId: workspace?.loginSessionId ?? '',
+    headers: {
+      'x-allrice-expected-session-id': workspace?.loginSessionId ?? '',
+    },
     onDirectoryChanged: refresh,
     onEmployeeChanged: refresh,
     onSessionChanged() {},

@@ -179,6 +179,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
         );
         result = Response.json({
           ...workspace,
+          loginSessionId: auth.context!.sessionId,
           writable: true,
           canAdminister: false,
           employeeProfiles: [],
@@ -533,8 +534,25 @@ suite('employee market with Chromium and the real recruitment API', () => {
               'requestfailed',
               (request) => request === paused.request(),
             );
+            const oldLogin = auth.context!.sessionId!;
+            expect(
+              paused.request().headers()['x-allrice-expected-session-id'],
+            ).toBe(oldLogin);
+            auth.context = (await authenticateSession(
+              (await createSession(owner.user.id)).token,
+              {
+                organizationId: owner.organizationId,
+                workspaceId: owner.workspaceId,
+              },
+            ))!;
+            expect(auth.context.sessionId).not.toBe(oldLogin);
+            const stale = await page.request.patch(origin + orderPath, {
+              headers: { origin, 'x-allrice-expected-session-id': oldLogin },
+              data: paused.request().postDataJSON(),
+            });
+            expect(stale.status()).toBe(401);
             await page.evaluate(() =>
-              window.dispatchEvent(new Event('fixture-order-session-changed')),
+              window.dispatchEvent(new Event('fixture-directory-changed')),
             );
             expect((await aborted).failure()?.errorText).toBe(
               'net::ERR_ABORTED',

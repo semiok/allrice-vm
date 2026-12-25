@@ -582,6 +582,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     ...(process.env.ALLRICE_RUN_BROWSER_INTEGRATION === '1'
       ? [
           ['workspace', 'sidebar_login'] as const,
+          ['workspace', 'sidebar_login_rename_first'] as const,
           ['workspace', 'sidebar_login_revoked_handoff'] as const,
         ]
       : []),
@@ -614,7 +615,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     'dispatches a witnessed A5 %s call without a legacy Job (%s)',
     async (kind, outcome) => {
       const revokeHandoff = outcome === 'sidebar_login_revoked_handoff';
-      const sidebarLogin = outcome === 'sidebar_login' || revokeHandoff;
+      const renameFirst = outcome === 'sidebar_login_rename_first';
+      const sidebarLogin =
+        outcome === 'sidebar_login' || renameFirst || revokeHandoff;
       const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
         DATABASE_URL: process.env.ALLRICE_TEST_DATABASE_URL,
@@ -3360,7 +3363,49 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .poll(async () => (await workspace())?.state, { timeout: 8000 })
               .toBe('paused');
             const paused = (await workspace())!;
-            if (!revokeHandoff) {
+            if (renameFirst) {
+              const releaseRename = deferred();
+              const readEmployee = employeeInstances.getEmployeeInstance;
+              let renamePid: number | undefined;
+              const holdRename = vi
+                .spyOn(employeeInstances, 'getEmployeeInstance')
+                .mockImplementation(async (context, id, sql) => {
+                  const employee = await readEmployee(context, id, sql);
+                  // Only the rename transaction sees this uncommitted revision.
+                  if (
+                    sql &&
+                    id === f.a.employeeInstanceId &&
+                    employee.revision === 2 &&
+                    renamePid === undefined
+                  ) {
+                    const [row] = await sql<
+                      { pid: number }[]
+                    >`select pg_backend_pid() as pid`;
+                    renamePid = row!.pid;
+                    await releaseRename.promise;
+                  }
+                  return employee;
+                });
+              const rename = renameSidebarEmployee(f);
+              void rename.catch(() => {});
+              try {
+                await expect
+                  .poll(() => renamePid, { timeout: 8000, interval: 10 })
+                  .toBeTypeOf('number');
+                await expect
+                  .poll(
+                    async () => db`select 1 as waiting from pg_stat_activity
+                  where ${renamePid!}=any(pg_blocking_pids(pid))
+                    and query like '%for share of i,a,u,o,ws,e%'`,
+                    { timeout: 8000, interval: 10 },
+                  )
+                  .not.toEqual([]);
+              } finally {
+                releaseRename.resolve();
+                holdRename.mockRestore();
+                await rename;
+              }
+            } else if (!revokeHandoff) {
               const releaseEmployeeRead = deferred();
               const readEmployee = employeeInstances.getEmployeeInstance;
               let heartbeatPid: number | undefined;

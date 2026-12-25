@@ -2682,8 +2682,7 @@ export function bindEmployeeAccountWorkbench(
             catalogTarget(root) === root.target.nativeSessionId &&
             reusableBlank(root)
           ) {
-            if (native.layout.panelInfo.getSnapshot().activePanelId !== null)
-              native.layout.selectPanel(null);
+            native.layout.selectPanel(null);
             prepareComposer(view, options.prefill);
             return Promise.resolve(view);
           }

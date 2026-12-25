@@ -247,7 +247,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
     let result: Result | undefined;
     let closed = true;
     let outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown';
-    const keepLease = inFlightHeartbeat(async () => {
+    const renewLease = async () => {
       lifetime.throwIfAborted();
       await retrySqlTransaction(
         () => op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 }),
@@ -257,7 +257,8 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
           signal: lifetime,
         },
       );
-    });
+    };
+    const keepLease = inFlightHeartbeat(renewLease);
     const sidebar = sidebarBrowserEnabled();
     const monitor = setInterval(
       () => {
@@ -321,7 +322,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       });
       if (!closed) throw Error('BROWSER_CLOSE_UNCONFIRMED');
       await physical.preparePublication?.(result, execution);
-      await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
+      await renewLease();
       execution.throwIfAborted();
       outcome = 'succeeded';
     } catch {

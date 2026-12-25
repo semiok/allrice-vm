@@ -111,7 +111,10 @@ export type DEntryBusinessAccessRequest = Omit<
   DEntryBusinessRequest,
   'source'
 > &
-  Readonly<{ source: DEntryBusinessSource | DEntryScheduledAdmission }>;
+  Readonly<{
+    source: DEntryBusinessSource | DEntryScheduledAdmission;
+    waitForEmployeeLocks?: true;
+  }>;
 
 export type DEntryEmployeeBusinessOrigin = Readonly<{
   subject: Extract<DEntryExecutionSubject, { kind: 'employee' }>;
@@ -599,7 +602,8 @@ export async function withDEntryBusinessAuthority<T>(
       tx,
       host,
       session.employeeInstanceId,
-      'dispatch',
+      request.waitForEmployeeLocks ? 'publication' : 'dispatch',
+      active,
     );
     // Preserve the employee lookup's domain error for an archived instance.
     const employee = await getEmployeeInstance(
