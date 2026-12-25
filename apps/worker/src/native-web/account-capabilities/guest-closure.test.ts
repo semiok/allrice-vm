@@ -1,6 +1,7 @@
 import { mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { zstdCompressSync } from 'node:zlib';
 import { afterEach, expect, it } from 'vitest';
 import type { NativeWebModelAdapter } from '../launch.js';
 import { setupNativeWebFixture } from '../owner.native.fixture.js';
@@ -84,23 +85,27 @@ it(
     const [header, ...events] = original.split('\n');
     await mkdir(retainedJournal, { recursive: true, mode: 0o700 });
     await writeFile(
-      join(retainedJournal, 'session.v4.jsonl'),
-      [
-        JSON.stringify({ ...JSON.parse(header!), cwd, id: nativeSessionId }),
-        ...events,
-      ].join('\n'),
+      join(retainedJournal, 'session.v4.jsonl.zstd'),
+      zstdCompressSync(
+        [
+          JSON.stringify({ ...JSON.parse(header!), cwd, id: nativeSessionId }),
+          ...events,
+        ].join('\n'),
+      ),
       { mode: 0o600 },
     );
-    const trajectory = await first.owner.readAccountControl(
-      '3'.repeat(64),
-      JSON.stringify({
-        generation: first.accountHost!.generation,
-        command: 'read-thread-trajectory',
-        args: { nativeSessionId, cwd, at: 0 },
-      }),
-      async () => {},
-      AbortSignal.timeout(5_000),
-    );
+    const readTrajectory = (owner: typeof first.owner) =>
+      owner.readAccountControl(
+        '3'.repeat(64),
+        JSON.stringify({
+          generation: first.accountHost!.generation,
+          command: 'read-thread-trajectory',
+          args: { nativeSessionId, cwd, at: 0 },
+        }),
+        async () => {},
+        AbortSignal.timeout(5_000),
+      );
+    const trajectory = await readTrajectory(first.owner);
     expect(trajectory).toMatchObject({
       value: {
         journal: 'available',
@@ -173,6 +178,7 @@ it(
     expect(
       await Promise.all(paths.map((path) => readFile(path, 'utf8'))),
     ).toEqual(staged);
+    await expect(readTrajectory(second.owner)).resolves.toEqual(trajectory);
     await second.owner.close();
     expect(await second.exited).toEqual({ exitCode: 0, timedOut: false });
   },

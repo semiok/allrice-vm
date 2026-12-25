@@ -202,11 +202,21 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
   type VmLease = Parameters<Parameters<Lease>[2]>[0];
   const leaseRow = {
     ...pin,
+    phase: 'cold',
     leaseEpoch: Number(pin.leaseEpoch),
     diskRetained: true,
+    nativeCreated: false,
+    verifiedWebSlotCapacity: null,
     leaseOwner: null,
+    leaseExpiresAt: null,
     egressReceipt: null,
-  } as VmLease['row'];
+    gatewayPorts: [],
+    holds: [],
+    lastActivityAt: target.diagnostic.at,
+    stoppedAt: target.diagnostic.at,
+    idleSince: null,
+    activityObservedAt: null,
+  } satisfies NonNullable<VmLease['row']>;
   const lease = {
     signal,
     ownerToken: '2079ce4f-25ff-4088-871e-5f08c34db50b',
@@ -242,7 +252,7 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
       journalPath: [
         '--work-employees-84ac6304-46d7-45f1-ad72-10846db1e745--',
         pin.nativeSessionId,
-        'session.v4.jsonl',
+        'session.v4.jsonl.zstd',
       ],
       assertStopped: expect.any(Function),
       signal: expect.any(AbortSignal),

@@ -2,7 +2,8 @@ import { mkdir, mkdtemp, realpath, rm, writeFile } from 'node:fs/promises';
 import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { chunkHasVisibleText } from '@deepseek-ai/dsh-llm';
-import { isDeepStrictEqual } from 'node:util';
+import { isDeepStrictEqual, promisify } from 'node:util';
+import { zstdDecompress } from 'node:zlib';
 import {
   SESSION_FORMAT_VERSION,
   type SessionEvent,
@@ -21,6 +22,7 @@ import { currentDshNativeLaunch } from '../harness/dsh-native-artifact.js';
 import { readNativeDiagnosticJournalAt } from '../harness/native-run-diagnostics.js';
 import {
   projectThreadJournal,
+  threadJournalMaxBytes,
   type ThreadJournalProjection,
   type ThreadStreamReader,
 } from '../native-web/account-capabilities/thread-diagnostics/journal.js';
@@ -43,6 +45,8 @@ type ReadHot = (
   focusAt: number,
   signal: AbortSignal,
 ) => Promise<ThreadJournalProjection | null>;
+const decompress = promisify(zstdDecompress);
+const journalName = `session.v${SESSION_FORMAT_VERSION}.jsonl`;
 
 export function createStoppedThreadJournalReader(
   store: Pick<PostgresPersonVmStore, 'withLease'>,
@@ -52,7 +56,7 @@ export function createStoppedThreadJournalReader(
   return async (
     id: string,
     expected: ThreadJournalPin,
-    journalPath: readonly string[],
+    journalDirectory: readonly string[],
     signal: AbortSignal,
   ) => {
     let bytes: Buffer | undefined;
@@ -97,12 +101,28 @@ export function createStoppedThreadJournalReader(
           // The existing physical lease orders mount custody against starts,
           // restore and deletion. Every PG proof ends before the disk I/O.
           await assertStopped();
-          bytes = await maintenance.inspectWorkDiskObject(
-            { vmId: expected.vmId, tier: expected.diskTier },
-            { journalPath, assertStopped, signal: active },
-          );
+          const disk = { vmId: expected.vmId, tier: expected.diskTier };
+          const inspect = (name: string) =>
+            maintenance.inspectWorkDiskObject(disk, {
+              journalPath: [...journalDirectory, name],
+              assertStopped,
+              signal: active,
+            });
+          let compressed = true;
+          try {
+            bytes = await inspect(journalName + '.zstd');
+          } catch (error) {
+            if (
+              !(error instanceof PersonVmError) ||
+              !['PROVIDER_FAILED', 'NOT_FOUND'].includes(error.code)
+            )
+              throw error;
+            await assertStopped();
+            compressed = false;
+            bytes = await inspect(journalName);
+          }
           await assertStopped();
-          return bytes;
+          return { bytes, compressed };
         },
       );
     } catch (error) {
@@ -156,18 +176,28 @@ export function createThreadTrajectorySource(
         )
       )
         return null;
-      const journalPath = [
+      const journalDirectory = [
         `--work-employees-${cwd[1]}--`,
         pin.nativeSessionId,
-        `session.v${SESSION_FORMAT_VERSION}.jsonl`,
       ];
-      const bytes = await readStopped(id, pin, journalPath, signal);
+      const { bytes, compressed } = await readStopped(
+        id,
+        pin,
+        journalDirectory,
+        signal,
+      );
+      let decoded = bytes;
       try {
         if (bytes.length === 0 || bytes.length > 1024 * 1024) return null;
+        if (compressed)
+          decoded = await decompress(bytes, {
+            maxOutputLength: threadJournalMaxBytes,
+          });
+        signal.throwIfAborted();
         const projected = await readOfflineJournal(
           pin,
-          journalPath,
-          bytes,
+          [...journalDirectory, journalName],
+          decoded,
           at,
           signal,
         );
@@ -175,6 +205,7 @@ export function createThreadTrajectorySource(
         return { ...projected, pin: threadJournalPublicationKey(pin) };
       } finally {
         bytes.fill(0);
+        if (decoded !== bytes) decoded.fill(0);
       }
     },
   };
