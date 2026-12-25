@@ -67,3 +67,31 @@ html:has(> head > style[data-allrice-employee-sidebar])
   button[data-context-menu-trigger] {
   display: none;
 }
+
+.allrice-employee-profile
+  :is([data-web='search'], [data-step-process])
+  :is(h1, h2, h3, h4, h5, h6):not([data-chat-group-part='response'] *) {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  font-weight: 600;
+  margin-block: var(--ar-space-2) var(--ar-space-1);
+}
+
+/* rc.4 renders the extra Stop immediately before the waiting Send button.
+ * The standalone Stop is the primary action of an empty running composer. */
+.allrice-employee-profile
+  [data-composer-card]
+  button[type='button']:not([aria-busy]):has(+ button[data-sending]) {
+  background-color: var(--dsw-alias-button-ghost-active-fill);
+  color: var(--dsw-alias-label-primary);
+}
+
+@media (hover: hover) {
+  .allrice-employee-profile
+    [data-composer-card]
+    button[type='button']:not([aria-busy]):has(
+      + button[data-sending]
+    ):hover:not(:disabled) {
+    background-color: var(--dsw-alias-button-ghost-active-hover);
+  }
+}
