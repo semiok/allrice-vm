@@ -601,13 +601,15 @@ export async function withDEntryBusinessAuthority<T>(
       session.employeeInstanceId,
       'dispatch',
     );
-    if (!roster || roster.workspaceId !== session.workspaceId) return deny();
+    // Preserve the employee lookup's domain error for an archived instance.
     const employee = await getEmployeeInstance(
       principal,
       session.employeeInstanceId,
       tx,
     );
     if (
+      !roster ||
+      roster.workspaceId !== session.workspaceId ||
       roster.employeeRevision !== employee.revision ||
       roster.employeeVersionId !== employee.source.employeeVersionId
     )

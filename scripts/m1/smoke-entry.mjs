@@ -39,7 +39,7 @@ export async function startSmokeWork(page, base) {
         ']',
     );
     const employee = sidebar.getByRole('region').filter({ has: row });
-    await employee.hover();
+    await row.hover();
     await employee.getByRole('button', { name: /^和 .+ 开新会话$/ }).click();
     await page.waitForFunction(
       ({ selected, selector, previousNativeId }) => {

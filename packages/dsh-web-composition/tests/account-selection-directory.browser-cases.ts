@@ -13,6 +13,7 @@ import {
   chromium,
   type Browser,
   type BrowserContext,
+  type Frame,
   type Page,
   type Request,
   type Route,
@@ -393,19 +394,21 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               await route.fallback().catch(() => {});
             });
           await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
+            // Only the reloaded document participates in the restore test.
+            const restoringConnection = recovering;
             const upstream = socket.connectToServer();
             const blocked = new Set<string>();
             socket.onMessage((data) => {
               const frame = typeof data === 'string' ? JSON.parse(data) : {};
               const { streamId } = frame;
               if (
-                recovering &&
+                restoringConnection &&
                 frame.type === 'cancel' &&
                 blocked.has(streamId)
               )
                 historyCancels.add(streamId);
               if (
-                recovering &&
+                restoringConnection &&
                 frame.type === 'open' &&
                 frame.endpoint === 'session/follow' &&
                 frame.payload.args.request.address.sessionId ===
@@ -860,8 +863,15 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 root.threadId,
               ]),
             );
-            recovering = true;
-            await page.reload({ waitUntil: 'commit' });
+            const onReload = (frame: Frame) => {
+              if (frame === page.mainFrame()) recovering = true;
+            };
+            page.on('framenavigated', onReload);
+            try {
+              await page.reload({ waitUntil: 'commit' });
+            } finally {
+              page.off('framenavigated', onReload);
+            }
             await page.waitForFunction(() => window.__f0Document?.restoring());
           }
         }
