@@ -2901,6 +2901,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
     report?: () => Promise<void>,
     pool?: typeof isolated.db,
     options: {
+      beforeFirstWriteProof?(signal: AbortSignal): Promise<void>;
       beforePayload?(signal: AbortSignal): Promise<void>;
       beforeTerminal?(signal: AbortSignal): Promise<void>;
       messages?: GenerateOptions['messages'];
@@ -3040,25 +3041,41 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
         writerBackends.add(committedBackend);
         peerWriteCommitted.resolve();
       };
+      const { beforeFirstWriteProof, beforeTerminal } = options;
       const gateway = await gatewayFixture({
         nextBinding: () => call,
         authority: {
           ...execution.authority,
           withAccountModelDispatch: pool ? withPeerRoute : withRoute,
-          ...(options.beforeTerminal && {
+          ...((beforeFirstWriteProof || beforeTerminal) && {
             openDelivery(binding, lifetime) {
               const delivery = execution.authority.openDelivery!(
                 binding,
                 lifetime,
               );
-              if (!delivery?.deliverTerminal)
-                throw Error('Missing terminal delivery');
+              if (
+                !delivery ||
+                (beforeFirstWriteProof && !delivery.firstWriteProof) ||
+                (beforeTerminal && !delivery.deliverTerminal)
+              )
+                throw Error('Missing fixture delivery checkpoint');
               return {
                 ...delivery,
-                async deliverTerminal(active, write) {
-                  await options.beforeTerminal!(active);
-                  return delivery.deliverTerminal!(active, write);
+                get coalescePayload() {
+                  return delivery.coalescePayload;
                 },
+                ...(beforeFirstWriteProof && {
+                  async firstWriteProof(active) {
+                    await beforeFirstWriteProof(active);
+                    return delivery.firstWriteProof!(active);
+                  },
+                }),
+                ...(beforeTerminal && {
+                  async deliverTerminal(active, write) {
+                    await beforeTerminal(active);
+                    return delivery.deliverTerminal!(active, write);
+                  },
+                }),
               };
             },
           }),
@@ -3317,10 +3334,21 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       const operations: Promise<unknown>[] = [];
       const startup = new AbortController();
       const active = AbortSignal.any([caller, startup.signal]);
-      const streams: Promise<unknown>[] = [];
+      const atFirstWrite = new Set<number>();
+      const ready = deferred();
+      const release = deferred();
       try {
-        peers.push(await openModelInboxGateway(sibling, undefined, pool));
-        peers.push(await openModelInboxGateway(other, undefined, pool));
+        for (const [index, model] of [sibling, other].entries()) {
+          peers.push(
+            await openModelInboxGateway(model, undefined, pool, {
+              async beforeFirstWriteProof(checking) {
+                atFirstWrite.add(index);
+                if (atFirstWrite.size === 2) ready.resolve();
+                await waitForPromptFact(release.promise, checking);
+              },
+            }),
+          );
+        }
         active.throwIfAborted();
         const preparation = peers.map((peer) => peer.prepare(active));
         operations.push(...preparation);
@@ -3328,25 +3356,30 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
           Promise.all(preparation),
           AbortSignal.any([active, AbortSignal.timeout(8_000)]),
         );
+        // Finish HTTP startup and intent authorization before blocking the Guest.
+        // The peers still obtain fresh write proofs after the PostgreSQL probes.
+        const streams = peers.map((peer) => peer.collect(false, active));
+        operations.push(...streams);
+        const completed = Promise.all(streams);
+        const premature = completed.then(() => {
+          throw Error('Peer streams finished before the first-write barrier');
+        });
+        await waitForPromptFact(
+          Promise.race([ready.promise, premature]),
+          AbortSignal.any([active, AbortSignal.timeout(8_000)]),
+        );
         await scenario(async (checking) => {
           checking.throwIfAborted();
-          // Start both streams once the Guest is blocked and any PostgreSQL
-          // probes have finished. Their first-write proofs are then fresh when
-          // they borrow the business connections.
           for (const peer of peers) {
             expect(peer.body).toHaveLength(0);
             expect(peer.writerBackends.size).toBe(0);
           }
-          streams.push(...peers.map((peer) => peer.collect(false, active)));
-          operations.push(...streams);
+          release.resolve();
           // Wait for the provider body and the committed PostgreSQL write
           // inside the barrier. Join the full streams after the Guest resumes.
           const firstWrites = Promise.all(peers.map((peer) => peer.firstWrite));
           await waitForPromptFact(
-            Promise.race([
-              firstWrites,
-              Promise.all(streams).then(() => firstWrites),
-            ]),
+            Promise.race([firstWrites, completed.then(() => firstWrites)]),
             checking,
           );
           for (const peer of peers) {
@@ -3355,7 +3388,7 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
             expect(peer.providerWrites).toBe(1);
           }
         });
-        await Promise.all(streams);
+        await completed;
         for (const peer of peers) expect(peer.providerWrites).toBe(1);
       } finally {
         startup.abort();
