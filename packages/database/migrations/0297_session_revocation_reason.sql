@@ -11,3 +11,8 @@ create index allrice_sessions_user_unrevoked
 create index allrice_d_entry_a2_write_account_open
   on allrice_d_entry_a2_write_operations(person_id, organization_id)
   where finished_at is null;
+
+-- Rediscover account-wide freezes committed before a prior attempt timed out.
+create index allrice_d_entry_a2_account_freeze_subject
+  on allrice_d_entry_a2_revocation_freezes(subject_id, organization_id)
+  where scope_kind = 'member' and workspace_id is null;

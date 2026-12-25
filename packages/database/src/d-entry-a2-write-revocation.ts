@@ -656,6 +656,7 @@ export async function withDEntryA2RevocationDrain<T>(
         const scopes = [...committedFreezes.values()];
         try {
           await run(async (tx) => {
+            await tx`set local lock_timeout = '500ms'`;
             await orderRevocation(tx, scopes);
             if ((await openWriteCutoff(tx, scopes)) === null)
               await releaseFreezes(tx, scopes);

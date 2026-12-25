@@ -49,6 +49,7 @@ import {
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
   IdentityError,
+  readAccountDisabledLogin,
   requireDEntryAccountStartupIdentity,
   requireDEntryNativeIdentity,
   findExistingDEntryAccountThread,
@@ -650,13 +651,21 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     selectors,
   } = parsed;
   const identity = { organizationId, sessionId };
-  function entryFailure(status: ReturnType<typeof accountEntryFailureStatus>) {
+  async function entryFailure(
+    status: ReturnType<typeof accountEntryFailureStatus>,
+  ) {
+    const frozen = await readAccountDisabledLogin({
+      token,
+      personId: context.actor.id,
+    }).catch(() => undefined);
+    if (frozen && frozen === sessionId)
+      return reply(
+        dEntryErrorResponse(new IdentityError('account_disabled', frozen)),
+      );
     return reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
-        ...(status === 'sign-in' && {
-          headers: { [accountEntrySessionHeader]: sessionId },
-        }),
+        headers: { [accountEntrySessionHeader]: sessionId },
       }),
     );
   }

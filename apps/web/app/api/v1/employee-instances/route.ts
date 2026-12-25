@@ -1,4 +1,5 @@
 import {
+  bindDEntryResourceHttpPublication,
   DataAccessError,
   createEmployeeInstance,
   listEmployeeHub,
@@ -34,16 +35,19 @@ export async function GET(request: Request) {
       );
       if (expectedViewer && expectedViewer !== context.actor.id)
         throw new DataAccessError('authorization_denied');
-      return Response.json(
-        await listHistoricalEmployeeInstances(
-          context,
-          workspaceId ?? context.workspaceId ?? '',
-          query.get('beforeId') ?? undefined,
-        ),
-        { headers },
+      const scope = workspaceId ?? context.workspaceId ?? '';
+      const result = await listHistoricalEmployeeInstances(
+        context,
+        scope,
+        query.get('beforeId') ?? undefined,
       );
+      bindDEntryResourceHttpPublication(context, { workspaceId: scope });
+      return Response.json(result, { headers });
     }
     const hub = await listEmployeeHub(context, workspaceId);
+    bindDEntryResourceHttpPublication(context, {
+      workspaceId: hub.workspaceId,
+    });
     return Response.json({
       instances: hub.assignments.flatMap((a) => a.instances ?? []),
     });
@@ -69,10 +73,16 @@ export async function POST(request: Request) {
       (expectedSession !== null && expectedSession !== context.sessionId)
     )
       throw new DataAccessError('authentication_required');
-    return Response.json(
-      { instance: await createEmployeeInstance(context, await request.json()) },
-      { status: 201, headers },
+    const instance = await createEmployeeInstance(
+      context,
+      await request.json(),
     );
+    bindDEntryResourceHttpPublication(
+      context,
+      { workspaceId: instance.workspaceId },
+      true,
+    );
+    return Response.json({ instance }, { status: 201, headers });
   } catch (error) {
     const response = employeeHubErrorResponse(error, { lockUnavailable: true });
     response.headers.set('cache-control', headers['cache-control']);

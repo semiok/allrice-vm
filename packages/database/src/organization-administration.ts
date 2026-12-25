@@ -398,6 +398,9 @@ export async function setOrganizationAccountStatus(
         select organization_id from allrice_memberships where user_id=${userId} and active
         union select organization_id from allrice_d_entry_a2_write_operations
           where person_id=${userId} and finished_at is null
+        union select organization_id from allrice_d_entry_a2_revocation_freezes
+          where subject_id=${userId}
+            and scope_kind='member' and workspace_id is null
         union select ${id}::uuid`;
         await requireDEntryA2RevocationDrain(
           tx,

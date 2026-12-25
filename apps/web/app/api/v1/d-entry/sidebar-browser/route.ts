@@ -10,6 +10,7 @@ import {
   DataAccessError,
   IdentityError,
   browserControlEnabled,
+  bindDEntryResourceHttpPublication,
   readDEntrySidebarBrowserStatus,
   clearSidebarBrowserLogins,
   listSidebarBrowserLogins,
@@ -115,6 +116,7 @@ export async function GET(request: Request) {
     if (!readingLogins && !browserControlEnabled())
       throw new DataAccessError('not_found');
     const { context, identity, target } = await selected(request, params);
+    bindDEntryResourceHttpPublication(context, sidebarPublication(identity));
     if (readingLogins) {
       return Response.json(
         { logins: await listSidebarBrowserLogins(context) },
@@ -144,6 +146,22 @@ export async function GET(request: Request) {
   } catch (error) {
     return problem(error);
   }
+}
+
+function sidebarPublication(
+  identity: Awaited<ReturnType<typeof selected>>['identity'],
+) {
+  return {
+    workspaceId: identity.workspaceId,
+    sources: [
+      {
+        employeeInstanceId: identity.employeeInstanceId,
+        employeeRevision: identity.employeeRevision,
+        employeeVersionId: identity.employeeVersionId,
+        ...(identity.threadId && { threadId: identity.threadId }),
+      },
+    ],
+  };
 }
 
 const loginBodyBytes = 1024;
@@ -194,12 +212,15 @@ export async function POST(request: Request) {
   try {
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
-    const { context } = await selected(request);
+    const { context, identity } = await selected(request);
     const { origin } = await readLoginBody(request);
-    return Response.json(
-      { logins: await clearSidebarBrowserLogins(context, origin) },
-      { headers },
+    const logins = await clearSidebarBrowserLogins(context, origin);
+    bindDEntryResourceHttpPublication(
+      context,
+      sidebarPublication(identity),
+      true,
     );
+    return Response.json({ logins }, { headers });
   } catch (error) {
     return problem(error);
   }

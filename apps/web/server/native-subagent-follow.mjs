@@ -162,6 +162,9 @@ export function createNativeSubagentFollowGateway({
             personId: UuidSchema.parse(
               response.headers[nativeFollowPersonHeader],
             ),
+            organizationId: headers['x-allrice-organization-id'],
+            workspaceId: headers['x-allrice-workspace-id'],
+            sessionId: decodeURIComponent(url.pathname.split('/')[4]),
           };
           abort.signal.throwIfAborted();
           wss.handleUpgrade(req, socket, head, (peer) => {
@@ -194,11 +197,8 @@ export function createNativeSubagentFollowGateway({
             ws.close(accountDisabledSocketCode, error.loginSessionId);
             await closed;
             clearTimeout(deadline);
-          } else if (
-            error instanceof DataAccessError &&
-            error.code === 'authentication_required'
-          ) {
-            ws.close(4401);
+          } else if (error instanceof DataAccessError) {
+            ws.close(error.code === 'authentication_required' ? 4401 : 4403);
           } else ws.terminate();
         } finally {
           response?.destroy();

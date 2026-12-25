@@ -690,6 +690,16 @@ export function createDEntryNativeGateway({
                 response.headers.get(accountEntrySessionHeader),
               ),
               personId: identity.personId,
+              organizationId: identity.organizationId,
+              workspaceId: identity.workspaceId,
+              sources: [
+                {
+                  employeeInstanceId: identity.employeeInstanceId,
+                  employeeRevision: identity.employeeRevision,
+                  employeeVersionId: identity.employeeVersionId,
+                  ...(identity.threadId && { threadId: identity.threadId }),
+                },
+              ],
             };
           }
           const base = new URL(

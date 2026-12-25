@@ -1,5 +1,6 @@
 'use client';
 
+import { flushSync } from 'react-dom';
 import {
   IconWarningOutlineRegular,
   Toast,
@@ -16,9 +17,10 @@ import {
   finishFallbackLoginDraftCleanup,
   createAuthAuthoritySourceId,
   subscribeAuthEpoch,
+  readBrowserLoginReceipt,
 } from '../../lib/d-entry/auth-authority-broadcast';
 import {
-  confirmAccountDisabledLogin,
+  presentAccountDisabledIntent,
   takeAccountDisabledIntent,
 } from '../../lib/d-entry/auth-revocation-boundary';
 import { loginDestination } from '../../lib/portal/login-destination';
@@ -70,11 +72,16 @@ export function LoginForm(props: {
     revokedIntent.current ??= takeAccountDisabledIntent() ?? null;
     const intent = revokedIntent.current;
     if (intent)
-      void confirmAccountDisabledLogin(intent, signal).then((disabled) => {
-        if (signal.aborted || revokedIntent.current !== intent) return;
-        revokedIntent.current = null;
-        if (disabled) setDisabledToast(true);
-      });
+      void presentAccountDisabledIntent(intent, signal, () => {
+        if (revokedIntent.current !== intent) return false;
+        flushSync(() => setDisabledToast(true));
+        return true;
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (!signal.aborted && revokedIntent.current === intent)
+            revokedIntent.current = null;
+        });
     return () => controller.abort();
   }, []);
 
@@ -87,12 +94,6 @@ export function LoginForm(props: {
     const handoff = fallback.handoff();
     setShowPassword(handoff.showPassword);
     if (handoff.error === accountDisabledLoginMessage) {
-      const notice =
-        formRef.current?.querySelector<HTMLElement>('[data-lf=err]');
-      if (notice) {
-        notice.textContent = ' ';
-        notice.hidden = true;
-      }
       if (authChanges.current === fallbackAuthVersion.current)
         setDisabledToast(true);
     } else if (handoff.error) setError(handoff.error);
@@ -114,6 +115,7 @@ export function LoginForm(props: {
     event.preventDefault();
     if (!ready || pending) return;
     const authVersion = authChanges.current;
+    const receipt = readBrowserLoginReceipt();
     revokedIntent.current = null;
     setPending(true);
     setError('');
@@ -170,7 +172,11 @@ export function LoginForm(props: {
       } else {
         const body = await response.json().catch(() => null);
         if (isAccountDisabledLoginFailure(response.status, body?.error?.code)) {
-          if (authChanges.current === authVersion) setDisabledToast(true);
+          if (
+            authChanges.current === authVersion &&
+            receipt === readBrowserLoginReceipt()
+          )
+            setDisabledToast(true);
         } else {
           setError(loginFailure(response.status, body?.error?.code, entry));
         }

@@ -356,6 +356,57 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     30_000,
   );
 
+  it('clears the old Feishu form without accepting a replacement administrator login', async () => {
+    const admin = (await authenticateSession(adminToken))!;
+    const replacement = await createSession(admin.actor.id);
+    const company = await createManagedOrganization(admin, {
+      name: '飞书表单会话隔离',
+    });
+    const context = await browser.newContext();
+    await context.addCookies([
+      { name: 'fixture_session', value: adminToken, url: origin },
+    ]);
+    const page = await context.newPage();
+    try {
+      await page.goto(origin);
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await page.getByRole('tab', { name: '应用与电脑' }).click();
+      const section = page.getByRole('region', { name: '企业飞书应用' });
+      await section.getByLabel('App ID').fill('cli_oldeditor');
+      await section
+        .getByLabel('App Secret')
+        .fill('stale-editor-fixture-secret');
+      await context.addCookies([
+        { name: 'fixture_session', value: replacement.token, url: origin },
+      ]);
+      const refused = page.waitForResponse(
+        (response) =>
+          response.url().endsWith('/feishu-app') &&
+          response.request().method() === 'PUT',
+      );
+      await section.getByRole('button', { name: '校验并保存' }).click();
+      expect((await refused).status()).toBe(401);
+      await section
+        .getByRole('alert')
+        .filter({ hasText: '登录已过期' })
+        .waitFor();
+      expect(await section.getByLabel('App Secret').count()).toBe(0);
+      const view = await context.request.get(
+        origin +
+          '/api/v1/admin/organizations/' +
+          company.organizationId +
+          '/feishu-app',
+      );
+      expect(await view.json()).toEqual({
+        appId: null,
+        enabled: false,
+        revision: 0,
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
   it.each([1440, 390])(
     'shows organization AI instances and exact shared detail/file boundaries (%i)',
     async (width) => {

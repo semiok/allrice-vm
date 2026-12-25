@@ -259,10 +259,12 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
     }
   });
 
-  it.each(['json', 'sse', 'sse already open'])(
-    'suppresses %s events staged behind backpressure when the login is frozen',
+  it.each(['json', 'sse', 'sse already open', 'json workspace revoked'])(
+    'suppresses %s events staged behind backpressure after authority changes',
     async (format) => {
       const f = await seed(null, 'fixture');
+      const membershipRevoked = format === 'json workspace revoked';
+      const jsonReply = format.startsWith('json');
       const login = await createSession(f.user);
       auth.context = (await authenticateSession(login.token, {
         organizationId: f.org,
@@ -313,7 +315,7 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
               'close',
               () => void reply.body?.cancel().catch(() => {}),
             );
-            if (format === 'json') response.end(chunk.value);
+            if (jsonReply) response.end(chunk.value);
             else response.write(chunk.value);
             void release.then(() => {
               blocked = false;
@@ -336,20 +338,34 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
         `http://127.0.0.1:${address.port}/api/v1/runs/${f.run}/events`,
       );
       url.searchParams.set('workspaceId', f.workspace);
-      if (format === 'json') url.searchParams.set('format', 'json');
+      if (jsonReply) url.searchParams.set('format', 'json');
       const pending = fetch(url, { signal: aborted.signal });
       void pending.catch(() => {});
       try {
         await queued;
-        await db.db.begin(async (tx) => {
-          await tx`update allrice_users set status='disabled' where id=${f.user}`;
-          await tx`update allrice_sessions set revoked_at=clock_timestamp(),
-            revocation_reason='account_disabled' where id=${login.id}`;
-        });
+        if (membershipRevoked) {
+          await db.db`update allrice_memberships set active=false
+            where user_id=${f.user} and organization_id=${f.org}`;
+        } else {
+          await db.db.begin(async (tx) => {
+            await tx`update allrice_users set status='disabled' where id=${f.user}`;
+            await tx`update allrice_sessions set revoked_at=clock_timestamp(),
+              revocation_reason='account_disabled' where id=${login.id}`;
+          });
+        }
         allowWrite();
         const reply = await pending;
         const body = await reply.text();
         expect(body).not.toContain('protected-final-sink-marker');
+        if (membershipRevoked) {
+          expect(reply.status).toBe(403);
+          expect(body).toContain('AUTHORIZATION_DENIED');
+          expect(body).not.toContain('ACCOUNT_DISABLED');
+          expect(
+            await db.db`select revoked_at from allrice_sessions where id=${login.id}`,
+          ).toEqual([{ revoked_at: null }]);
+          return;
+        }
         expect(body).toContain('ACCOUNT_DISABLED');
         if (format === 'sse already open') {
           expect(reply.status).toBe(200);

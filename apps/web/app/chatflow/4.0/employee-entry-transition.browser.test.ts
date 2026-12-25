@@ -1515,6 +1515,54 @@ suite('4.1 single-document workbench entry', () => {
     }
   }, 15_000);
 
+  it('does not acquire a replacement login on behalf of an unbound denied page', async () => {
+    const page = await browser.newPage();
+    const origin = 'http://entry.test';
+    const logoutCalls: string[] = [];
+    let visited = 0;
+    try {
+      await page.route(origin + '/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (path === '/api/v1/auth/logout' || path === '/api/v1/auth/session')
+          logoutCalls.push(path);
+        if (path.startsWith('/api/')) return route.fulfill({ status: 403 });
+        visited++;
+        return route.fulfill({
+          contentType: 'text/html',
+          body: '<div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
+        });
+      });
+      await page.goto(origin);
+      const replacement = crypto.randomUUID();
+      await page
+        .context()
+        .addCookies([
+          {
+            name: 'allrice_session',
+            value: replacement,
+            url: origin,
+            httpOnly: true,
+          },
+        ]);
+      await page.getByRole('button', { name: '退出登录' }).click();
+      await expect.poll(() => visited).toBe(2);
+      expect(logoutCalls).toEqual([]);
+      expect(await page.context().cookies(origin)).toContainEqual(
+        expect.objectContaining({
+          name: 'allrice_session',
+          value: replacement,
+        }),
+      );
+    } finally {
+      await page.close();
+    }
+  });
+
   it.each(['opening', 'initial-setup'] as const)(
     'can retry or revoke the current login after VM preparation fails for %s',
     async (kind) => {

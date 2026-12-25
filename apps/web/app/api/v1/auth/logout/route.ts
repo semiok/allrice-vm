@@ -2,7 +2,10 @@ import { cookies } from 'next/headers';
 
 import { IdentityError, revokeSession } from '@allrice/database';
 import { authenticationRequiredProblem } from '../../../../../lib/api-error-response';
-import { revokedLoginSessionHeader } from '../../../../../lib/d-entry/auth-authority-broadcast';
+import {
+  browserLoginReceiptCookie,
+  revokedLoginSessionHeader,
+} from '../../../../../lib/d-entry/auth-authority-broadcast';
 
 import {
   getRequestContext,
@@ -42,6 +45,11 @@ export async function POST(request: Request) {
     return new Response(null, { status: 204, headers });
   cookieStore.set(sessionCookieName, '', {
     ...sessionCookieOptions,
+    expires: new Date(0),
+  });
+  cookieStore.set(browserLoginReceiptCookie, '', {
+    ...sessionCookieOptions,
+    httpOnly: false,
     expires: new Date(0),
   });
   cookieStore.set(portalSessionCookieName, '', {

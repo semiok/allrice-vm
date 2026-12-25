@@ -1,17 +1,23 @@
 /* global AbortController */
 import { Buffer } from 'node:buffer';
+import { randomUUID } from 'node:crypto';
 import { once } from 'node:events';
 import { URL } from 'node:url';
-import { accountDisabledCode } from '@allrice/contracts';
 import {
+  accountDisabledCode,
+  withheldWriteReceiptHeader,
+} from '@allrice/contracts';
+import {
+  DataAccessError,
+  IdentityError,
   publishCurrentDEntryLogins,
   readAccountDisabledLogin,
   withDEntryLoginHttpPublication,
 } from '@allrice/database';
 import { accountDisabledReply } from '../lib/api-problem.ts';
 
-const eventsPath =
-  /^\/api\/v1\/(?:runs\/[^/]+\/events|sessions\/[^/]+\/subagents)\/?$/u;
+const protectedPath =
+  /^\/api\/v1\/(?:runs\/[^/]+\/events|sessions\/[^/]+\/subagents|d-entry\/sidebar-browser|employee-instances|admin\/organizations\/[^/]+\/people\/[^/]+\/status)\/?$/u;
 
 export function handleDEntryLoginHttp(
   request,
@@ -28,7 +34,7 @@ export function handleDEntryLoginHttp(
   } catch {
     return handle();
   }
-  if (request.method !== 'GET' || !eventsPath.test(path)) return handle();
+  if (!protectedPath.test(path)) return handle();
 
   return withDEntryLoginHttpPublication((current) => {
     const stop = new AbortController();
@@ -43,7 +49,11 @@ export function handleDEntryLoginHttp(
     let pending = Promise.resolve();
 
     const protectedReply = () =>
-      !writing && current() && response.statusCode === 200;
+      !writing &&
+      current() &&
+      response.statusCode >= 200 &&
+      response.statusCode < 300 &&
+      response.statusCode !== 204;
 
     function native(send) {
       writing = true;
@@ -54,11 +64,21 @@ export function handleDEntryLoginHttp(
       }
     }
 
-    async function deny(login, unavailable = false) {
+    async function deny(login, error) {
       stopped = true;
-      const frozen = unavailable
-        ? undefined
-        : await readDisabled(login).catch(() => undefined);
+      let status = 401;
+      let frozen;
+      if (error instanceof IdentityError && error.code === 'account_disabled') {
+        frozen = error.loginSessionId;
+      } else if (error instanceof DataAccessError) {
+        status =
+          error.code === 'authentication_required'
+            ? 401
+            : error.code === 'not_found'
+              ? 404
+              : 403;
+      } else if (error) status = 503;
+      else frozen = await readDisabled(login).catch(() => undefined);
       if (stop.signal.aborted || response.destroyed || response.writableEnded)
         return;
       native(() => {
@@ -86,20 +106,25 @@ export function handleDEntryLoginHttp(
           response.removeHeader(name);
         const failure = frozen && accountDisabledReply(frozen);
         response.statusMessage = undefined;
-        head(
-          failure?.status ?? (unavailable ? 503 : 401),
-          failure?.headers ?? {
-            'cache-control': 'private, no-store',
-            'content-type': 'application/json',
-          },
-        );
+        head(failure?.status ?? status, {
+          'cache-control': 'private, no-store',
+          'content-type': 'application/json',
+          ...failure?.headers,
+          ...(login.committedWrite && { [withheldWriteReceiptHeader]: '1' }),
+        });
         end(
           JSON.stringify(
             failure?.body ?? {
               error: {
-                code: unavailable
-                  ? 'TEMPORARILY_UNAVAILABLE'
-                  : 'AUTHENTICATION_REQUIRED',
+                code:
+                  {
+                    401: 'AUTHENTICATION_REQUIRED',
+                    403: 'AUTHORIZATION_DENIED',
+                    404: 'RESOURCE_NOT_FOUND',
+                  }[status] ?? 'DEPENDENCY_UNAVAILABLE',
+                message: 'The selected response is unavailable',
+                requestId: randomUUID(),
+                retryable: status === 503,
               },
             },
           ),
@@ -116,17 +141,22 @@ export function handleDEntryLoginHttp(
             await once(response, 'drain', { signal: stop.signal });
           let handedOff = false;
           let ready = false;
-          await publish([login], stop.signal, (live) => {
+          const write = () => {
             stop.signal.throwIfAborted();
-            if (!live.has(login.loginSessionId) || response.destroyed) return;
+            if (response.destroyed) return;
             handedOff = true;
             ready = native(send);
-          });
+          };
+          if (login.publish) await login.publish(stop.signal, write);
+          else
+            await publish([login], stop.signal, (live) => {
+              if (live.has(login.loginSessionId)) write();
+            });
           if (!handedOff) await deny(login);
           else if (notifyDrain && ready && !response.destroyed)
             response.emit('drain');
         })
-        .catch(() => deny(login, true));
+        .catch((error) => deny(login, error));
     }
 
     response.writeHead = (status, reason, headers) => {

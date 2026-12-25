@@ -133,7 +133,12 @@ it('drops a pending native follow frame and closes with its frozen login', async
   peer.on('message', (frame) => data.push(frame));
   const closed = once(peer, 'close');
   try {
-    expect(await waiting.promise).toEqual(login);
+    expect(await waiting.promise).toEqual({
+      ...login,
+      organizationId: 'org',
+      workspaceId: 'workspace',
+      sessionId: 'parent',
+    });
   } finally {
     release.resolve();
   }

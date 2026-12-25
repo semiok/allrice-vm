@@ -4,7 +4,12 @@ import {
   sessionRevocationReasonHeader,
   UuidSchema,
 } from '@allrice/contracts';
-import { broadcastAuthEpoch, readAuthEpoch } from './auth-authority-broadcast';
+import {
+  broadcastAuthEpoch,
+  markAccountDisabledToastShown,
+  readAuthEpoch,
+  readBrowserLoginReceipt,
+} from './auth-authority-broadcast';
 
 const intentKey = 'allrice:account-disabled-login';
 const exits = new Map<string, Promise<boolean>>();
@@ -45,6 +50,30 @@ export async function confirmAccountDisabledLogin(
   return !!response && accountDisabledLoginId(response) === loginSessionId;
 }
 
+export async function presentAccountDisabledIntent(
+  loginSessionId: string,
+  signal: AbortSignal,
+  show: () => boolean,
+) {
+  const receipt = readBrowserLoginReceipt();
+  if (!(await confirmAccountDisabledLogin(loginSessionId, signal))) return;
+  const claim = () => {
+    if (
+      signal.aborted ||
+      readBrowserLoginReceipt() !== receipt ||
+      readAuthEpoch(loginSessionId)?.toastShown
+    )
+      return;
+    if (show()) markAccountDisabledToastShown(loginSessionId);
+  };
+  if (typeof navigator.locks?.request === 'function')
+    await navigator.locks.request(
+      'allrice:account-disabled-toast:' + loginSessionId,
+      claim,
+    );
+  else claim();
+}
+
 /** The server already revoked the cookie's login. Retire the matching browser
  * documents without issuing logout or changing the shared cookie. */
 export function retireAccountDisabledLogin(
@@ -58,17 +87,25 @@ export function retireAccountDisabledLogin(
   if (existing) return existing;
   const exit = (async () => {
     const epoch = readAuthEpoch()?.epoch;
+    const receipt = readBrowserLoginReceipt();
     if (!(await confirmAccountDisabledLogin(loginSessionId))) return false;
     const navigate = () => {
       const current = readAuthEpoch();
-      if (current?.kind === 'login' && current.epoch !== epoch) return false;
+      if (
+        readBrowserLoginReceipt() !== receipt ||
+        (current?.kind === 'login' && current.epoch !== epoch)
+      )
+        return false;
       options.onRetire?.();
-      if (readAuthEpoch(loginSessionId)?.kind !== 'account-disabled') {
+      const previous = readAuthEpoch(loginSessionId);
+      if (!previous?.toastShown) {
         try {
           sessionStorage.setItem(intentKey, loginSessionId);
         } catch {
-          // The login remains revoked even when local storage is blocked.
+          // The login remains revoked even when sessionStorage is unavailable.
         }
+      }
+      if (previous?.kind !== 'account-disabled') {
         broadcastAuthEpoch(
           'account-disabled',
           options.sourceId,

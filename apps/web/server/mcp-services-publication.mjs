@@ -27,10 +27,10 @@ export function handleMcpServicesHttpPublication(request, response, handle) {
     (request.method === 'GET' &&
       (path === directory ||
         oauthCallback.test(path) ||
-        organizationFeishu.test(path) ||
         pendingReceipt.test(path))) ||
     (['GET', 'POST'].includes(request.method) && operationReceipt.test(path)) ||
-    (['GET', 'PUT'].includes(request.method) && employeeMatrix.test(path)) ||
+    (['GET', 'PUT'].includes(request.method) &&
+      (employeeMatrix.test(path) || organizationFeishu.test(path))) ||
     (request.method === 'POST' && connect.test(path)) ||
     (request.method === 'DELETE' && connection.test(path))
   ))

@@ -1,4 +1,5 @@
 import {
+  bindDEntryAdminHttpPublication,
   DataAccessError,
   IdentityError,
   EmployeeAccessBusyError,
@@ -95,6 +96,7 @@ export async function organizationAdministrationHttp(
                     userId,
                     input,
                   );
+    if (action === 'status') bindDEntryAdminHttpPublication(context);
     return Response.json(result, {
       headers,
       status:

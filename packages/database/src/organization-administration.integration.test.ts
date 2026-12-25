@@ -34,6 +34,7 @@ import {
   organizationFeishuSecretAAD,
   readOrganizationFeishuSettings,
 } from './mcp-services/organization-apps.ts';
+import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 import { encryptionKey, unseal } from './mcp-credentials.ts';
 
 const integration =
@@ -265,72 +266,83 @@ integration('MET-161 company and employee account administration', () => {
     expect(events.length).toBeGreaterThan(2);
     expect(JSON.stringify(events)).not.toMatch(/@123|changed-password|scrypt/);
   });
-  it('drains an account across organizations before committing and fences staged batches', async () => {
-    const a = await company(),
-      b = await company();
-    const e = await employee(a.organizationId),
-      other = await employee(b.organizationId);
-    const login = await createSession(e.userId);
-    const otherLogin = await createSession(other.userId);
-    const unfinished = randomUUID();
-    await fixture.db`insert into allrice_d_entry_a2_write_operations
+  it.each([false, true])(
+    'drains an account across organizations and retains coverage after a timeout (%s)',
+    async (timeout) => {
+      const a = await company(),
+        b = await company();
+      const e = await employee(a.organizationId),
+        other = await employee(b.organizationId);
+      const login = await createSession(e.userId);
+      const otherLogin = await createSession(other.userId);
+      const unfinished = randomUUID();
+      await fixture.db`insert into allrice_d_entry_a2_write_operations
       (operation_id,organization_id,workspace_id,person_id,employee_instance_id,employee_id,
        vm_id,instance_id,lease_epoch,generation,job_id,native_session_id)
       values(${unfinished},${b.organizationId},${b.defaultWorkspaceId},${e.userId},
         ${randomUUID()},${randomUUID()},${randomUUID()},${randomUUID()},1,${randomUUID()},'job','session')`;
-    const [before] = (await listOrganizationPeople(admin, a.organizationId))
-      .people;
-    const answer = setOrganizationAccountStatus(
-      admin,
-      a.organizationId,
-      e.userId,
-      {
-        active: false,
-        expectedVersion: before!.version,
-      },
-    );
-    const prematureCommit = answer.then(() => {
-      throw Error('Account status committed before its writer joined');
-    });
-    void prematureCommit.catch(() => {});
-    try {
-      await Promise.race([
-        prematureCommit,
-        vi.waitFor(
-          async () => {
-            const scopes =
-              await fixture.db`select organization_id from allrice_d_entry_a2_revocation_freezes
-            where scope_kind='member' and subject_id=${e.userId} order by organization_id`;
-            expect(
-              scopes.map(({ organization_id }) => organization_id),
-            ).toEqual([a.organizationId, b.organizationId].sort());
-          },
-          { timeout: 1_500, interval: 20 },
-        ),
-      ]);
-      expect(await authenticateSession(login.token)).not.toBeNull();
-      await fixture.db`update allrice_d_entry_a2_write_operations
-        set finished_at=clock_timestamp(),completion_kind='guest-joined' where operation_id=${unfinished}`;
-      await expect(answer).resolves.toMatchObject({
-        person: { status: 'disabled' },
-      });
-      const delivered: string[] = [];
-      await publishCurrentDEntryLogins(
-        [
-          { personId: e.userId, loginSessionId: login.id },
-          { personId: other.userId, loginSessionId: otherLogin.id },
-        ],
-        AbortSignal.timeout(1_500),
-        (current) => delivered.push(...current),
+      const [before] = (await listOrganizationPeople(admin, a.organizationId))
+        .people;
+      const answer = setOrganizationAccountStatus(
+        admin,
+        a.organizationId,
+        e.userId,
+        {
+          active: false,
+          expectedVersion: before!.version,
+        },
       );
-      expect(delivered).toEqual([otherLogin.id]);
-      expect(
-        await fixture.db`select * from allrice_d_entry_a2_revocation_freezes where subject_id=${e.userId}`,
-      ).toHaveLength(0);
-    } finally {
-      await answer.catch(() => {});
-    }
-  });
+      const prematureCommit = answer.then(() => {
+        throw Error('Account status committed before its writer joined');
+      });
+      void prematureCommit.catch(() => {});
+      try {
+        await Promise.race([
+          prematureCommit,
+          vi.waitFor(
+            async () => {
+              const scopes =
+                await fixture.db`select organization_id from allrice_d_entry_a2_revocation_freezes
+            where scope_kind='member' and subject_id=${e.userId} order by organization_id`;
+              expect(
+                scopes.map(({ organization_id }) => organization_id),
+              ).toEqual([a.organizationId, b.organizationId].sort());
+            },
+            { timeout: 1_500, interval: 20 },
+          ),
+        ]);
+        expect(await authenticateSession(login.token)).not.toBeNull();
+        if (timeout)
+          await expect(answer).rejects.toBeInstanceOf(EmployeeAccessBusyError);
+        await fixture.db`update allrice_d_entry_a2_write_operations
+        set finished_at=clock_timestamp(),completion_kind='guest-joined' where operation_id=${unfinished}`;
+        const result = timeout
+          ? setOrganizationAccountStatus(admin, a.organizationId, e.userId, {
+              active: false,
+              expectedVersion: before!.version,
+            })
+          : answer;
+        await expect(result).resolves.toMatchObject({
+          person: { status: 'disabled' },
+        });
+        const delivered: string[] = [];
+        await publishCurrentDEntryLogins(
+          [
+            { personId: e.userId, loginSessionId: login.id },
+            { personId: other.userId, loginSessionId: otherLogin.id },
+          ],
+          AbortSignal.timeout(1_500),
+          (current) => delivered.push(...current),
+        );
+        expect(delivered).toEqual([otherLogin.id]);
+        expect(
+          await fixture.db`select * from allrice_d_entry_a2_revocation_freezes where subject_id=${e.userId}`,
+        ).toHaveLength(0);
+      } finally {
+        await answer.catch(() => {});
+      }
+    },
+  );
 
   it('rechecks the issuer after acquiring the account lock before freezing any sessions', async () => {
     const c = await company();
@@ -401,6 +413,10 @@ integration('MET-161 company and employee account administration', () => {
         gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),gen_random_uuid(),1,gen_random_uuid(),
         'budget-job','budget-session' from generate_series(1,4096)`;
     await db`analyze allrice_d_entry_a2_write_operations`;
+    await db`insert into allrice_d_entry_a2_revocation_freezes
+      (organization_id,scope_kind,subject_id,cutoff,retry_until)
+      select ${companyId},'member',gen_random_uuid(),1,clock_timestamp() from generate_series(1,4096)`;
+    await db`analyze allrice_d_entry_a2_revocation_freezes`;
     await db`insert into allrice_sessions(user_id,token_hash,expires_at)
       select ${admin.actor.id},replace(gen_random_uuid()::text||gen_random_uuid()::text,'-',''),
         now()+interval '1 day' from generate_series(1,4096)`;
@@ -475,12 +491,16 @@ integration('MET-161 company and employee account administration', () => {
     expect(JSON.stringify(plan)).toContain(
       'allrice_d_entry_a2_write_account_open',
     );
+    expect(JSON.stringify(plan)).toContain(
+      'allrice_d_entry_a2_account_freeze_subject',
+    );
     console.info('[account-freeze] PostgreSQL sample', {
       sizes: [0, 1, 8, 50],
       counts,
       elapsedMs,
       openWriteRows: 4096,
       unrevokedSessionRows: 4096,
+      accountFreezeRows: 4096,
     });
   });
 
@@ -598,16 +618,15 @@ integration('MET-161 company and employee account administration', () => {
     try {
       await expect(toggle(2, false, '')).resolves.toMatchObject({
         enabled: false,
-        revision: 2,
+        revision: 3,
       });
       await expect(
         fixture.db.begin(async (tx) =>
           lockFeishuApp(tx, a.organizationId, binding),
         ),
       ).rejects.toMatchObject({ code: 'MCP_PROVIDER_NOT_CONFIGURED' });
-      await expect(toggle(2, true)).resolves.toMatchObject({
-        enabled: true,
-        revision: 3,
+      await expect(toggle(2, true)).rejects.toMatchObject({
+        code: 'FEISHU_APP_CHANGED',
       });
     } finally {
       finishVerification();
@@ -620,10 +639,14 @@ integration('MET-161 company and employee account administration', () => {
         lockFeishuApp(tx, a.organizationId, binding),
       ),
     ).rejects.toMatchObject({ code: 'MCP_PROVIDER_NOT_CONFIGURED' });
-    await expect(save(3, 'fixture-rotated-secret')).resolves.toEqual({
-      appId: 'cli_opscompany',
+    await expect(toggle(3, true)).resolves.toMatchObject({
       enabled: true,
       revision: 4,
+    });
+    await expect(save(4, 'fixture-rotated-secret')).resolves.toEqual({
+      appId: 'cli_opscompany',
+      enabled: true,
+      revision: 5,
     });
     expect(
       JSON.stringify(

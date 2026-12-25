@@ -1,3 +1,5 @@
+import { accountEntrySessionHeader, UuidSchema } from '@allrice/contracts';
+
 const messages: Record<string, string> = {
   AUTHENTICATION_REQUIRED: '登录已过期，请重新登录。',
   AUTHORIZATION_DENIED: '需要平台管理员账号。',
@@ -22,26 +24,44 @@ const messages: Record<string, string> = {
   department_inactive: '部门已停用，请刷新并选择可用部门。',
   department_request_conflict: '这次创建请求的内容已变更，请刷新核对已有部门。',
 };
+export class OrganizationApiError extends Error {
+  constructor(
+    readonly status: number,
+    code: string,
+  ) {
+    super(messages[code] ?? '请求未完成，请刷新核对后重试。');
+  }
+}
+
 export async function organizationApi<T>(
   url: string,
   method = 'GET',
   input?: unknown,
   signal?: AbortSignal,
+  login?: { expected?: string; received: (id: string) => void },
 ): Promise<T> {
   const response = await fetch(url, {
     method,
     cache: 'no-store',
     signal,
-    ...(input
-      ? {
-          headers: { 'content-type': 'application/json' },
-          body: JSON.stringify(input),
-        }
-      : {}),
+    headers: {
+      ...(input ? { 'content-type': 'application/json' } : {}),
+      ...(login?.expected && {
+        'x-allrice-expected-session-id': login.expected,
+      }),
+    },
+    ...(input ? { body: JSON.stringify(input) } : {}),
   });
   const body = await response.json();
-  if (!response.ok)
-    throw Error(messages[body.code] ?? '请求未完成，请刷新核对后重试。');
+  if (!response.ok) throw new OrganizationApiError(response.status, body.code);
+  if (login) {
+    const receipt = UuidSchema.safeParse(
+      response.headers.get(accountEntrySessionHeader),
+    ).data;
+    if (!receipt || (login.expected && receipt !== login.expected))
+      throw new OrganizationApiError(401, 'AUTHENTICATION_REQUIRED');
+    login.received(receipt);
+  }
   return body as T;
 }
 export const organizationErrorMessage = (error: unknown) =>

@@ -359,6 +359,8 @@ export function EmployeeAccountEntry({
         response.headers.get(accountEntrySessionHeader),
       ).data;
       const deniedLogin = responseLogin ?? session.current ?? expected;
+      if (responseLogin && (!expected || responseLogin === expected))
+        session.current = responseLogin;
       const disabled = accountDisabledLoginId(response);
       if (disabled && (!expected || expected === disabled)) {
         const retiring = await retireAccountDisabledLogin(disabled, {
@@ -386,7 +388,6 @@ export function EmployeeAccountEntry({
       ) {
         window.location.replace(accountEntryPath);
       } else if (response.status === 403 || response.status === 404) {
-        session.current = responseLogin ?? session.current;
         setFailure('denied');
       } else if (response.status === 400) {
         setFailure('selection-unavailable');

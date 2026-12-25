@@ -1,6 +1,12 @@
 'use client';
 
-import { useEffect, useRef, useState, type FormEvent } from 'react';
+import {
+  useCallback,
+  useEffect,
+  useRef,
+  useState,
+  type FormEvent,
+} from 'react';
 import { Switch } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   OrganizationFeishuAppSchema,
@@ -8,7 +14,16 @@ import {
   type OrganizationFeishuChange,
 } from '@allrice/contracts';
 import { AdminButton, AdminStatus } from '../../components/admin/admin-ui';
-import { organizationApi, organizationErrorMessage } from './organization-api';
+import {
+  authEpochRetiresDocument,
+  createAuthAuthoritySourceId,
+  subscribeAuthEpoch,
+} from '../../lib/d-entry/auth-authority-broadcast';
+import {
+  organizationApi,
+  OrganizationApiError,
+  organizationErrorMessage,
+} from './organization-api';
 import styles from './organization-administration.module.css';
 
 export function OrganizationFeishuAppSettings({
@@ -26,41 +41,80 @@ export function OrganizationFeishuAppSettings({
     '/feishu-app';
   const lifetime = useRef<AbortController | null>(null);
   const saving = useRef(false);
+  const login = useRef<string | undefined>(undefined);
   const [app, setApp] = useState<OrganizationFeishuApp>();
   const [editing, setEditing] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [attempt, setAttempt] = useState(0);
+  const [busy, setBusy] = useState(false);
+  const [retired, setRetired] = useState(false);
+  const retire = useCallback(
+    (message: string) => {
+      lifetime.current?.abort();
+      setApp(undefined);
+      setEditing(false);
+      setBusy(false);
+      setRetired(true);
+      setError(message);
+      setNotice('');
+      onBusy(false);
+      onDirty(false);
+    },
+    [onBusy, onDirty],
+  );
 
   useEffect(() => {
     const owner = new AbortController();
     lifetime.current = owner;
-    void organizationApi(endpoint, 'GET', undefined, owner.signal)
+    subscribeAuthEpoch({
+      sourceId: createAuthAuthoritySourceId(),
+      signal: owner.signal,
+      onAuthEpochChanged(message) {
+        if (authEpochRetiresDocument(message, login.current))
+          retire('管理员登录已变更，请刷新页面。');
+      },
+    });
+    void organizationApi(endpoint, 'GET', undefined, owner.signal, {
+      ...(login.current && { expected: login.current }),
+      received: (id) => {
+        if (!owner.signal.aborted) login.current = id;
+      },
+    })
       .then((value) => {
         if (!owner.signal.aborted)
           setApp(OrganizationFeishuAppSchema.parse(value));
       })
       .catch((cause) => {
-        if (!owner.signal.aborted) setError(organizationErrorMessage(cause));
+        if (owner.signal.aborted) return;
+        if (
+          cause instanceof OrganizationApiError &&
+          [401, 403, 404].includes(cause.status)
+        )
+          retire(cause.message);
+        else setError(organizationErrorMessage(cause));
       });
     return () => {
       owner.abort();
       onBusy(false);
       onDirty(false);
     };
-  }, [attempt, endpoint, onBusy, onDirty]);
+  }, [attempt, endpoint, onBusy, onDirty, retire]);
 
-  const [busy, setBusy] = useState(false);
   async function save(change: OrganizationFeishuChange) {
     const signal = lifetime.current?.signal;
-    if (!signal || signal.aborted || saving.current) return;
+    const expected = login.current;
+    if (!signal || signal.aborted || !expected || saving.current) return;
     saving.current = true;
     setBusy(true);
     onBusy(true);
     setError('');
     setNotice('');
     try {
-      const value = await organizationApi(endpoint, 'PUT', change, signal);
+      const value = await organizationApi(endpoint, 'PUT', change, signal, {
+        expected,
+        received: () => {},
+      });
       signal.throwIfAborted();
       setApp(OrganizationFeishuAppSchema.parse(value));
       setEditing(false);
@@ -73,7 +127,14 @@ export function OrganizationFeishuAppSettings({
             : '企业飞书应用已停用。',
       );
     } catch (cause) {
-      if (!signal.aborted) setError(organizationErrorMessage(cause));
+      if (!signal.aborted) {
+        if (
+          cause instanceof OrganizationApiError &&
+          [401, 403, 404].includes(cause.status)
+        )
+          retire(cause.message);
+        else setError(organizationErrorMessage(cause));
+      }
     } finally {
       saving.current = false;
       if (!signal.aborted) {
@@ -209,7 +270,7 @@ export function OrganizationFeishuAppSettings({
           {error}
         </p>
       )}
-      {error && !app && (
+      {error && !app && !retired && (
         <AdminButton
           onClick={() => {
             setError('');

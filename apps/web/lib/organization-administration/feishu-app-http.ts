@@ -1,3 +1,7 @@
+import {
+  accountEntrySessionHeader,
+  withheldWriteReceiptHeader,
+} from '@allrice/contracts';
 import { DataAccessError, IdentityError } from '@allrice/database';
 import {
   deferMcpServicesHttpReply,
@@ -74,6 +78,17 @@ export async function organizationFeishuAppHttp(
 ) {
   try {
     const context = await requirePlatformAdminContext(request);
+    const expected = request.headers.get('x-allrice-expected-session-id');
+    if (
+      !context.sessionId ||
+      ((expected !== null || request.method !== 'GET') &&
+        expected !== context.sessionId)
+    )
+      throw new DataAccessError('authentication_required');
+    const replyHeaders = {
+      ...headers,
+      [accountEntrySessionHeader]: context.sessionId,
+    };
     if (request.method === 'GET') {
       if (
         deferMcpServicesHttpReply(async (send) => {
@@ -83,7 +98,11 @@ export async function organizationFeishuAppHttp(
               organizationId,
               request.signal,
               (value) =>
-                send({ status: 200, body: JSON.stringify(value), headers }),
+                send({
+                  status: 200,
+                  body: JSON.stringify(value),
+                  headers: replyHeaders,
+                }),
             );
           } catch (error) {
             const denied = feishuAppError(error);
@@ -98,21 +117,52 @@ export async function organizationFeishuAppHttp(
           organizationId,
           request.signal,
         ),
-        { headers },
+        { headers: replyHeaders },
       );
     }
     if (!sameOriginBrowserWrite(request))
       return Response.json({ code: 'ORIGIN_DENIED' }, { status: 403, headers });
     const input = await readAdminJson(request, 4096);
-    return Response.json(
-      await updateOrganizationFeishuApp(context, organizationId, input, {
+    const app = await updateOrganizationFeishuApp(
+      context,
+      organizationId,
+      input,
+      {
         credentialsKey: process.env.ALLRICE_MCP_CREDENTIALS_KEY,
         verifyCredentials: (credentials) =>
           verifyCredentials(credentials, request.signal, fetchProvider),
         signal: request.signal,
-      }),
-      { headers },
+      },
     );
+    if (
+      deferMcpServicesHttpReply(async (send) => {
+        try {
+          await readOrganizationFeishuApp(
+            context,
+            organizationId,
+            request.signal,
+            () =>
+              send({
+                status: 200,
+                body: JSON.stringify(app),
+                headers: replyHeaders,
+              }),
+          );
+        } catch (error) {
+          const denied = feishuAppError(error);
+          send({
+            status: denied.status,
+            body: await denied.text(),
+            headers: {
+              ...headers,
+              [withheldWriteReceiptHeader]: '1',
+            },
+          });
+        }
+      })
+    )
+      return new Response(null, { headers: replyHeaders });
+    return Response.json(app, { headers: replyHeaders });
   } catch (error) {
     return feishuAppError(error);
   }

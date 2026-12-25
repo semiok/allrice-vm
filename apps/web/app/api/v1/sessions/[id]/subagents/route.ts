@@ -7,7 +7,7 @@ import {
 } from '@allrice/contracts';
 import {
   authorizeSessionOwner,
-  bindDEntryLoginHttpPublication,
+  bindDEntryResourceHttpPublication,
   DataAccessError,
   IdentityError,
   readAccountDisabledLogin,
@@ -68,7 +68,10 @@ export async function GET(
       });
       response.headers.set(accountEntrySessionHeader, login.loginSessionId);
       response.headers.set(nativeFollowPersonHeader, login.personId);
-      bindDEntryLoginHttpPublication(login);
+      bindDEntryResourceHttpPublication(context, {
+        workspaceId,
+        sessionId: id,
+      });
       return response;
     }
     const summary = await requestNativeSubagentSummary({
@@ -79,7 +82,7 @@ export async function GET(
       liveOnly,
       signal: request.signal,
     });
-    bindDEntryLoginHttpPublication(login);
+    bindDEntryResourceHttpPublication(context, { workspaceId, sessionId: id });
     return Response.json(
       { summary },
       { headers: { 'cache-control': 'no-store' } },

@@ -90,7 +90,7 @@ export async function updateOrganizationFeishuApp(
       );
     }
   };
-  let revision = value.expectedRevision + 1;
+  const revision = value.expectedRevision + 1;
   let prepared: ReturnType<typeof seal> | undefined;
   if (value.action === 'credentials') {
     const before = await readOrganizationFeishuApp(
@@ -146,10 +146,16 @@ export async function updateOrganizationFeishuApp(
       if (enabled === previous.enabled)
         return { appId, enabled, revision: previous.revision };
       if (!enabled) {
-        // Disabled rows veto OAuth immediately, even with an unavailable key.
-        // Re-enabling advances the revision before any use can resume.
-        revision = previous.revision;
-        encrypted = previous.encrypted_app_secret;
+        // Keep the sealed credential recoverable without the key. The
+        // disabled row's public revision immediately fences earlier writes.
+        if ('sealedRevision' in previous.encrypted_app_secret)
+          throw new OrganizationFeishuAdministrationError(
+            'FEISHU_CREDENTIALS_UNAVAILABLE',
+          );
+        encrypted = {
+          sealedRevision: previous.revision,
+          envelope: previous.encrypted_app_secret,
+        };
       } else {
         const credentialKey = key();
         try {

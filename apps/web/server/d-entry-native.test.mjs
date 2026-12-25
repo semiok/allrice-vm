@@ -73,9 +73,11 @@ async function fixture(connect, installPublisher = true) {
   );
   const sendLoginFrame = vi.fn(async (login, signal, send) => {
     signal.throwIfAborted();
-    expect(login).toEqual({
+    expect(login).toMatchObject({
       loginSessionId,
       personId: worker.identity.personId,
+      organizationId: worker.identity.organizationId,
+      workspaceId: worker.identity.workspaceId,
     });
     return send();
   });

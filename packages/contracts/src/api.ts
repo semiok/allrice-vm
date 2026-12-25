@@ -8,6 +8,7 @@ export const dEntrySavedThreadUnavailable = 'SAVED_THREAD_DATA_UNAVAILABLE';
 
 export const accountDisabledCode = 'ACCOUNT_DISABLED';
 export const accountDisabledSocketCode = 4413;
+export const withheldWriteReceiptHeader = 'x-allrice-write-receipt-withheld';
 export const accountDisabledEvent = 'allrice:account-disabled';
 export const nativeFollowPersonHeader = 'x-allrice-native-follow-person-id';
 export const sessionRevocationReasonHeader =

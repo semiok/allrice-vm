@@ -8,7 +8,7 @@ import {
   type RunEvent,
 } from '@allrice/contracts';
 import {
-  bindDEntryLoginHttpPublication,
+  bindDEntryResourceHttpPublication,
   DataAccessError,
   IdentityError,
   publishCurrentDEntryLogins,
@@ -251,12 +251,23 @@ export async function GET(
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
-    await getRunForRead(context, workspaceId, id);
+    const run = await getRunForRead(context, workspaceId, id);
     const login = {
       loginSessionId: context.sessionId,
       personId: context.actor.id,
     };
-    const publishAtHttpSink = bindDEntryLoginHttpPublication(login);
+    const publishAtHttpSink = bindDEntryResourceHttpPublication(context, {
+      workspaceId,
+      runId: id,
+      ...('generation' in run && {
+        sources: [
+          {
+            employeeInstanceId: run.employeeInstanceId,
+            threadId: run.threadId,
+          },
+        ],
+      }),
+    });
     const lastEventId = request.headers.get('last-event-id');
     let afterSequence = -1;
     if (lastEventId) {

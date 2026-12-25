@@ -29,11 +29,16 @@ export function organizationFeishuSecretAAD(
   );
 }
 
+type DisabledFeishuSecret = {
+  sealedRevision: number;
+  envelope: Envelope;
+};
+
 type OAuthAppRow = {
   enabled: boolean;
   app_id: string | null;
   revision: number;
-  encrypted_app_secret: Envelope | null;
+  encrypted_app_secret: Envelope | DisabledFeishuSecret | null;
 };
 export type OrganizationFeishuSettings = {
   organizationId: string;

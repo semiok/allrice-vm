@@ -13,6 +13,13 @@ export const AUTH_AUTHORITY_CHANNEL = 'allrice:auth-authority';
 const authorityStoragePrefix = AUTH_AUTHORITY_CHANNEL + ':';
 export const AUTH_AUTHORITY_STORAGE_KEY = authorityStoragePrefix + 'epoch';
 export const authLoginPath = '/api/v1/auth/login';
+export const browserLoginReceiptCookie = 'allrice_login_receipt';
+
+export function readBrowserLoginReceipt() {
+  return document.cookie
+    .split('; ')
+    .find((cookie) => cookie.startsWith(browserLoginReceiptCookie + '='));
+}
 export const revokedLoginSessionHeader = 'x-allrice-revoked-session-id';
 export const authStorageAreas = ['sessionStorage', 'localStorage'] as const;
 export const authRevocationLifetimeMs = 7 * 24 * 60 * 60 * 1_000;
@@ -23,6 +30,7 @@ export interface AuthEpochMessage {
   readonly sourceId: string;
   readonly at: number;
   readonly revokedLoginSessionId?: string;
+  readonly toastShown?: true;
 }
 
 export function authEpochRetiresDocument(
@@ -88,6 +96,7 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
         typeof value.at === 'number' && Number.isFinite(value.at)
           ? value.at
           : 0,
+      ...(value.toastShown === true && { toastShown: true }),
       revokedLoginSessionId: UuidSchema.safeParse(
         value.revoked,
       ).data?.toLowerCase(),
@@ -155,6 +164,18 @@ export function readAuthEpoch(loginSessionId?: string) {
   } catch {
     return null;
   }
+}
+
+export function markAccountDisabledToastShown(loginSessionId: string) {
+  withAuthStorage((storage) => {
+    const key = authorityStoragePrefix + loginSessionId;
+    const raw = storage.getItem(key);
+    if (raw && parseAuthEpochMessage(raw)?.kind === 'account-disabled')
+      storage.setItem(
+        key,
+        JSON.stringify({ ...JSON.parse(raw), toastShown: true }),
+      );
+  });
 }
 
 export function broadcastAuthEpoch(

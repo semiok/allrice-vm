@@ -8,6 +8,7 @@ import {
 import { z } from 'zod';
 import {
   AUTH_AUTHORITY_CHANNEL,
+  browserLoginReceiptCookie,
   authLoginPath,
   authStorageAreas,
   authRevocationLifetimeMs,
@@ -36,6 +37,7 @@ export const accountDraftStorageLayout = JSON.stringify([
   loginLandingSessionParam,
   authStorageAreas,
   authRevocationLifetimeMs,
+  browserLoginReceiptCookie,
 ]);
 const scopeSchema = z.object({
   workspaceId: UuidSchema,

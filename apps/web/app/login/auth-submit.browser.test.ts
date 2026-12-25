@@ -288,12 +288,22 @@ suite('auth submission before and after hydration', () => {
         const form = page.locator('form');
         await form.locator('[name=username]').fill('disabled-fixture');
         await form.locator('[name=password]').fill(password);
-        await form.getByRole('button', { name: /^登录/ }).click();
+        const submit = form.getByRole('button', { name: /^登录/ });
+        const denied = page.waitForResponse(
+          (reply) =>
+            reply.url().endsWith('/api/v1/auth/login') &&
+            reply.status() === 403,
+        );
+        await submit.click();
+        await denied;
         if (fallback) {
-          await form
-            .getByRole('alert')
-            .filter({ hasText: frozenCopy })
-            .waitFor();
+          await expect.poll(() => submit.isEnabled()).toBe(true);
+          expect(
+            await form
+              .getByRole('alert')
+              .filter({ hasText: frozenCopy })
+              .count(),
+          ).toBe(0);
           hydrate();
         }
         const toast = page
@@ -317,7 +327,7 @@ suite('auth submission before and after hydration', () => {
     },
   );
 
-  it('discards a frozen fallback result when a sibling login was committed before hydration', async () => {
+  it('discards a frozen fallback result when a sibling received the cookie before hydration', async () => {
     const context = await browser.newContext();
     const page = await context.newPage();
     const sibling = await context.newPage();
@@ -334,21 +344,29 @@ suite('auth submission before and after hydration', () => {
       const form = page.locator('form');
       await form.locator('[name=username]').fill('disabled-fixture');
       await form.locator('[name=password]').fill(password);
-      await form.getByRole('button', { name: /^登录/ }).click();
+      const submit = form.getByRole('button', { name: /^登录/ });
+      const denied = page.waitForResponse(
+        (reply) =>
+          reply.url().endsWith('/api/v1/auth/login') && reply.status() === 403,
+      );
+      await submit.click();
+      await denied;
+      await expect.poll(() => submit.isEnabled()).toBe(true);
       const alert = page.getByRole('alert').filter({ hasText: frozenCopy });
-      await alert.waitFor();
       await sibling.goto(origin + '/freeze-workbench');
-      await sibling.evaluate(() => {
-        localStorage.setItem(
-          'allrice:auth-authority:epoch',
-          JSON.stringify({
-            epoch: 'replacement-login',
-            kind: 'login',
-            sourceId: 'fixture',
-            at: Date.now(),
-          }),
-        );
-      });
+      await context.addCookies([
+        {
+          name: 'fixture_login',
+          value: 'replacement',
+          httpOnly: true,
+          url: origin,
+        },
+        {
+          name: 'allrice_login_receipt',
+          value: crypto.randomUUID(),
+          url: origin,
+        },
+      ]);
       hydrate();
       await expect
         .poll(() => form.getAttribute('data-allrice-login-fallback'))
@@ -414,6 +432,63 @@ suite('auth submission before and after hydration', () => {
       ).toBe(false);
       expect(new URL(tabs[0]!.url()).pathname).toBe('/freeze-workbench');
     } finally {
+      await context.close();
+    }
+  });
+
+  it('shows the frozen toast in a surviving tab if the first login document closes before hydration', async () => {
+    const context = await browser.newContext();
+    const first = await context.newPage();
+    const survivor = await context.newPage();
+    let reached!: () => void;
+    let release!: () => void;
+    const navigating = new Promise<void>((resolve) => {
+      reached = resolve;
+    });
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    try {
+      await context.addCookies([
+        { name: 'fixture_login', value: 'frozen', url: origin },
+      ]);
+      await Promise.all(
+        [first, survivor].map((page) =>
+          page.goto(origin + '/freeze-workbench'),
+        ),
+      );
+      await first.route('**/login', async (route) => {
+        reached();
+        await held;
+        await route.abort().catch(() => {});
+      });
+      void first
+        .evaluate((id) => {
+          void (
+            window as typeof window & {
+              retireAccountDisabledLogin(id: string): Promise<boolean>;
+            }
+          ).retireAccountDisabledLogin(id);
+        }, fixtureSession)
+        .catch(() => {});
+      await navigating;
+      await first.close();
+      await survivor
+        .evaluate((id) => {
+          void (
+            window as typeof window & {
+              retireAccountDisabledLogin(id: string): Promise<boolean>;
+            }
+          ).retireAccountDisabledLogin(id);
+        }, fixtureSession)
+        .catch(() => {});
+      await survivor.waitForURL(origin + '/login');
+      await survivor
+        .getByRole('alert')
+        .filter({ hasText: frozenCopy })
+        .waitFor();
+    } finally {
+      release();
       await context.close();
     }
   });

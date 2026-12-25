@@ -3,6 +3,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import {
   EmployeeInstanceSchema,
+  withheldWriteReceiptHeader,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
@@ -136,8 +137,10 @@ export function EmployeeCreateDialog({
           requestId: request.current.id,
         }),
       });
-      // Employee creation's 4xx responses reject before committing.
-      confirmed = response.status >= 400 && response.status < 500;
+      confirmed =
+        response.status >= 400 &&
+        response.status < 500 &&
+        !response.headers.has(withheldWriteReceiptHeader);
       if (personal) {
         if (response.status === 401 && window !== window.parent) {
           // A login document inside the native frame cannot acknowledge its close.

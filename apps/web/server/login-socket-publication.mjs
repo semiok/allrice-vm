@@ -2,6 +2,7 @@ import {
   DataAccessError,
   IdentityError,
   publishCurrentDEntryLogins,
+  publishDEntryScopedLoginOutput,
   readAccountDisabledLogin,
 } from '@allrice/database';
 
@@ -9,11 +10,16 @@ import {
  * completion/backpressure belongs to the consumer of the returned promise. */
 export async function sendCurrentLoginFrame(login, signal, send) {
   let written;
-  await publishCurrentDEntryLogins([login], signal, (current) => {
-    if (!current.has(login.loginSessionId)) return;
+  const write = () => {
     written = send();
     void written.catch(() => {});
-  });
+  };
+  if (login.workspaceId)
+    await publishDEntryScopedLoginOutput(login, signal, write);
+  else
+    await publishCurrentDEntryLogins([login], signal, (current) => {
+      if (current.has(login.loginSessionId)) write();
+    });
   if (written) return written;
   const frozen = await readAccountDisabledLogin(login);
   if (frozen) throw new IdentityError('account_disabled', frozen);

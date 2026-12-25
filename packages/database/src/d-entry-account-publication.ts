@@ -374,7 +374,7 @@ async function lockBrowser(
     DEntryAccountPublication,
     'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
   >,
-  token: string,
+  token: string | undefined,
   workspaceIds = [scope.workspaceId],
   requireWritableMembership = true,
 ) {
@@ -405,7 +405,8 @@ async function lockBrowser(
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
-        where s.user_id=u.id and s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
+        where s.user_id=u.id and s.id=${loginSessionId}
+          ${token === undefined ? tx`` : tx`and s.token_hash=${hashOpaqueToken(token)}`}
           and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
       ) authenticated on true
     ), member as materialized (
@@ -425,7 +426,10 @@ async function lockBrowser(
   const received = performance.now();
   if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
   if (!authorized.person_live || authorized.remaining === null) {
-    const disabled = await readAccountDisabledLogin({ token, personId }, tx);
+    const disabled = await readAccountDisabledLogin(
+      token === undefined ? { loginSessionId, personId } : { token, personId },
+      tx,
+    );
     if (disabled === loginSessionId)
       throw new IdentityError('account_disabled', loginSessionId);
   }
@@ -832,9 +836,14 @@ export async function authorizeDEntryAccountPreviewTransaction(
   return { sources, ...(artifact && { object: artifact.object }) };
 }
 
-async function lockSources(
+type AccountPublicationSourceScope = Pick<
+  DEntryAccountPublication,
+  'organizationId' | 'workspaceId' | 'personId' | 'sources' | 'owner'
+>;
+
+export async function lockDEntryAccountPublicationSources(
   tx: TransactionSql,
-  scope: DEntryAccountPublication,
+  scope: AccountPublicationSourceScope,
   pageHistory = false,
 ) {
   const { organizationId, workspaceId, personId, sources, owner } = scope;
@@ -1087,7 +1096,7 @@ type NativeSourceRow = {
 
 function readLockedNativeSources(
   tx: TransactionSql,
-  { organizationId, workspaceId, personId }: DEntryAccountPublication,
+  { organizationId, workspaceId, personId }: AccountPublicationSourceScope,
   vmId: string,
   roots: DEntryAccountPublicationSource[],
   afterThreads = tx``,
@@ -1505,7 +1514,7 @@ export async function publishDEntryAccountOutput(
       if (citation) {
         // Catalog NOWAIT locks serialize assignment and deployment changes
         // without waiting on a writer while the pack and instance are pinned.
-        await lockSources(tx, {
+        await lockDEntryAccountPublicationSources(tx, {
           ...scope,
           sources: [{ employeeInstanceId: citation.employeeInstanceId }],
         }).catch((error: unknown) => {
@@ -1553,7 +1562,11 @@ export async function publishDEntryAccountOutput(
               workspaceIds,
               checkFreeze,
             )
-          : lockSources(tx, scope, pageHistory !== undefined);
+          : lockDEntryAccountPublicationSources(
+              tx,
+              scope,
+              pageHistory !== undefined,
+            );
       const issue = await pins.catch((error: unknown) => {
         if (error instanceof DEntryAccountPublicationSourceDenied) throw error;
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
