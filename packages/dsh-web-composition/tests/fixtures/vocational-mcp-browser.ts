@@ -16,6 +16,7 @@ type OAuthBehavior =
   'completed' | 'cancelled' | 'closed' | 'insecure' | 'unchanged' | 'failed';
 
 type FixtureEmployee = { employeeInstanceId: string; displayName: string };
+const oauthCompletion = '/mcp-oauth-fixture/complete';
 
 export async function installVocationalMcpFixture(
   page: Page,
@@ -95,7 +96,9 @@ location.replace(${JSON.stringify(target.href)});
         contentType: 'text/html; charset=utf-8',
         body: `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><button id="complete">${result === 'cancelled' ? '取消授权' : '完成授权'}</button>
 <script>
-document.getElementById('complete').onclick = () => {
+document.getElementById('complete').onclick = async () => {
+  const delivered = await fetch(${JSON.stringify(oauthCompletion)}, { method: 'POST' });
+  if (!delivered.ok) throw new Error('Test authorization could not complete');
   window.opener.postMessage({ type: 'allrice:mcp-services:oauth-completed', result: ${JSON.stringify(result === 'unchanged' ? 'completed' : result)} }, location.origin);
   window.close();
 };
@@ -425,6 +428,26 @@ export async function exerciseVocationalMcp(
     }
     return popup;
   }
+  async function finishPopup(popup: Page, action: string) {
+    // The mock provider closes its own page. Let the real pointer action
+    // finish before releasing the provider callback and its close event.
+    const release = Promise.withResolvers<void>();
+    await popup.route(
+      (url) => url.pathname === oauthCompletion,
+      async (route) => {
+        await release.promise;
+        await route.fulfill({ status: 204 });
+      },
+      { times: 1 },
+    );
+    await Promise.all([
+      popup.waitForEvent('close'),
+      popup
+        .getByRole('button', { name: action, exact: true })
+        .click()
+        .finally(release.resolve),
+    ]);
+  }
   async function authorize(launcher: Locator) {
     const reads = fixture.directoryReads();
     const popup = await openPopup(launcher);
@@ -441,12 +464,7 @@ export async function exerciseVocationalMcp(
       ),
     );
     expect(fixture.directoryReads()).toBe(reads);
-    await Promise.all([
-      popup.waitForEvent('close'),
-      popup
-        .getByRole('button', { name: '完成授权', exact: true })
-        .click({ noWaitAfter: true }),
-    ]);
+    await finishPopup(popup, '完成授权');
   }
   async function disconnect(name: string) {
     const detail = dialog(name);
@@ -480,9 +498,7 @@ export async function exerciseVocationalMcp(
   });
   fixture.useAuthorization('cancelled');
   const cancelled = await openPopup(linearConnect, '取消授权');
-  await cancelled
-    .getByRole('button', { name: '取消授权', exact: true })
-    .click();
+  await finishPopup(cancelled, '取消授权');
   const feedback = (text: string) =>
     shelf.getByRole('status').filter({ hasText: text });
   const cancelledNotice = feedback('授权已取消。');
