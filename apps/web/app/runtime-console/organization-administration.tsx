@@ -561,7 +561,12 @@ export function OrganizationPeople({
         );
         setNext(result.nextCursor);
       } catch (e) {
-        if (!request.signal.aborted) setError(errorMessage(e));
+        if (!request.signal.aborted)
+          setError(
+            e instanceof OrganizationApiError && e.status < 500
+              ? e.message
+              : '暂时无法读取员工列表，请刷新查看。',
+          );
       } finally {
         if (!request.signal.aborted) setLoading(false);
       }
@@ -632,9 +637,9 @@ export function OrganizationPeople({
     }
   }
   useEffect(() => {
-    onBusy(!retired && (busy || editing));
+    onBusy(busy || editing);
     return () => onBusy(false);
-  }, [busy, editing, onBusy, retired]);
+  }, [busy, editing, onBusy]);
   function savePerson(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
