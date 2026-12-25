@@ -239,6 +239,98 @@ export async function readDEntrySidebarBrowserStatus(
   };
 }
 
+export type DEntrySidebarFrameTarget = Pick<
+  DEntryIdentity,
+  'organizationId' | 'workspaceId' | 'personId' | 'threadId'
+> & {
+  loginSessionId: string;
+  id: string;
+  fence: number;
+  grantId: string;
+  targetId: string;
+};
+
+/** Pin every staged browser grant and active fence in the same transaction as
+ * the login witness. Viewers sharing an observation share its SQL budget. */
+export async function lockDEntrySidebarFrameTargets(
+  tx: TransactionSql,
+  frames: readonly DEntrySidebarFrameTarget[],
+  current: ReadonlySet<string>,
+) {
+  const input = frames.flatMap((frame, position) =>
+    current.has(frame.loginSessionId)
+      ? [
+          {
+            position,
+            browser_id: frame.id,
+            grant_id: frame.grantId,
+            target_id: frame.targetId,
+            fence: frame.fence,
+            organization_id: frame.organizationId,
+            workspace_id: frame.workspaceId,
+            person_id: frame.personId,
+            thread_id: frame.threadId,
+            login_id: frame.loginSessionId,
+          },
+        ]
+      : [],
+  );
+  if (!input.length) return new Set<number>();
+  const visible = await tx<{ position: number }[]>`
+    with frames as materialized (
+      select * from jsonb_to_recordset(${tx.json(input)}) as f(
+        position int,browser_id uuid,grant_id uuid,target_id uuid,fence int,
+        organization_id uuid,workspace_id uuid,person_id uuid,thread_id uuid,login_id uuid
+      )
+    ), members as materialized (
+      select m.id,m.organization_id,m.workspace_id,m.user_id
+      from allrice_memberships m
+      where m.active and m.role in ('admin','member')
+        and exists(select 1 from frames f where m.organization_id=f.organization_id and m.user_id=f.person_id
+          and (m.workspace_id is null or m.workspace_id=f.workspace_id))
+      order by m.id for share of m nowait
+    ), grants as materialized (
+      select g.id,g.target_id,g.organization_id,g.workspace_id,g.owner_id,g.version,g.profile
+      from allrice_browser_control_grants g
+      where exists(select 1 from frames f where f.grant_id=g.id)
+        and g.enabled and g.revoked_at is null and g.transport='cloud'
+        and g.profile->>'network' is distinct from 'local_sites'
+      order by g.id for share of g nowait
+    )
+    select f.position from frames f
+    join grants g on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
+      and g.organization_id=f.organization_id and g.workspace_id=f.workspace_id
+    join allrice_browser_workspaces w on w.id=f.browser_id and w.grant_id=g.id
+      and w.grant_version=g.version and w.profile=g.profile and w.control_fence=f.fence
+      and w.owner_id=f.person_id and w.organization_id=f.organization_id
+      and w.workspace_id=f.workspace_id and w.session_id=f.thread_id
+    join allrice_execution_targets t on t.id=f.target_id and t.organization_id=f.organization_id
+      and t.workspace_id=f.workspace_id and t.state='online' and t.kind='cloud_sandbox'
+      and t.capabilities ? 'browser.navigate'
+      and (t.metadata->>'healthManaged' is distinct from 'true'
+        or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp())
+    join allrice_managed_browser_tasks task on task.id=w.task_id and task.target_id=t.id
+      and task.status='running' and task.cancel_requested_at is null
+    join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
+      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id and r.state='running'
+    join allrice_run_events opening on opening.id=w.a5_call_id and opening.run_id=w.run_id
+      and opening.payload->>'loginSessionId'=f.login_id::text
+    join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid and o.run_id=r.id
+      and o.organization_id=w.organization_id and o.workspace_id=w.workspace_id
+      and o.snapshot#>>'{binding,policy,snapshotId}'=opening.id::text
+      and o.snapshot->>'status'='running' and o.snapshot->>'cancelRequestId' is null
+      and o.lease_expires_at>clock_timestamp()
+    where w.state in ('agent','human','paused') and w.stopped_at is null
+      and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+      and w.expires_at>clock_timestamp()
+      and coalesce(task.started_at,clock_timestamp())+t.timeout_seconds*interval '1 second'>clock_timestamp()
+      and exists(select 1 from members m where m.user_id=f.person_id
+        and m.organization_id=f.organization_id and (m.workspace_id is null or m.workspace_id=f.workspace_id))
+    order by w.id,t.id,task.id,r.id,o.id
+    for share of w,t,task,r,o nowait`;
+  return new Set(visible.map(({ position }) => position));
+}
+
 /** Same grant-before-workspace order as browser-control revocation. Pin the
  * existing view's sources and compare the current public projection at send. */
 export async function lockDEntrySidebarBrowserView(

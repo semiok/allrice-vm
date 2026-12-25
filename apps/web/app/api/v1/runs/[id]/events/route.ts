@@ -10,6 +10,7 @@ import {
 import {
   bindDEntryResourceHttpPublication,
   DataAccessError,
+  type DEntryAccountPublicationSource,
   IdentityError,
   publishCurrentDEntryLogins,
   readAccountDisabledLogin,
@@ -251,7 +252,10 @@ export async function GET(
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
-    const run = await getRunForRead(context, workspaceId, id);
+    const sources: DEntryAccountPublicationSource[] = [];
+    const run = await getRunForRead(context, workspaceId, id, (source) =>
+      sources.push(source),
+    );
     const login = {
       loginSessionId: context.sessionId,
       personId: context.actor.id,
@@ -261,12 +265,7 @@ export async function GET(
       runId: id,
       ...('generation' in run && {
         requireExecution: true as const,
-        sources: [
-          {
-            employeeInstanceId: run.employeeInstanceId,
-            threadId: run.threadId,
-          },
-        ],
+        sources,
       }),
     });
     const lastEventId = request.headers.get('last-event-id');

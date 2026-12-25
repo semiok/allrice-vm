@@ -18,7 +18,7 @@ import { accountDisabledReply } from '../lib/api-problem.ts';
 
 const maximumReceiptBytes = 1024 * 1024;
 const protectedPath =
-  /^\/api\/v1\/(?:runs\/[^/]+\/events|sessions\/[^/]+\/subagents|d-entry\/sidebar-browser|employee-instances|admin\/organizations\/[^/]+\/people\/[^/]+\/status)\/?$/u;
+  /^\/api\/v1\/(?:runs\/[^/]+\/events|sessions\/[^/]+\/subagents|d-entry\/sidebar-browser|employee-instances|admin\/organizations\/[^/]+\/people(?:\/[^/]+(?:\/(?:status|password))?)?)\/?$/u;
 
 export function handleDEntryLoginHttp(
   request,

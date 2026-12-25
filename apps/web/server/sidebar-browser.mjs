@@ -27,7 +27,7 @@ import {
   readAuthenticatedStreamSession,
   readAccountDisabledLogin,
   readAccountDisabledLogins,
-  publishCurrentDEntryLogins,
+  publishDEntrySidebarFrames,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
   subscribeDEntryScopedChanges,
@@ -129,19 +129,25 @@ function createSidebarEgress(work) {
             try {
               await observe(signal.signal);
               const denied = [];
-              await publishCurrentDEntryLogins(
-                frames.map(({ login }) => login),
+              await publishDEntrySidebarFrames(
+                frames.map(({ target }) => target),
                 signal.signal,
-                (current, check) => {
-                  for (const frame of frames) {
+                (current, allowed, check) => {
+                  for (const [index, frame] of frames.entries()) {
                     check();
-                    if (current.has(frame.login.loginSessionId))
-                      frame.send(check);
-                    else denied.push(frame);
+                    if (allowed.has(index)) frame.send(check);
+                    else
+                      denied.push({
+                        frame,
+                        current: current.has(frame.target.loginSessionId),
+                      });
                   }
                 },
               );
-              for (const frame of denied) frame.stopLogin();
+              for (const { frame, current } of denied) {
+                if (current) frame.stop();
+                else frame.stopLogin();
+              }
             } catch {
               for (const frame of frames) frame.stop();
             }
@@ -415,7 +421,16 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             latestFrame = undefined;
             const text = replies.splice(0);
             return {
-              login: loginIdentity,
+              target: {
+                ...loginIdentity,
+                organizationId: identity.organizationId,
+                workspaceId: identity.workspaceId,
+                threadId: identity.threadId,
+                id,
+                fence,
+                grantId: authorized.watch.grantId,
+                targetId: authorized.watch.targetId,
+              },
               stop,
               stopLogin: () => release(false, true),
               send(check) {

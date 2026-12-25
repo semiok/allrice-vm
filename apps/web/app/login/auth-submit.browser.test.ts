@@ -458,6 +458,37 @@ suite('auth submission before and after hydration', () => {
     }
   });
 
+  it('shows one frozen hint when the hydration request stalls without failing', async () => {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    let release!: () => void;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await page.route('**/app.js', async (route) => {
+      await held;
+      await route.continue().catch(() => {});
+    });
+    try {
+      await page.goto(origin + '/login', { waitUntil: 'commit' });
+      const form = page.locator('form');
+      await form.locator('[name=username]').fill('disabled-fixture');
+      await form.locator('[name=password]').fill(password);
+      await form.getByRole('button', { name: /^登录/ }).click();
+      await form.getByRole('alert').filter({ hasText: frozenCopy }).waitFor();
+      release();
+      await expect
+        .poll(() => form.getAttribute('data-allrice-login-fallback'))
+        .toBeNull();
+      expect(
+        await page.getByRole('alert').filter({ hasText: frozenCopy }).count(),
+      ).toBe(1);
+    } finally {
+      release();
+      await context.close();
+    }
+  }, 15_000);
+
   it('uses the browser intent store to deduplicate a frozen login when localStorage is unavailable', async () => {
     const context = await browser.newContext();
     await context.addInitScript(() => {

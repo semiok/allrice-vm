@@ -80,6 +80,7 @@ import {
   recordDEntryBusinessRunOrigin,
   readArtifactBrowserVerification,
   lockDEntrySidebarBrowserView,
+  lockDEntrySidebarFrameTargets,
   readDEntrySidebarBrowserStatus,
   readDEntrySidebarBrowser,
   recordManagedCloudEnvironment,
@@ -3302,6 +3303,23 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 ),
               ),
             ).resolves.toBeUndefined();
+            const activeLogins = new Set([f.context.sessionId!]);
+            const frameTarget = {
+              ...pausedIdentity,
+              ...pausedTarget,
+              grantId: staged!.watch.grantId,
+              targetId: staged!.watch.targetId,
+              loginSessionId: f.context.sessionId!,
+            };
+            await expect(
+              db.begin((tx) =>
+                lockDEntrySidebarFrameTargets(
+                  tx,
+                  [frameTarget, frameTarget],
+                  activeLogins,
+                ),
+              ),
+            ).resolves.toEqual(new Set([0, 1]));
             const rollback = Error('read-only authority fixture rollback');
             await expect(
               db.begin(async (tx) => {
@@ -3316,6 +3334,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     tx,
                   ),
                 ).rejects.toMatchObject({ code: 'not_found' });
+                await expect(
+                  lockDEntrySidebarFrameTargets(
+                    tx,
+                    [frameTarget],
+                    activeLogins,
+                  ),
+                ).resolves.toEqual(new Set());
                 throw rollback;
               }),
             ).rejects.toBe(rollback);

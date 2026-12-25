@@ -527,34 +527,29 @@ export function OrganizationPeople({
     method: string,
     input: unknown,
     message: string,
-    requireBoundLogin = false,
   ) {
     setBusy(true);
     setError('');
     setNotice('');
     try {
-      const expected = adminLogin.current;
-      if (requireBoundLogin && !expected)
+      const expected = url.startsWith(base + '/')
+        ? adminLogin.current
+        : undefined;
+      if (url.startsWith(base + '/') && !expected)
         throw new OrganizationApiError(401, 'AUTHENTICATION_REQUIRED');
       await organizationApi(
         url,
         method,
         input,
         undefined,
-        requireBoundLogin && expected
-          ? { expected, received: () => {} }
-          : undefined,
+        expected ? { expected, received: () => {} } : undefined,
       );
       setEditor(null);
       setNotice(message);
       await load();
       onChanged();
     } catch (e) {
-      if (
-        requireBoundLogin &&
-        e instanceof OrganizationApiError &&
-        e.status === 401
-      ) {
+      if (e instanceof OrganizationApiError && e.status === 401) {
         setPeople([]);
         setEditor(null);
       }
@@ -1149,7 +1144,6 @@ export function OrganizationPeople({
                           person.status === 'disabled'
                             ? '账号已启用。'
                             : '账号已停用，历史工作和文件已保留。',
-                          true,
                         )
                       }
                     >

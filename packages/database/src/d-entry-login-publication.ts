@@ -131,12 +131,15 @@ export function bindDEntryResourceHttpPublication(
   });
 }
 
-export function bindDEntryAdminHttpPublication(context: RequestContext) {
+export function bindDEntryAdminHttpPublication(
+  context: RequestContext,
+  committedWrite?: true,
+) {
   if (context.actor.type !== 'user' || !context.sessionId) return false;
   return bindDEntryLoginHttpPublication({
     personId: context.actor.id,
     loginSessionId: context.sessionId,
-    committedWrite: true,
+    ...(committedWrite && { committedWrite }),
     publish: (signal, write) =>
       withDEntryAccountReadPublication(
         getDatabase(),

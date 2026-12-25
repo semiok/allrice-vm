@@ -153,6 +153,7 @@ import {
 import {
   mapDEntryNativeRunEvent,
   readDEntryNativeRunSnapshot,
+  type NativeRunPublicationSource,
 } from '../d-entry-native-execution.ts';
 import { wakeNativeQuestionWaits } from '../task-native-wait.ts';
 import { notifyJobReady } from './queue-ready.ts';
@@ -1958,6 +1959,7 @@ export async function getRunForRead(
   context: RequestContext,
   workspaceIdInput: string,
   runId: string,
+  publicationSource?: (source: NativeRunPublicationSource) => void,
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
   const row = await selectRunJob(context.organizationId, workspaceId, runId);
@@ -1965,7 +1967,12 @@ export async function getRunForRead(
     authorizeRun(context, row);
     return mapPublicRunSnapshot(row);
   }
-  const native = await readDEntryNativeRunSnapshot(context, workspaceId, runId);
+  const native = await readDEntryNativeRunSnapshot(
+    context,
+    workspaceId,
+    runId,
+    publicationSource,
+  );
   if (!native) throw new QueueError('not_found');
   return native;
 }

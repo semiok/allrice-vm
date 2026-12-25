@@ -49,12 +49,20 @@ vi.mock('@allrice/database', async (original) => {
           .filter((id) => id === fixture.frozenLogin),
       );
     },
-    publishCurrentDEntryLogins: async (logins, _signal, enqueue) =>
+    publishDEntrySidebarFrames: async (frames, _signal, enqueue) => {
+      const current =
+        fixture.publish?.(frames) ??
+        new Set(frames.map(({ loginSessionId }) => loginSessionId));
       enqueue(
-        fixture.publish?.(logins) ??
-          new Set(logins.map(({ loginSessionId }) => loginSessionId)),
+        current,
+        new Set(
+          frames.flatMap(({ loginSessionId }, index) =>
+            current.has(loginSessionId) ? [index] : [],
+          ),
+        ),
         () => {},
-      ),
+      );
+    },
     readAuthenticatedStreamSession: async (_token, scope, kind) => {
       fixture.accountKind = kind;
       return scope.organizationId === fixture.tenant

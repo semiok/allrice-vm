@@ -298,7 +298,6 @@ async function lockPerson(
   organizationId: string,
   userId: string,
   version?: string,
-  pinIssuer = false,
 ) {
   await requireTenantAdministrationAuthority(context, tx);
   await requireTenantAdministrationTarget(tx, organizationId, null);
@@ -309,11 +308,9 @@ async function lockPerson(
     throw new DataAccessError('authorization_denied');
   if (version && row.version !== version)
     throw new OrganizationAdministrationError('account_conflict');
-  if (pinIssuer) {
-    // A platform admin cannot be this operation's target. Pin the issuer
-    // before A2 fences and target sessions, after any wait for the target.
-    await requireCurrentPlatformAdmin(context, tx);
-  }
+  // A platform admin cannot be this operation's target. Pin the issuer
+  // before A2 fences and target sessions, after any wait for the target.
+  await requireCurrentPlatformAdmin(context, tx);
   return row;
 }
 
@@ -329,6 +326,7 @@ export async function updateOrganizationPerson(
   checkUsername(value.username);
   return uniqueAccount(() =>
     getDatabase().begin(async (tx) => {
+      await tx`set local lock_timeout = '500ms'`;
       const previous = await lockPerson(
         tx,
         context,
@@ -380,7 +378,6 @@ export async function setOrganizationAccountStatus(
         id,
         userId,
         value.expectedVersion,
-        true,
       );
       const checkRoster =
         value.active && previous.status !== 'active'
@@ -438,14 +435,21 @@ export async function resetOrganizationPassword(
   const id = UuidSchema.parse(idInput),
     userId = UuidSchema.parse(userInput),
     value = OrganizationPasswordResetSchema.parse(input);
-  await requireTenantAdministrationAuthority(context, getDatabase());
-  await getDatabase().begin(async (tx) => {
+  const sql = getDatabase();
+  await requireTenantAdministrationAuthority(context, sql);
+  const [snapshot] = value.password
+    ? []
+    : await peopleRows(sql, id, { userId });
+  if (!value.password && !snapshot?.username)
+    throw new OrganizationAdministrationError('account_conflict');
+  const hash = value.password
+    ? await hashPassword(value.password)
+    : await hashOrganizationInitialPassword(String(snapshot!.username));
+  await sql.begin(async (tx) => {
+    await tx`set local lock_timeout = '500ms'`;
     const row = await lockPerson(tx, context, id, userId);
-    if (!value.password && !row.username)
+    if (!value.password && row.username !== snapshot?.username)
       throw new OrganizationAdministrationError('account_conflict');
-    const hash = value.password
-      ? await hashPassword(value.password)
-      : await hashOrganizationInitialPassword(String(row.username));
     await tx`update allrice_users set password_hash=${hash},updated_at=now() where id=${userId}`;
     await tx`update allrice_sessions set revoked_at=now() where user_id=${userId} and revoked_at is null`;
     await audit(

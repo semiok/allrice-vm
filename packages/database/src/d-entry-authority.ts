@@ -1,4 +1,8 @@
 import {
+  lockDEntrySidebarFrameTargets,
+  type DEntrySidebarFrameTarget,
+} from './sidebar-browser.ts';
+import {
   createLinkedAbortSignal,
   withLinkedAbortSignal,
 } from '@allrice/person-vm';
@@ -429,10 +433,14 @@ export function matchesDEntryA2AuthorityHint(
 /** Publish an already-authorized batch in the same order as account freeze:
  * person rows, then session rows. Callers stage protected data before this
  * short transaction and only enqueue synchronously inside the grant. */
-export async function publishCurrentDEntryLogins(
+export async function publishCurrentDEntryLogins<T = undefined>(
   logins: readonly { personId: string; loginSessionId: string }[],
   signal: AbortSignal,
-  enqueue: (current: ReadonlySet<string>, check: () => void) => void,
+  enqueue: (current: ReadonlySet<string>, check: () => void, proof?: T) => void,
+  pin?: (
+    tx: import('postgres').TransactionSql,
+    current: ReadonlySet<string>,
+  ) => Promise<T>,
 ) {
   if (!logins.length) return;
   await withDEntryAccountReadPublication(
@@ -453,8 +461,29 @@ export async function publishCurrentDEntryLogins(
       where s.revoked_at is null and s.expires_at>clock_timestamp()
       order by s.id for share of s`;
       const current = new Set(live.map(({ id }) => id));
-      publication.publish(() => enqueue(current, publication.check));
+      const proof = await pin?.(tx, current);
+      publication.publish(() => enqueue(current, publication.check, proof));
     },
+  );
+}
+
+export function publishDEntrySidebarFrames(
+  frames: readonly DEntrySidebarFrameTarget[],
+  signal: AbortSignal,
+  enqueue: (
+    current: ReadonlySet<string>,
+    allowed: ReadonlySet<number>,
+    check: () => void,
+  ) => void,
+) {
+  return publishCurrentDEntryLogins(
+    frames,
+    signal,
+    (current, check, allowed) => {
+      if (!allowed) throw Error('D_ENTRY_SIDEBAR_FRAME_PROOF');
+      enqueue(current, allowed, check);
+    },
+    (tx, current) => lockDEntrySidebarFrameTargets(tx, frames, current),
   );
 }
 

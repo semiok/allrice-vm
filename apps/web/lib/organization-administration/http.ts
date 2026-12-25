@@ -38,15 +38,18 @@ export async function organizationAdministrationHttp(
 ) {
   try {
     const context = await requirePlatformAdminContext(request);
+    const peopleWrite =
+      !!organizationId && !!userId && action !== 'departments';
+    const peopleRead = request.method === 'GET' && action === 'people';
+    const expected = request.headers.get('x-allrice-expected-session-id');
     if (
-      action === 'status' &&
-      (!context.sessionId ||
-        request.headers.get('x-allrice-expected-session-id') !==
-          context.sessionId)
+      (peopleWrite || (peopleRead && expected !== null)) &&
+      (!context.sessionId || expected !== context.sessionId)
     )
       throw new DataAccessError('authentication_required');
     const url = new URL(request.url);
     if (request.method === 'GET') {
+      if (peopleRead) bindDEntryAdminHttpPublication(context);
       const after = url.searchParams.get('after') ?? undefined;
       return Response.json(
         organizationId && action === 'departments'
@@ -112,11 +115,11 @@ export async function organizationAdministrationHttp(
                     userId,
                     input,
                   );
-    if (action === 'status') bindDEntryAdminHttpPublication(context);
+    if (peopleWrite) bindDEntryAdminHttpPublication(context, true);
     return Response.json(result, {
       headers: {
         ...headers,
-        ...(action === 'status' &&
+        ...(peopleWrite &&
           context.sessionId && {
             [accountEntrySessionHeader]: context.sessionId,
           }),
