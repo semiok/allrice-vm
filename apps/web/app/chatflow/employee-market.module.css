@@ -2,6 +2,10 @@
   min-inline-size: 0;
 }
 
+.heading.heading p {
+  font: var(--ar-font-body);
+}
+
 .filter.filter[aria-pressed='true'] {
   color: var(--dsw-alias-label-primary);
   font-weight: var(--ar-font-weight-medium);
@@ -187,7 +191,7 @@
 
 .roleSub {
   display: block;
-  font: var(--ar-font-caption);
+  font: var(--ar-font-body);
 }
 
 .roleCard .tags {

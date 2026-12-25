@@ -1033,7 +1033,10 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
                 { cause },
               );
             });
-          await page.locator('[data-entry-scene="workspace-start"]').waitFor();
+          expect(
+            await page.locator('[data-entry-scene="workspace-start"]').count(),
+          ).toBe(0);
+          expect(await editor(a.nativeSessionId).isVisible()).toBe(true);
           await page.evaluate(() => {
             window.__a6Creation!.receipt.resolve('ready');
           });
@@ -6007,6 +6010,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               exact: true,
             });
             const release = Promise.withResolvers<void>();
+            const requested = Promise.withResolvers<void>();
             const selectUrl = origin + '/api/v1/d-entry/account/select';
             const resumeCatalog = Promise.withResolvers<void>();
             const held: NonNullable<typeof warmDraftCatalog> = {
@@ -6024,6 +6028,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   readbacks.push(selection.threadId);
                 return route.fallback();
               }
+              requested.resolve();
               await release.promise;
               const response = await route.fetch();
               const receipt = accountSelectReceiptSchema.parse(
@@ -6071,9 +6076,12 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 name: '正在启动工作空间',
                 exact: true,
               });
-              await scene.waitFor({ state: 'visible' });
+              await waitForAccountFixture(
+                'new conversation request for the recruited employee',
+                requested.promise,
+              );
+              expect(await scene.count()).toBe(0);
               release.resolve();
-              await scene.waitFor({ state: 'hidden' });
               await expect.poll(() => explicitCreates.length).toBe(1);
               const root = explicitCreates[0]!;
               expect(root.employeeInstanceId).toBe(

@@ -623,7 +623,7 @@ export function EmployeeMarket({
         </Button>
       </div>
       <div className={catalogCss.inner}>
-        <header className={catalogCss.header}>
+        <header className={`${catalogCss.header} ${css.heading}`}>
           <div>
             <h1 id={titleId}>员工市场</h1>
             <p>

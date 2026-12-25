@@ -659,9 +659,8 @@ export function EmployeeSidebarView({
                   >
                     <IconButton
                       variant="ghost"
-                      size="xs"
+                      size="sidebar-action"
                       type="button"
-                      className={css.action}
                       aria-label={`和 ${group.label} 开新会话`}
                       onClick={() => {
                         setExpansion((current) =>
@@ -687,8 +686,7 @@ export function EmployeeSidebarView({
                       render={
                         <IconButton
                           variant="ghost"
-                          size="xs"
-                          className={css.action}
+                          size="sidebar-action"
                           aria-label={`${group.label}的员工操作`}
                           onClick={(event) => {
                             menuOpener.current = event.currentTarget;

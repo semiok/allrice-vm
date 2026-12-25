@@ -331,10 +331,10 @@
   .workbenchShell
     :global(
       [data-sidebar-drawer]:not([data-sidebar-collapsed])
-        > div:has(> #chat-sidebar[data-mobile-page])
+        > div:has(#chat-sidebar[data-mobile-page])
     ) {
-    inline-size: 100% !important;
-    max-inline-size: 100%;
+    width: 100% !important;
+    max-width: 100%;
     border-right: none;
     overflow: visible;
     transform: none;
@@ -343,7 +343,7 @@
 
   .workbenchShell
     :global(
-      [data-sidebar-drawer]:has(> div > #chat-sidebar[data-mobile-page])
+      [data-sidebar-drawer]:has(> div #chat-sidebar[data-mobile-page])
         > [data-sidebar-mask]
     ) {
     display: none;
@@ -420,6 +420,15 @@
 
   .menuButton.menuButton:hover:not(:disabled) {
     background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:not([data-sidebar-collapsed])
+        [data-conversation-header-leading]
+    )
+    .menuButton {
+    visibility: hidden;
   }
 
   .panelMenuBar {

@@ -59,9 +59,7 @@
   align-items: center;
   justify-content: flex-start;
   gap: var(--ar-space-2);
-  inline-size: 100%;
-  block-size: 100%;
-  min-block-size: 48px;
+  width: 100%;
   padding-inline: var(--ar-space-2);
   border: 0;
   border-radius: inherit;
@@ -149,42 +147,10 @@
   pointer-events: auto;
 }
 
-.actions .action.action {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  inline-size: 24px;
-  min-inline-size: 24px;
-  block-size: 24px;
-  min-block-size: 24px;
-  padding: 0;
-  border-radius: 6px;
-  color: var(--dsw-alias-label-secondary);
-}
-
-.actions .action::before {
-  content: none;
-}
-
-.actions
-  .action.action:is(:hover, :focus-visible, [aria-expanded='true']):not(
-    :disabled
-  ) {
-  background: var(--dsw-alias-interactive-bg-hover-accent);
-  color: var(--dsw-alias-label-primary);
-}
-
 @media (hover: none) {
   .actions {
     opacity: 1;
     pointer-events: auto;
-  }
-
-  .actions .action.action {
-    inline-size: 40px;
-    min-inline-size: 40px;
-    block-size: 40px;
-    min-block-size: 40px;
   }
 
   .employeeCard:has(.actions > *) .employeeToggle {

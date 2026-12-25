@@ -2603,6 +2603,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     it('keeps the mobile return button in the same top corner on a new conversation and history', async () => {
       const { page, first, blankRoots } = await open();
       try {
+        page.setDefaultTimeout(5_000);
         await page.setViewportSize({ width: 390, height: 844 });
         await page
           .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
@@ -2659,15 +2660,27 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           name: '员工市场',
           exact: true,
         });
-        await market.getByRole('tablist', { name: '招聘类型' }).waitFor();
+        const marketBack = market.getByRole('button', {
+          name: '返回聊天',
+          exact: true,
+        });
+        await marketBack.waitFor();
         expect(await opener.count()).toBe(0);
-        await market
-          .getByRole('button', { name: '返回聊天', exact: true })
-          .click();
+        await marketBack.click();
         await opener.waitFor();
         expect((await opener.boundingBox())?.y).toBe(heroBox.y);
         await opener.click();
-        await directory
+        const historyGroup = directory.getByRole('region', {
+          name: name.a,
+          exact: true,
+        });
+        const historyEmployee = historyGroup.getByRole('treeitem', {
+          name: name.a,
+          exact: true,
+        });
+        if ((await historyEmployee.getAttribute('aria-expanded')) === 'false')
+          await historyEmployee.click();
+        await historyGroup
           .locator(`[data-row-key="session:${first.root.threadId}"]`)
           .click();
         await expect

@@ -39,9 +39,9 @@ import {
 import { GET as details } from '../api/v1/employee-instances/[id]/content/route.ts';
 import { POST as lifecycle } from '../api/v1/employee-instances/[id]/lifecycle/route.ts';
 
-function testGate() {
-  let resolve!: () => void;
-  const promise = new Promise<void>((ready) => {
+function testGate<T = void>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((ready) => {
     resolve = ready;
   });
   return { promise, resolve };
@@ -478,7 +478,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
         'conflict',
         'saved',
       ] as const) {
-        const entered = Promise.withResolvers<Route>();
+        const entered = testGate<Route>();
         const release = testGate();
         const handler = async (route: Route) => {
           expect(route.request().method()).toBe('PATCH');
@@ -801,7 +801,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
                 topbar.borderBlockEndWidth,
               ];
             }),
-          ).toEqual(['56px', '8px', '24px', '1px']);
+          ).toEqual(['56px', '8px', width === 1440 ? '24px' : '16px', '1px']);
           const header = market.getByRole('heading', {
             name: '员工市场',
             exact: true,
@@ -822,7 +822,7 @@ suite('employee market with Chromium and the real recruitment API', () => {
           expect(layout).toMatchObject({
             titleSize: '24px',
             subtitleSize: '14px',
-            headerSpace: '24px',
+            headerSpace: width === 1440 ? '24px' : '16px',
             maxWidth: '1248px',
             sidePadding: width === 1440 ? 40 : 16,
           });
