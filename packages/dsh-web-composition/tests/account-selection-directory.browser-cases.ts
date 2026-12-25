@@ -1,7 +1,12 @@
 import { randomUUID } from 'node:crypto';
 import { readFile, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
-import { brandMediaRelease, employeeColorPalette } from '@allrice/contracts';
+import {
+  accountNativeDraftCatalogSchema,
+  brandMediaRelease,
+  employeeColorPalette,
+  type AccountNativeDraftCatalog,
+} from '@allrice/contracts';
 import { accountWorkbenchLoading } from '../../../apps/web/lib/d-entry/account-workbench-loading';
 import { expectWaitIllustration } from './account-presentation.browser-cases';
 import {
@@ -74,6 +79,9 @@ declare global {
       retainedBy(id: string): Record<string, number>;
       catalogHas(id: string): boolean;
       createNativeBlank(workspaceId: string): Promise<string>;
+      createNativeDraftReceipt(
+        workspaceId: string,
+      ): Promise<AccountNativeDraftCatalog>;
       refreshSchedules(): Promise<void>;
       failHistoryOnce(id: string): void;
       promptNative(id: string, text: string): Promise<{ ok: boolean }>;
@@ -332,6 +340,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         draftAppearance?: boolean;
         startupFailure?: string;
         retainedBrandFixture?: true;
+        warmDraftReceipt?: true;
       } = {},
     ) {
       const page = await browser.newPage({
@@ -490,8 +499,11 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         let revision = scenario.bootstrap.directory.revision;
         const blankRoots = new Map<string, typeof scenario.first.root>();
         const defaultSelect = async (route: Route) => {
-          const { selection, operationId } = route.request().postDataJSON();
+          const { selection, operationId, draft } = route
+            .request()
+            .postDataJSON();
           let root = blankRoots.get(operationId ?? selection.threadId);
+          let nativeDraft: AccountNativeDraftCatalog | undefined;
           if (operationId && !root) {
             const employee = [
               scenario.first,
@@ -501,11 +513,24 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               ({ selection: member }) =>
                 member.employeeInstanceId === selection.employeeInstanceId,
             )!;
-            await page.waitForFunction(() => !!window.__f0);
-            const nativeSessionId = await page.evaluate(
-              (workspace) => window.__f0.createNativeBlank(workspace),
-              employee.root.nativeWorkspaceId,
-            );
+            const workspaceId = employee.root.nativeWorkspaceId;
+            let nativeSessionId: string;
+            if (options.warmDraftReceipt) {
+              expect(draft).toBe(true);
+              nativeDraft = accountNativeDraftCatalogSchema.parse(
+                await page.evaluate(
+                  (id) => window.__f0.createNativeDraftReceipt(id),
+                  workspaceId,
+                ),
+              );
+              nativeSessionId = nativeDraft.session.sessionId;
+            } else {
+              await page.waitForFunction(() => !!window.__f0);
+              nativeSessionId = await page.evaluate(
+                (id) => window.__f0.createNativeBlank(id),
+                workspaceId,
+              );
+            }
             root = { ...employee.root, nativeSessionId, threadId: operationId };
             blankRoots.set(operationId, root);
           }
@@ -514,6 +539,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           await route.fulfill({
             json: {
               threadId,
+              ...(nativeDraft && { nativeDraft }),
               directory:
                 root || blankRoots.size
                   ? {
@@ -2634,7 +2660,9 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
     }, 30_000);
 
     it('keeps the draft outside history and preserves the mobile composer geometry', async () => {
-      const { page, third, blankRoots } = await open(undefined, true);
+      const { page, third, blankRoots } = await open(undefined, true, false, {
+        warmDraftReceipt: true,
+      });
       const sidebar = page.locator('#chat-sidebar');
       const plus = sidebar.getByRole('button', {
         name: '和 ' + name.b + ' 开新会话',
@@ -2651,7 +2679,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         if ((await heading.getAttribute('aria-expanded')) === 'false')
           await heading.click();
         const local = nativeConversation(page);
-        await timeIdleNewSessionClick(page, plus);
+        const firstDraftMs = await timeIdleNewSessionClick(page, plus);
         const editor = local.getByRole('textbox');
         expect(
           await editor.evaluate((node) => node.getBoundingClientRect().height),
@@ -2690,7 +2718,8 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           (thread) => window.__f0.selection().thread === thread,
           third.root.threadId,
         );
-        await timeIdleNewSessionClick(page, plus);
+        const restoredDraftMs = await timeIdleNewSessionClick(page, plus);
+        console.info('F0 warm draft timing', { firstDraftMs, restoredDraftMs });
         expect(await editor.innerText()).toBe('这段文字只存在于切走前的草稿。');
         expect(blankRoots.size).toBe(1);
         const viewport = { width: 390, height: 844 };
