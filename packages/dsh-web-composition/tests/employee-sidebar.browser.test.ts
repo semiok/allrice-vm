@@ -1258,6 +1258,30 @@ suite('real AllRice sidebar in installed native profiles', () => {
           .tap();
         await opener.waitFor();
       }
+      await opener.tap();
+      await view
+        .getByRole('dialog', { name: '任务与历史', exact: true })
+        .getByRole('button', { name: '员工市场', exact: true })
+        .tap();
+      const market = view.locator('[data-allrice-employee-market]');
+      const back = market.getByRole('button', {
+        name: '返回聊天',
+        exact: true,
+      });
+      await back.waitFor();
+      expect(
+        await back.evaluate((node) => {
+          const panel = node.closest('[data-global-panel]')!;
+          return {
+            padding: getComputedStyle(panel).paddingBlockStart,
+            y: node.parentElement!.getBoundingClientRect().top,
+            x: node.getBoundingClientRect().x,
+          };
+        }),
+      ).toEqual({ padding: '0px', x: 16, y: 0 });
+      expect(await opener.count()).toBe(0);
+      await back.tap();
+      await opener.waitFor();
     } finally {
       await view.close();
     }

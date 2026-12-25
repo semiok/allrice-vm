@@ -1,4 +1,5 @@
 .page {
+  min-inline-size: 0;
   min-block-size: 0;
   block-size: 100%;
   overflow: auto;
@@ -742,21 +743,38 @@
   opacity: 1;
 }
 
-@media (max-width: 600px) {
+@media (width < 768px) {
+  .back {
+    padding-inline: var(--ar-space-4);
+  }
+
+  :global(html:not([data-platform], [data-windows-titlebar]))
+    :global([data-sidebar-drawer])
+    .back {
+    position: sticky;
+    inset-block-start: 0;
+    z-index: 3;
+    min-block-size: calc(
+      var(--ar-space-8) + var(--ar-space-6) + env(safe-area-inset-top)
+    );
+    padding-block-start: calc(var(--ar-space-2) + env(safe-area-inset-top));
+    background: var(--dsw-alias-bg-base);
+  }
+
   .tabs.tabs {
+    min-inline-size: 0;
     flex-wrap: nowrap;
     overflow-x: auto;
+    overscroll-behavior-inline: contain;
   }
 
   .tabs.tabs > :global([data-slot='workbench-tabs-trigger']) {
     flex: none;
     padding-inline: var(--ar-space-1);
   }
+}
 
-  .back {
-    padding-inline: var(--ar-space-4);
-  }
-
+@media (max-width: 600px) {
   .inner {
     padding-block-start: var(--ar-space-5);
   }
@@ -1020,10 +1038,12 @@
     position: static;
     inset-block-start: auto;
     max-block-size: none;
+    min-inline-size: 0;
     max-inline-size: 100%;
     flex-flow: row nowrap;
     overflow-x: auto;
     overflow-y: hidden;
+    overscroll-behavior-inline: contain;
     overscroll-behavior-y: auto;
     padding: var(--ar-space-1);
     border-inline-end: 0;
@@ -1041,7 +1061,12 @@
   }
 
   .categoryLead {
+    flex: none;
     gap: var(--ar-space-1);
+  }
+
+  .categoryLabel {
+    overflow: visible;
   }
 
   .sidebarAvatar.sidebarAvatar {

@@ -5,7 +5,12 @@ import {
   TabsList,
   TabsTrigger,
 } from '@allrice/ui/workbench';
-import { useRef, useSyncExternalStore, type ReactNode } from 'react';
+import {
+  useLayoutEffect,
+  useRef,
+  useSyncExternalStore,
+  type ReactNode,
+} from 'react';
 import css from './employee-vocational-catalog.module.css';
 
 export type VocationalCategory = Readonly<{
@@ -18,12 +23,36 @@ export type VocationalCategory = Readonly<{
 }>;
 
 function narrowLayout() {
-  return window.matchMedia('(max-width: 767px)');
+  return window.matchMedia('(width < 768px)');
 }
 function subscribeLayout(onChange: () => void) {
   const media = narrowLayout();
   media.addEventListener('change', onChange);
   return () => media.removeEventListener('change', onChange);
+}
+
+export function useRevealVocationalTab(value: string | undefined) {
+  const ref = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const list = ref.current;
+    if (
+      !list ||
+      !narrowLayout().matches ||
+      list.scrollWidth <= list.clientWidth
+    )
+      return;
+    const tab = list.querySelector('[role="tab"][aria-selected="true"]');
+    if (!tab) return;
+    const left = list.getBoundingClientRect().left + list.clientLeft;
+    const right = left + list.clientWidth;
+    const bounds = tab.getBoundingClientRect();
+    const offset =
+      bounds.left < left
+        ? bounds.left - left
+        : Math.max(0, bounds.right - right);
+    if (offset) list.scrollBy({ left: offset, behavior: 'instant' });
+  }, [value]);
+  return ref;
 }
 
 export function VocationalCategorySidebar({
@@ -51,9 +80,11 @@ export function VocationalCategorySidebar({
     categories.find(({ id }) => id === active)?.id ??
     categories.find(({ id }) => id === fallback)?.id ??
     categories[0]?.id;
+  const list = useRevealVocationalTab(value);
   if (!value) return null;
   function selectCategory(next: string) {
     onSelect(next);
+    if (narrow) return;
     const directory = directoryRef.current;
     const scroller = directory?.closest('[data-allrice-vocational-catalog]');
     if (!directory || !scroller) return;
@@ -61,7 +92,7 @@ export function VocationalCategorySidebar({
     const stickyTop = sidebar
       ? Number.parseFloat(getComputedStyle(sidebar).insetBlockStart)
       : Number.NaN;
-    const offset = !narrow && Number.isFinite(stickyTop) ? stickyTop : 12;
+    const offset = Number.isFinite(stickyTop) ? stickyTop : 12;
     const delta =
       directory.getBoundingClientRect().top -
       (scroller.getBoundingClientRect().top + offset);
@@ -81,6 +112,7 @@ export function VocationalCategorySidebar({
       className={css.directory}
     >
       <TabsList
+        ref={list}
         aria-label={label}
         className={css.categorySidebar}
         activateOnFocus

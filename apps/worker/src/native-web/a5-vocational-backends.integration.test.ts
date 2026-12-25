@@ -21,6 +21,7 @@ import {
   BrowserObservationSchema,
   nilObjectId,
   staticBrowserImageV1,
+  type BrowserAction,
   type BrowserObservation,
   type StoragePort,
   type SidebarBrowserControl,
@@ -586,6 +587,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ['workspace', 'sidebar_login'] as const,
           ['workspace', 'sidebar_login_rename_first'] as const,
           ['workspace', 'sidebar_login_revoked_handoff'] as const,
+          ['workspace', 'screenshot_stage_recovery'] as const,
         ]
       : []),
     ['static', 'completed'],
@@ -4404,6 +4406,94 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             launch.mockRestore();
             release.resolve();
             await blocker;
+          }
+          return;
+        }
+        if (kind === 'workspace' && outcome === 'screenshot_stage_recovery') {
+          const browser = await chromium.launch({
+            executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
+            headless: true,
+          });
+          try {
+            const context = await browser.newContext();
+            await context.route(browserArgs.url, (route) =>
+              route.fulfill({
+                contentType: 'text/html',
+                body: `<button id="details">Details</button><output>0</output>
+                  <script>
+                    const output = document.querySelector('output');
+                    document.getElementById('details').onclick = () => {
+                      output.textContent = String(Number(output.textContent) + 1);
+                    };
+                  </script>`,
+              }),
+            );
+            type WorkspaceView = {
+              workspaceId: string;
+              profileId: string;
+              fence: number;
+              observation: BrowserObservation;
+            };
+            const open = await prepare(authority, {
+              browser: async (options) => {
+                options.onStarting?.();
+                return attachControlledContext(
+                  context,
+                  browser,
+                  options,
+                  async () => {},
+                );
+              },
+            });
+            const opened = (await open()) as WorkspaceView;
+            const output = context.pages()[0]!.locator('output');
+            const act = async (view: WorkspaceView, action: BrowserAction) => {
+              const call = await witness({
+                command: 'act',
+                workspaceId: view.workspaceId,
+                profileId: view.profileId,
+                fence: view.fence,
+                observationId: view.observation.id,
+                action,
+              });
+              const dispatch = await prepare(call);
+              return (await dispatch()) as WorkspaceView;
+            };
+            const click = (view: WorkspaceView): BrowserAction => {
+              const button = view.observation.elements.find(
+                ({ label }) => label === 'Details',
+              );
+              if (!button)
+                throw Error('Missing Details button in the observation');
+              return { type: 'click', elementId: button.id };
+            };
+            const storageWrite = vi
+              .spyOn(LocalStorageAdapter.prototype, 'put')
+              .mockRejectedValueOnce(Error('Screenshot write failed'));
+            try {
+              await expect(act(opened, click(opened))).rejects.toThrow(
+                'BROWSER_CONTROLLER_UNAVAILABLE',
+              );
+              expect(storageWrite).toHaveBeenCalledOnce();
+            } finally {
+              storageWrite.mockRestore();
+            }
+            expect(await output.textContent()).toBe('1');
+            await expect(act(opened, click(opened))).rejects.toThrow(
+              'BROWSER_CONTROLLER_UNAVAILABLE',
+            );
+            expect(await output.textContent()).toBe('1');
+            const fresh = await act(opened, { type: 'observe' });
+            expect(fresh.observation.id).not.toBe(opened.observation.id);
+            expect(fresh.observation.screenshotObjectId).toBeTruthy();
+            const updated = await act(fresh, click(fresh));
+            expect(updated.observation.revision).toBe(
+              fresh.observation.revision + 1,
+            );
+            expect(await output.textContent()).toBe('2');
+          } finally {
+            await stopDEntryBrowserWorkspaces();
+            await browser.close();
           }
           return;
         }

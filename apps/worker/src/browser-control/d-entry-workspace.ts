@@ -464,6 +464,10 @@ export async function actDEntryBrowserWorkspace(
     } catch (error) {
       observation = null;
       screenshot = undefined;
+      const needsObservation =
+        !live &&
+        error instanceof Error &&
+        error.message === 'BROWSER_OBSERVATION_STALE';
       if (
         live &&
         live.canView(op.command.fence) &&
@@ -472,7 +476,10 @@ export async function actDEntryBrowserWorkspace(
       ) {
         await live.pauseForLogin();
         loginWait = true;
-      } else if (!live || live.canView(op.command.fence)) {
+      } else if (
+        !needsObservation &&
+        (!live || live.canView(op.command.fence))
+      ) {
         controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
       }
     }

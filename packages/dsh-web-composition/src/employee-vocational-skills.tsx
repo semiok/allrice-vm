@@ -87,6 +87,7 @@ import { EmployeeVocationalAvatar } from './employee-vocational-avatar';
 import { EmployeeVocationalCatalogCard } from './employee-vocational-catalog-card';
 import {
   groupVocationalEntries,
+  useRevealVocationalTab,
   VocationalCatalogGroups,
   VocationalCategorySidebar,
   vocationalDirectoryFacets,
@@ -762,7 +763,7 @@ function VerifiedVocationalView(props: ComponentProps<typeof VocationalView>) {
         </StatusNotice>
       ) : (
         <Tabs value={section}>
-          <VocationalSectionTabs disabled />
+          <VocationalSectionTabs section={section} disabled />
           <TabsContent value={section} className={css.body}>
             <VocationalCatalogSkeleton label={catalogLoadingLabel} />
           </TabsContent>
@@ -840,14 +841,22 @@ function tabLabel(label: string, count: number | undefined) {
 }
 
 function VocationalSectionTabs({
+  section,
   counts,
   disabled,
 }: {
+  section: Section;
   counts?: Readonly<Record<Section, number | undefined>>;
   disabled?: boolean;
 }) {
+  const list = useRevealVocationalTab(section);
   return (
-    <TabsList aria-label="职业技能类型" className={css.tabs} activateOnFocus>
+    <TabsList
+      ref={list}
+      aria-label="职业技能类型"
+      className={css.tabs}
+      activateOnFocus
+    >
       {sections.map(([value, label]) => (
         <TabsTrigger key={value} value={value} disabled={disabled}>
           {tabLabel(label, counts?.[value])}
@@ -2411,7 +2420,11 @@ function VocationalView({
             setSection(next);
           }}
         >
-          <VocationalSectionTabs counts={counts} disabled={employeeBatch} />
+          <VocationalSectionTabs
+            section={section}
+            counts={counts}
+            disabled={employeeBatch}
+          />
           {!selection && (notice || uncertain || remainingPlugins) && (
             <StatusNotice tone="danger">
               {notice || '有一批员工设置待核对。'}

@@ -611,6 +611,7 @@ export function EmployeeMarket({
       className={`${catalogCss.page} ${css.surface}`}
       ref={scroller}
       aria-labelledby={titleId}
+      data-allrice-employee-market
     >
       <div className={catalogCss.back}>
         <Button

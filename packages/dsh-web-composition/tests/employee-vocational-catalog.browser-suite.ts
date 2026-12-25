@@ -2649,6 +2649,115 @@ export function registerVocationalCatalogTests() {
           await page.waitForFunction(() =>
             document.body.hasAttribute('data-ds-dark-theme'),
           );
+          await select(/^通用技能 /);
+          const back = shelf.getByRole('button', {
+            name: '返回聊天',
+            exact: true,
+          });
+          expect(
+            await back.evaluate((node) => {
+              const panel = node.closest('[data-global-panel]')!;
+              return {
+                padding: getComputedStyle(panel).paddingBlockStart,
+                x: node.getBoundingClientRect().x,
+              };
+            }),
+          ).toEqual({ padding: '0px', x: 16 });
+          const bar = back.locator('..');
+          const originalTop = (await bar.boundingBox())!.y;
+          expect(originalTop).toBe(0);
+          expect(
+            await shelf.evaluate((el) => {
+              el.scrollTop = 72;
+              return el.scrollTop;
+            }),
+          ).toBe(72);
+          expect((await bar.boundingBox())!.y).toBe(originalTop);
+          const expectReachableTab = async (list: Locator, choice: Locator) => {
+            const before = await shelf.evaluate((element) => element.scrollTop);
+            await list.evaluate((element) => {
+              element.scrollLeft = 0;
+            });
+            await choice.evaluate((element) =>
+              (element as HTMLElement).click(),
+            );
+            await expect
+              .poll(() =>
+                choice.evaluate((element) => {
+                  const rail = element.closest('[role="tablist"]')!;
+                  const viewport = rail.getBoundingClientRect();
+                  const box = element.getBoundingClientRect();
+                  const text = document.createRange();
+                  text.selectNodeContents(element);
+                  const ink = text.getBoundingClientRect();
+                  return {
+                    active: element.getAttribute('aria-selected'),
+                    scrollable: rail.scrollWidth > rail.clientWidth,
+                    visible:
+                      box.left >= viewport.left - 0.5 &&
+                      box.right <= viewport.right + 0.5,
+                    unclipped:
+                      ink.left >= box.left - 0.5 &&
+                      ink.right <= box.right + 0.5,
+                  };
+                }),
+              )
+              .toEqual({
+                active: 'true',
+                scrollable: true,
+                visible: true,
+                unclipped: true,
+              });
+            expect(await shelf.evaluate((element) => element.scrollTop)).toBe(
+              before,
+            );
+          };
+          await shelf.evaluate((element) => {
+            element.scrollTop = 0;
+          });
+          await expectReachableTab(
+            filters,
+            filters.getByRole('tab', { name: /^文档办公 / }),
+          );
+          await expectReachableTab(filters, filters.getByRole('tab').last());
+          const extras = [
+            {
+              employeeInstanceId: uuid(90),
+              displayName: '桌面与移动兼容性验证员工',
+            },
+            {
+              employeeInstanceId: uuid(91),
+              displayName: '负责文档整理和项目协作的员工',
+            },
+          ];
+          const updateDirectory = (change: object) =>
+            page.evaluate((detail) => {
+              window.dispatchEvent(
+                new CustomEvent('fixture-vocational-directory-update', {
+                  detail,
+                }),
+              );
+            }, change);
+          try {
+            for (const hired of extras) await updateDirectory({ hired });
+            await expectReachableTab(
+              tabs,
+              tabs.getByRole('tab', { name: /^员工启停 4/ }),
+            );
+            expect(await employeeTabs.getByRole('tab').count()).toBe(4);
+            for (const employee of extras) {
+              await expectReachableTab(
+                employeeTabs,
+                employeeTabs.getByRole('tab', {
+                  name: new RegExp('^' + employee.displayName + ' '),
+                }),
+              );
+            }
+          } finally {
+            for (const { employeeInstanceId } of extras)
+              await updateDirectory({ removedEmployeeId: employeeInstanceId });
+          }
+          await peerTab.click();
           expect(
             await page.evaluate(() => document.documentElement.scrollWidth),
           ).toBe(390);
