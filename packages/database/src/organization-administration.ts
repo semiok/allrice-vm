@@ -440,15 +440,15 @@ export async function resetOrganizationPassword(
   const [snapshot] = value.password
     ? []
     : await peopleRows(sql, id, { userId });
-  if (!value.password && !snapshot?.username)
-    throw new OrganizationAdministrationError('account_conflict');
   const hash = value.password
     ? await hashPassword(value.password)
-    : await hashOrganizationInitialPassword(String(snapshot!.username));
+    : snapshot?.username
+      ? await hashOrganizationInitialPassword(String(snapshot.username))
+      : undefined;
   await sql.begin(async (tx) => {
     await tx`set local lock_timeout = '500ms'`;
     const row = await lockPerson(tx, context, id, userId);
-    if (!value.password && row.username !== snapshot?.username)
+    if (!hash || (!value.password && row.username !== snapshot?.username))
       throw new OrganizationAdministrationError('account_conflict');
     await tx`update allrice_users set password_hash=${hash},updated_at=now() where id=${userId}`;
     await tx`update allrice_sessions set revoked_at=now() where user_id=${userId} and revoked_at is null`;
