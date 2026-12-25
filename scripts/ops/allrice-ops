@@ -361,15 +361,31 @@ def run_restore(install, host, options, active):
         require(pending['action'] == 'restore' and pending['phase'] in
                 ('prepared', 'restored-offline', 'starting-restore'), 'OPS_UNFINISHED_OPERATION')
         require(active is None or pending['phase'] == 'starting-restore', 'OPS_RESTORE_WRITER_LIVE')
-    authority = None
+    authority = result = None
 
     def check_restore(release, environment):
-        nonlocal authority
+        nonlocal authority, result
         authority = authorize_restore(install, options.source, options.disaster_authorization, release)
         bundle = install.release_dir(release['manifestDigest'])
         protocol = install.run([bundle / 'native/node/bin/node',
             bundle / 'apps/worker/dist/person-vm/restore-installation.js', '--protocol'])
         require(protocol.strip() == b'allrice-restore-rebind-v4', 'OPS_RESTORE_EXECUTOR_INCOMPATIBLE')
+        source = authority['receipt']
+        result = {
+            'operationId': pending['operationId'] if pending else str(uuid.uuid4()),
+            'action': 'restore',
+            'candidate': release['manifestDigest'],
+            'installationId': release['installation']['installationId'],
+            'backupOperationId': source['operationId'],
+            'databaseKeysDigest': hashlib.sha256(json.dumps(database_keys(environment), sort_keys=True).encode()).hexdigest(),
+            'handoff': authority,
+            'dataRoots': {name: str(path) for name, path in components(install, environment, release).items()},
+            'database': {key: value for key, value in pg_environment(environment['DATABASE_URL']).items()
+                         if key != 'PGPASSWORD'},
+        }
+        if pending:
+            require(result == {key: value for key, value in pending.items() if key != 'phase'},
+                    'OPS_RESTORE_RETRY_INPUT_CHANGED')
         if pending is None or pending['phase'] == 'prepared':
             host.preflight(bundle, release, environment)
 
@@ -377,21 +393,7 @@ def run_restore(install, host, options, active):
                                    expected_digest=pending['candidate'] if pending else None)
     bundle = install.release_dir(candidate['manifestDigest'])
     source = authority['receipt']
-    result = {
-        'operationId': pending['operationId'] if pending else str(uuid.uuid4()),
-        'action': 'restore',
-        'candidate': candidate['manifestDigest'],
-        'installationId': candidate['installation']['installationId'],
-        'backupOperationId': source['operationId'],
-        'databaseKeysDigest': hashlib.sha256(json.dumps(database_keys(env), sort_keys=True).encode()).hexdigest(),
-        'handoff': authority,
-        'dataRoots': {name: str(path) for name, path in components(install, env, candidate).items()},
-        'database': {key: value for key, value in pg_environment(env['DATABASE_URL']).items()
-                     if key != 'PGPASSWORD'},
-    }
     if pending:
-        require(result == {key: value for key, value in pending.items() if key != 'phase'},
-                'OPS_RESTORE_RETRY_INPUT_CHANGED')
         durable_state(install.transaction_path)
     else:
         atomic_json(install.transaction_path, {**result, 'phase': 'prepared'})
@@ -533,6 +535,7 @@ def run(options):
             assert_same_storage(install, current, current_env, release, environment)
             db_command(install, release, environment, 'compatible', bundle / 'release.json')
         if options.action == 'init':
+            database_admin_environment(install, environment)
             for path in components(install, environment, release).values():
                 require(not path.exists() or not any(path.iterdir()), 'OPS_INIT_DATA_ROOT_IN_USE')
 

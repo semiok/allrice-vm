@@ -4640,6 +4640,25 @@ suite('Account Host maintenance drain with PostgreSQL', () => {
           125_000,
         );
         expect(proof.count).toBe(1);
+        if (scenario === 'scheduled') {
+          const claim = await scheduleStore.claim(30_000);
+          expect(claim?.planId).toBe(plan!.plan_id);
+          const dispatch = vi.fn(async () => {});
+          await f.db.begin(async (tx) => {
+            await tx`select pg_advisory_xact_lock(hashtextextended('d_entry_rollout_policy',0))`;
+            await expect(
+              scheduleStore.withClaimAuthority(claim!, vmSignal(), dispatch),
+            ).rejects.toMatchObject({
+              code: '55P03',
+              message: 'D entry release policy is being published',
+            });
+            await tx`select plan_id from person_vm_scheduled_wakes where plan_id=${claim!.planId} for update nowait`;
+          });
+          expect(dispatch).not.toHaveBeenCalled();
+          await expect(scheduleStore.releaseUnusedClaim(claim!)).resolves.toBe(
+            true,
+          );
+        }
         const restarted = createProductionScheduledWake({
           startup: { activityCatalogs: () => [] },
           database: f.db,

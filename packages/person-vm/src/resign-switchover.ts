@@ -317,7 +317,9 @@ export async function finalizePersonVmResignSystemDisk(
     if (
       links.every(
         ({ receipt }) =>
-          receipt.transition &&
+          (receipt.transition === 'restore-rebind' ||
+            receipt.transition === 'industry-enable' ||
+            receipt.transition === 'industry-disable') &&
           !receipt.systemDisk &&
           receipt.rollbackJournalContract === undefined,
       )

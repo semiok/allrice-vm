@@ -1121,34 +1121,6 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     expect(await store.claim(300_000)).toBeNull();
   });
 
-  it('yields an admitted wake to a concurrent rollout publication without waiting on its policy lock', async () => {
-    const f = await fixture();
-    await publishFixtureAuthority(f);
-    const plan = randomUUID();
-    expect(
-      await f.module().prepareStopWithWake(f.binding, plan, signal),
-    ).toMatchObject({ ok: true });
-    await f.stop(plan);
-    const store = f.store();
-    const claim = await store.claim(300_000);
-    expect(claim?.planId).toBe(plan);
-    const dispatch = vi.fn(async () => {});
-    await db.begin(async (tx) => {
-      await tx`select pg_advisory_xact_lock(hashtextextended('d_entry_rollout_policy',0))`;
-      await expect(
-        store.withClaimAuthority(claim!, signal, dispatch),
-      ).rejects.toMatchObject({
-        code: '55P03',
-        message: 'D entry release policy is being published',
-      });
-      await tx`select plan_id from person_vm_scheduled_wakes where plan_id=${plan} for update nowait`;
-    });
-    expect(dispatch).not.toHaveBeenCalled();
-    await store.withClaimAuthority(claim!, signal, dispatch);
-    expect(dispatch).toHaveBeenCalledOnce();
-    expect(await store.settle(claim!, { state: 'ready' })).toBe(true);
-  });
-
   it('restores the background retry deadline when a foreground capacity check refuses the new epoch', async () => {
     const x = await retainedFixture(1);
     await fixture(); // A separate VM still owns the one physical slot.

@@ -68,9 +68,12 @@ it('requires the account kind in a production Portal admission response', async 
       },
     },
   );
-  cleanups.push(() => browser.terminate());
-  const [, response] = await once(browser, 'unexpected-response');
+  cleanups.push(() => {
+    if (browser.readyState === WebSocket.OPEN) browser.terminate();
+  });
+  const [request, response] = await once(browser, 'unexpected-response');
   response.resume();
+  request.destroy();
   expect(response.statusCode).toBe(403);
   expect(f.probe).toHaveBeenCalledOnce();
   expect(connect).not.toHaveBeenCalled();

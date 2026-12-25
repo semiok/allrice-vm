@@ -776,7 +776,7 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       memberManaged: true,
       credentialKey: 'af'.repeat(32),
     });
-    const ids = [];
+    const ids: string[] = [];
     for (const name of ['Records A', 'Records B']) {
       const connection = await store.create(f.context, {
         workspaceId: f.workspace,
@@ -800,6 +800,7 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
     let peer: ReturnType<typeof f.employeeBindings.freeze> | undefined;
     try {
       await db.begin(async (tx) => {
+        const [blocker] = await tx`select pg_backend_pid() as pid`;
         const own = await f.employeeBindings.freeze(
           scope,
           f.employee,
@@ -816,8 +817,8 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
         peer = f.employeeBindings.freeze(scope, f.employee, f.version);
         void peer.catch(() => {});
         await waitUntil(async () => {
-          const [blocked] = await tx`select query from pg_stat_activity
-            where pg_backend_pid() = any(pg_blocking_pids(pid))
+          const [blocked] = await db`select query from pg_stat_activity
+            where ${blocker!.pid}::int = any(pg_blocking_pids(pid))
               and lower(query) like 'insert into allrice_employee_mcp_bindings%'
             limit 1`;
           if (!blocked) return false;
@@ -923,6 +924,12 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
       bearerToken: f.service.state.token,
     });
     await discover();
+    const savedEnvironment = {
+      ALLRICE_DEPLOYMENT_PROFILE: process.env.ALLRICE_DEPLOYMENT_PROFILE,
+      ALLRICE_INSTALLATION_CAPABILITIES:
+        process.env.ALLRICE_INSTALLATION_CAPABILITIES,
+      ALLRICE_CLOUD_MCP_ENABLED: process.env.ALLRICE_CLOUD_MCP_ENABLED,
+    };
     vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '0');
     try {
       await resumeManagedMcpConnections(20, db);
@@ -938,9 +945,8 @@ suite('P16 real approval → frozen MCP → HTTP operation ledger', () => {
         await db`select id from allrice_conversation_commands where session_id=${f.session}`,
       ).toHaveLength(0);
     } finally {
-      vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
-      vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'dev');
-      vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', undefined);
+      for (const [name, value] of Object.entries(savedEnvironment))
+        vi.stubEnv(name, value);
       await db`update allrice_mcp_binding_config set endpoint=${connection.endpoint} where binding_id=${connection.id}`;
     }
     await resumeManagedMcpConnections(20, db);
