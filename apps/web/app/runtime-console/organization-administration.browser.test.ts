@@ -499,6 +499,116 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     }
   });
 
+  it.each(['read-first', 'write-first'])(
+    'shows a redacted committed reset after concurrent authorization loss (%s)',
+    async (order) => {
+      const admin = (await authenticateSession(adminToken))!;
+      const company = await createManagedOrganization(admin, {
+        name: `改密回执顺序 ${order}`,
+      });
+      const username = `order-${randomUUID().slice(0, 8)}`;
+      await importOrganizationPeople(admin, company.organizationId, {
+        people: [{ username, displayName: '并发改密员工' }],
+      });
+      const employee = await login({ username, password: `${username}@123` });
+      const scope = `/api/v1/admin/organizations/${company.organizationId}`;
+      const context = await browser.newContext();
+      await context.addCookies([
+        { name: 'fixture_session', value: adminToken, url: origin },
+      ]);
+      const page = await context.newPage();
+      const peopleRead = Promise.withResolvers<void>();
+      const denyPeople = Promise.withResolvers<void>();
+      const resetCommitted = Promise.withResolvers<void>();
+      const deliverReceipt = Promise.withResolvers<void>();
+      const panel = page.getByRole('region', { name: '公司员工' });
+      const row = panel.getByRole('row').filter({ hasText: username });
+      try {
+        await page.goto(origin);
+        await page.getByLabel('管理公司').selectOption(company.organizationId);
+        await row.waitFor();
+        await page.route(
+          (url) => url.pathname === scope + '/people',
+          async (route) => {
+            peopleRead.resolve();
+            await denyPeople.promise;
+            await route.fulfill({
+              status: 401,
+              json: {
+                error: { code: 'AUTHENTICATION_REQUIRED' },
+              },
+            });
+          },
+          { times: 1 },
+        );
+        await page.route(
+          '**' + scope + '/people/*/password',
+          async (route) => {
+            const response = await route.fetch();
+            expect(response.ok()).toBe(true);
+            resetCommitted.resolve();
+            if (order === 'write-first') return route.fulfill({ response });
+            await deliverReceipt.promise;
+            await route.fulfill({
+              status: 401,
+              headers: { [withheldWriteReceiptHeader]: '1' },
+              json: { error: { code: 'AUTHENTICATION_REQUIRED' } },
+            });
+          },
+          { times: 1 },
+        );
+        if (order === 'read-first') {
+          await page.route(
+            '**' + scope + '/departments',
+            (route) =>
+              route.fulfill({
+                status: 503,
+                json: { code: 'DEPENDENCY_UNAVAILABLE' },
+              }),
+            { times: 1 },
+          );
+          await panel.getByRole('button', { name: '刷新员工' }).click();
+          await peopleRead.promise;
+          await panel
+            .getByRole('alert')
+            .filter({ hasText: '请求未完成' })
+            .waitFor();
+        }
+        await row.locator('summary').click();
+        await row
+          .getByRole('button', { name: '重置密码', exact: true })
+          .click();
+        await resetCommitted.promise;
+        expect(await authenticateSession(employee.session.token)).toBeNull();
+        if (order === 'write-first') {
+          await peopleRead.promise;
+          await panel
+            .getByRole('status')
+            .filter({ hasText: '并发改密员工 的密码已重置' })
+            .waitFor();
+        }
+        denyPeople.resolve();
+        await panel
+          .getByRole('alert')
+          .filter({ hasText: '登录已过期' })
+          .waitFor();
+        expect(await row.count()).toBe(0);
+        deliverReceipt.resolve();
+        await panel
+          .getByRole('status')
+          .filter({ hasText: '员工密码已重置，旧登录已退出。请刷新页面。' })
+          .waitFor();
+        expect(
+          await panel.getByText('并发改密员工', { exact: false }).count(),
+        ).toBe(0);
+      } finally {
+        denyPeople.resolve();
+        deliverReceipt.resolve();
+        await context.close();
+      }
+    },
+  );
+
   it.each([1440, 390])(
     'shows organization AI instances and exact shared detail/file boundaries (%i)',
     async (width) => {

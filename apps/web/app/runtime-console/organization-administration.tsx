@@ -455,8 +455,8 @@ export function OrganizationPeople({
   const [loading, setLoading] = useState(false),
     [busy, setBusy] = useState(false);
   const [retired, setRetired] = useState(false);
-  const [error, setError] = useState(''),
-    [notice, setNotice] = useState('');
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState<{ text: string; retiredText: string }>();
   const [editor, setEditor] = useState<
     'new' | 'bulk' | OrganizationPerson | null
   >(null);
@@ -492,7 +492,13 @@ export function OrganizationPeople({
     setManagingDepartments(false);
     setInitialUsername('');
     setCustomPassword(null);
-    setNotice('');
+    setNotice(
+      (current) =>
+        current && {
+          text: current.retiredText,
+          retiredText: current.retiredText,
+        },
+    );
     setError(message);
   }, []);
   useEffect(() => {
@@ -516,6 +522,15 @@ export function OrganizationPeople({
       setError('');
       const params = new URLSearchParams({ search: query });
       if (after) params.set('after', after);
+      const readFailed = (cause: unknown) => {
+        if (
+          !request.signal.aborted &&
+          cause instanceof OrganizationApiError &&
+          cause.authorityLost
+        )
+          retire(cause.message);
+        throw cause;
+      };
       try {
         const [result, departmentOptions] = await Promise.all([
           organizationApi<{
@@ -526,8 +541,11 @@ export function OrganizationPeople({
             received: (id) => {
               if (!request.signal.aborted) adminLogin.current = id;
             },
-          }),
-          loadOrganizationDepartmentOptions(organization.id, request.signal),
+          }).catch(readFailed),
+          loadOrganizationDepartmentOptions(
+            organization.id,
+            request.signal,
+          ).catch(readFailed),
         ]);
         if (request.signal.aborted || !checkLogin.current?.()) return;
         setDepartments(departmentOptions);
@@ -543,10 +561,7 @@ export function OrganizationPeople({
         );
         setNext(result.nextCursor);
       } catch (e) {
-        if (request.signal.aborted) return;
-        if (e instanceof OrganizationApiError && e.authorityLost)
-          retire(e.message);
-        else setError(errorMessage(e));
+        if (!request.signal.aborted) setError(errorMessage(e));
       } finally {
         if (!request.signal.aborted) setLoading(false);
       }
@@ -563,49 +578,63 @@ export function OrganizationPeople({
     input: unknown,
     message: string,
   ) {
-    const signal = lifetime.current?.signal;
-    if (!signal || !checkLogin.current?.()) return;
+    if (!checkLogin.current?.()) return;
+    const bound = url.startsWith(base + '/');
+    const committed = url.endsWith('/password')
+      ? '员工密码已重置，旧登录已退出。请刷新页面。'
+      : '员工变更已提交，请刷新页面查看当前状态。';
     setBusy(true);
     setError('');
-    setNotice('');
+    setNotice(undefined);
     try {
-      const expected = url.startsWith(base + '/')
-        ? adminLogin.current
-        : undefined;
-      if (url.startsWith(base + '/') && !expected)
+      const expected = bound ? adminLogin.current : undefined;
+      if (bound && !expected)
         throw new OrganizationApiError(401, 'AUTHENTICATION_REQUIRED');
+      // Once sent, collect the write outcome even if a concurrent read retires
+      // this panel. The server still checks the original administrator login.
       await organizationApi(
         url,
         method,
         input,
-        signal,
+        undefined,
         expected ? { expected, received: () => {} } : undefined,
       );
-      if (!checkLogin.current?.()) return;
+      const current = checkLogin.current?.();
+      setNotice({
+        text: current ? message : committed,
+        retiredText: committed,
+      });
+      if (!current) return;
       setEditor(null);
-      setNotice(message);
       await load();
       if (checkLogin.current?.()) onChanged();
     } catch (e) {
-      if (signal.aborted) return;
+      const current = checkLogin.current?.();
       if (e instanceof OrganizationApiError && e.receiptWithheld) {
-        retire('');
-        setNotice(
-          url.endsWith('/password')
-            ? '员工密码已重置，旧登录已退出。请刷新页面。'
-            : '员工变更已提交，请刷新页面查看当前状态。',
-        );
-      } else if (e instanceof OrganizationApiError && e.authorityLost)
+        if (current) retire('');
+        setNotice({ text: committed, retiredText: committed });
+      } else if (
+        current &&
+        e instanceof OrganizationApiError &&
+        e.authorityLost
+      )
         retire(e.message);
-      else setError(errorMessage(e));
+      else if (
+        bound &&
+        (!(e instanceof OrganizationApiError) || e.status >= 500)
+      ) {
+        if (current) retire('');
+        const uncertain = '员工变更结果待核对，请暂缓重复提交。';
+        setNotice({ text: uncertain, retiredText: uncertain });
+      } else if (current) setError(errorMessage(e));
     } finally {
       setBusy(false);
     }
   }
   useEffect(() => {
-    onBusy(busy || editing);
+    onBusy(!retired && (busy || editing));
     return () => onBusy(false);
-  }, [busy, editing, onBusy]);
+  }, [busy, editing, onBusy, retired]);
   function savePerson(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const data = new FormData(event.currentTarget);
@@ -649,9 +678,9 @@ export function OrganizationPeople({
             {error}
           </p>
         )}
-        {notice && (
+        {(notice || busy) && (
           <p className={styles.notice} role="status">
-            {notice}
+            {notice?.retiredText ?? '正在核对员工变更结果…'}
           </p>
         )}
       </section>
@@ -787,7 +816,7 @@ export function OrganizationPeople({
       )}
       {notice && (
         <p className={styles.notice} role="status">
-          {notice}
+          {notice.text}
         </p>
       )}
       {!!selectedPeople.length && (

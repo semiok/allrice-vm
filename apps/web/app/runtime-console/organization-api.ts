@@ -95,11 +95,12 @@ export async function organizationApi<T>(
     ...(input ? { body: JSON.stringify(input) } : {}),
   });
   if (!response.ok) {
+    if (response.headers.get(withheldWriteReceiptHeader) === '1')
+      throw new OrganizationApiError(response.status, '', true);
     const body = await response.json().catch(() => undefined);
     throw new OrganizationApiError(
       response.status,
-      body?.error?.code ?? body?.code,
-      response.headers.get(withheldWriteReceiptHeader) === '1',
+      body?.error?.code ?? body?.code ?? '',
     );
   }
   const body = await response.json();
