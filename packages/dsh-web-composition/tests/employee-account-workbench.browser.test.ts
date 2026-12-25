@@ -5675,7 +5675,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           page.on('console', (message) => {
             if (
-              phase === 'warm-idle-new-session' &&
+              (phase === 'warm-idle-new-session' ||
+                phase === 'native-first-receipt-early-native-history') &&
               message.text().startsWith('[d-entry.client-timing]')
             ) {
               const entry = JSON.parse(
@@ -8812,6 +8813,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               try {
                 let root: typeof initial;
                 if (history) {
+                  await waitForFocusedRoot(initial);
+                  await editor(initial).waitFor();
                   await page.waitForFunction(() =>
                     window.__a6Observed?.catalogsReady(),
                   );
@@ -8826,6 +8829,24 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   console.info(
                     'Native draft focused while history was held (ms)',
                     Math.round(elapsed),
+                  );
+                  await expect
+                    .poll(() =>
+                      warmBrowserTiming.some(
+                        ({ checkpoint }) => checkpoint === 'intentPreclaimed',
+                      ),
+                    )
+                    .toBe(true);
+                  console.info(
+                    'Native draft preclaimed selection timing',
+                    warmBrowserTiming.filter(({ checkpoint }) =>
+                      [
+                        'intentClaimStart',
+                        'intentPreclaimed',
+                        'intentClaimEnd',
+                        'navigation',
+                      ].includes(checkpoint),
+                    ),
                   );
                   expect(explicitCreates).toHaveLength(1);
                   root = explicitCreates[0]!;

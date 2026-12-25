@@ -148,6 +148,8 @@ type WorkbenchClientTimingPhase =
 type SelectionCheckpoint =
   | 'intentClaimStart'
   | 'intentClaimEnd'
+  | 'intentPreclaimed'
+  | 'intentPreclaimPending'
   | 'blankLeaseStart'
   | 'blankLeaseEnd'
   | 'intent'
