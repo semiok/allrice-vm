@@ -208,6 +208,16 @@ export function createProductionIndustryLaunch(input: {
             original.version !== desired ||
             original.launch?.memoryMiB !== scope.profile.memoryMiB;
           const { volumeUuid, inode } = backing;
+          let work: Promise<{ inode: string; digest: string }> | undefined;
+          const measureWork = () =>
+            (work ??= (async () => {
+              await prove();
+              const file = await readPersonVmWorkDiskFile(mount, signal);
+              return {
+                inode: file.inode,
+                digest: await hashStoppedWorkDisk(mount, signal),
+              };
+            })());
           const catalog = await inspectStoppedIndustryResignCatalog({
             mount,
             nativeName: await readStoppedNativeName(mount, row.vmId),
@@ -216,10 +226,10 @@ export function createProductionIndustryLaunch(input: {
             seal: bytes,
             controlsHost,
             signal,
+            readWorkDigest: async () => (await measureWork()).digest,
           });
           if (!change && !catalog.interrupted) return;
-          await prove();
-          const workFile = await readPersonVmWorkDiskFile(mount, signal);
+          const workFile = await measureWork();
           const reference = {
             hostPath: join(
               configuration.disk.root,
@@ -241,7 +251,7 @@ export function createProductionIndustryLaunch(input: {
             version: original.version,
             memoryMiB: original.launch?.memoryMiB,
             digest: stoppedDiskDigest(bytes),
-            workDigest: await hashStoppedWorkDisk(mount, signal),
+            workDigest: workFile.digest,
           };
         },
         { assertResignStopped: prove },

@@ -10,7 +10,7 @@ import {
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
-import { afterEach, expect, it } from 'vitest';
+import { afterEach, expect, it, vi } from 'vitest';
 import {
   ACCOUNT_WORK_DISK_NAME,
   rebindRestoredReadonlyReference,
@@ -42,7 +42,7 @@ const ref = (image: string) => 'docker.io/library/node@' + image;
 
 async function setup(
   rotateBase = false,
-  anotherOperation?: string,
+  otherOperations?: string | readonly string[],
   transition?: 'industry-enable' | 'restore-rebind',
 ) {
   const root = await realpath(await mkdtemp(join(tmpdir(), 'resign-unit-')));
@@ -54,6 +54,12 @@ async function setup(
   };
   const nativeName = 'allrice-' + scope.vmId;
   const operationId = randomUUID();
+  const allowedOperations = [
+    operationId,
+    ...(typeof otherOperations === 'string'
+      ? [otherOperations]
+      : (otherOperations ?? [])),
+  ];
   const dir = join(root, 'microsandbox');
   const path = join(dir, 'allrice-readonly-dsh.json');
   const backup = join(dir, '.allrice-dsh-resign-' + operationId + '.json');
@@ -294,7 +300,7 @@ async function setup(
   const runner = createPersonVmResignSwitchover({
     async withResignMount(disk, id, write, _signal, work) {
       expect(disk.vmId).toBe(scope.vmId);
-      expect([operationId, anotherOperation]).toContain(id);
+      expect(allowedOperations).toContain(id);
       if (mounted) throw Error('occupied mount');
       if (write) writableMounts++;
       mounted = true;
@@ -321,9 +327,13 @@ async function setup(
       return nativeName;
     },
     async readStorage() {
+      const current = transition
+        ? digest(await readFile(workPath))
+        : workDigest;
       return {
-        storageDigest,
-        workDigest: transition ? digest(await readFile(workPath)) : workDigest,
+        storageDigest:
+          transition === 'industry-enable' ? current : storageDigest,
+        workDigest: current,
       };
     },
     ...(rotateBase && { readSystemDisk: async () => systemPath }),
@@ -761,6 +771,7 @@ it('reconciles the catalog ahead of its industry seal when policy returns to the
       seal: await readFile(f.path),
       controlsHost: '',
       signal: f.request.signal,
+      readWorkDigest: async () => digest(await readFile(f.workPath)),
     });
   const initial = await inspectCatalog();
   expect(initial.interrupted).toBeUndefined();
@@ -813,9 +824,242 @@ it('reconciles the catalog ahead of its industry seal when policy returns to the
   );
 });
 
-it('collects a verified system rollback disk after an earlier metadata-only transition', async () => {
+it('uses the current work and storage digests after repeated industry switches', async () => {
+  const earlier = '00000000-0000-4000-8000-000000000001';
+  const later = '00000000-0000-4000-8000-000000000003';
+  const f = await setup(false, [earlier, later], 'industry-enable');
+  const original = Buffer.from(JSON.stringify(f.original));
+  await writeFile(f.path, original);
+  const enable = { ...f.request, originalDigest: 'sha256:' + digest(original) };
+  const readWorkDigest = vi.fn(async () => digest(await readFile(f.workPath)));
+  const inspect = async () =>
+    inspectStoppedIndustryResignCatalog({
+      mount: dirname(dirname(f.path)),
+      nativeName: f.nativeName,
+      scope: f.request.scope,
+      backing: f.backing,
+      seal: await readFile(f.path),
+      controlsHost: '',
+      signal: f.request.signal,
+      readWorkDigest,
+    });
+
+  const activeCatalog = await inspect();
+  expect(readWorkDigest).not.toHaveBeenCalled();
+  await expect(
+    f.runner.apply({ ...enable, operationId: earlier }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  const industrySeal = await readFile(f.path);
+  const changedWork = Buffer.from(
+    'account work after the earlier industry launch',
+  );
+  await writeFile(f.workPath, changedWork);
+  await expect(
+    f.runner.apply({
+      ...f.request,
+      transition: 'industry-disable',
+      originalDigest: 'sha256:' + digest(industrySeal),
+      original: f.request.candidate!,
+      candidate: { ...f.request.original, prepare: async () => f.original },
+    }),
+  ).resolves.toMatchObject({ status: 'applied' });
+  expect(await readFile(f.path)).toEqual(original);
+  expect(f.readCatalog()?.config).toBe(f.config);
+
+  await expect(
+    f.runner.apply({
+      ...enable,
+      operationId: later,
+      async assertStopped() {
+        if (f.readCatalog()?.config !== f.config)
+          throw Error('interrupted after catalog commit');
+      },
+    }),
+  ).rejects.toThrow('interrupted after catalog commit');
+  const receiptPath = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + later + '.json',
+  );
+  const receipt = JSON.parse(await readFile(receiptPath, 'utf8'));
+  await writeFile(
+    receiptPath,
+    JSON.stringify({ ...receipt, storageDigest: digest(f.bytes) }),
+  );
+  await expect(inspect()).rejects.toThrow('vm_resign_unknown_revision');
+  expect(readWorkDigest).toHaveBeenCalledOnce();
+
+  await writeFile(receiptPath, JSON.stringify(receipt));
+  readWorkDigest.mockClear();
+  const current = await inspect();
+  expect(readWorkDigest).toHaveBeenCalledOnce();
+  expect(current).toEqual({
+    ...activeCatalog,
+    interrupted: { operationId: later, transition: 'industry-enable' },
+  });
+  await expect(
+    f.runner.rollback({ ...enable, ...current.interrupted! }),
+  ).resolves.toMatchObject({ status: 'original' });
+  expect(await readFile(f.path)).toEqual(original);
+  expect(await readFile(f.workPath)).toEqual(changedWork);
+  expect(f.readCatalog()?.config).toBe(f.config);
+});
+
+it('keeps foreign rollback custody while collecting the verified current-host backup', async () => {
   const f = await setup(true);
   await f.runner.apply(f.request);
+  const upgrade = JSON.parse(await readFile(f.backup, 'utf8'));
+  const operationId = randomUUID();
+  const foreignJournal = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + operationId + '.json',
+  );
+  const foreignBackup = join(
+    dirname(f.systemPath),
+    '.allrice-system-disk-' + operationId + '.raw',
+  );
+  await writeFile(
+    foreignJournal,
+    JSON.stringify({
+      ...upgrade,
+      operationId,
+      backing: { volumeUuid: randomUUID(), inode: '999' },
+    }),
+    { mode: 0o600 },
+  );
+  await writeFile(foreignBackup, f.originalSystem, { mode: 0o600 });
+  await finalizePersonVmResignSystemDisk(
+    dirname(f.path),
+    f.nativeName,
+    f.request.scope,
+    f.systemPath,
+    2,
+    f.request.signal,
+    { backing: f.backing, seal: await readFile(f.path) },
+  );
+  await expect(readFile(f.systemBackup)).rejects.toMatchObject({
+    code: 'ENOENT',
+  });
+  await expect(readFile(f.backup)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(foreignBackup)).toEqual(f.originalSystem);
+  expect(await readFile(foreignJournal)).toBeDefined();
+});
+
+it('collects across industry cycles on either side of a system upgrade with the journal fence intact', async () => {
+  const [disable, upgrade, enableNew, disableNew] = Array.from(
+    { length: 4 },
+    () => randomUUID(),
+  );
+  const f = await setup(
+    true,
+    [disable!, upgrade!, enableNew!, disableNew!],
+    'industry-enable',
+  );
+  const old = f.original;
+  const industry = f.next as typeof old;
+  const replacement = (value: typeof old) => ({
+    ...value,
+    launch: {
+      ...value.launch!,
+      imageRef: ref(newImage),
+      imageDigest: newImage,
+    },
+  });
+  const next = replacement(old);
+  const nextIndustry = replacement(industry);
+  await writeFile(f.path, JSON.stringify(old));
+  async function apply(
+    operationId: string,
+    original: typeof old,
+    candidate: typeof old,
+    transition?: 'industry-enable' | 'industry-disable',
+  ) {
+    await expect(
+      f.runner.apply({
+        ...f.request,
+        transition,
+        operationId,
+        originalDigest: 'sha256:' + digest(await readFile(f.path)),
+        original: {
+          controlsHost: '',
+          async verify(value) {
+            expect(value).toEqual(original);
+          },
+        },
+        candidate: {
+          controlsHost: '',
+          ...(!transition && {
+            systemDisk: f.request.candidate!.systemDisk,
+            rollbackJournalContract: 2,
+          }),
+          async prepare() {
+            return candidate;
+          },
+          async verify(value) {
+            expect(value).toEqual(candidate);
+          },
+        },
+      }),
+    ).resolves.toMatchObject({ status: 'applied' });
+  }
+  await apply(f.request.operationId, old, industry, 'industry-enable');
+  await apply(disable!, industry, old, 'industry-disable');
+  await apply(upgrade!, old, next);
+  await apply(enableNew!, next, nextIndustry, 'industry-enable');
+  await apply(disableNew!, nextIndustry, next, 'industry-disable');
+
+  const backup = join(
+    dirname(f.systemPath),
+    '.allrice-system-disk-' + upgrade + '.raw',
+  );
+  const journal = join(
+    dirname(f.path),
+    '.allrice-dsh-resign-' + upgrade + '.json',
+  );
+  const seal = await readFile(f.path);
+  const finalize = (highWater: number) =>
+    finalizePersonVmResignSystemDisk(
+      dirname(f.path),
+      f.nativeName,
+      f.request.scope,
+      f.systemPath,
+      highWater,
+      f.request.signal,
+      { backing: f.backing, seal },
+    );
+  await finalize(2);
+  expect(await readFile(backup)).toEqual(f.originalSystem);
+  await finalize(3);
+  await finalize(3);
+  await expect(readFile(backup)).rejects.toMatchObject({ code: 'ENOENT' });
+  await expect(readFile(journal)).rejects.toMatchObject({ code: 'ENOENT' });
+  expect(await readFile(f.backup)).toBeDefined();
+  expect(await readFile(f.path)).toEqual(seal);
+});
+
+it('collects a verified system rollback disk after an earlier metadata-only transition', async () => {
+  const f = await setup(true, undefined, 'restore-rebind');
+  const candidate = {
+    ...f.original,
+    launch: {
+      ...f.original.launch!,
+      imageRef: ref(newImage),
+      imageDigest: newImage,
+    },
+  };
+  await f.runner.apply({
+    ...f.request,
+    transition: undefined,
+    candidate: {
+      ...f.request.candidate!,
+      controlsHost: f.request.original.controlsHost,
+      async prepare() {
+        return candidate;
+      },
+      async verify(value) {
+        expect(value).toEqual(candidate);
+      },
+    },
+  });
   const upgrade = JSON.parse(await readFile(f.backup, 'utf8'));
   const previous = Buffer.from(
     JSON.stringify({

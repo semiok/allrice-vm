@@ -197,6 +197,18 @@ async function hasStaging(...paths: string[]) {
   return found.some(Boolean);
 }
 
+function metadataOnlyResign(
+  receipt: Receipt,
+): receipt is Receipt & { transition: ResignTransition } {
+  return (
+    (receipt.transition === 'restore-rebind' ||
+      receipt.transition === 'industry-enable' ||
+      receipt.transition === 'industry-disable') &&
+    !receipt.systemDisk &&
+    receipt.rollbackJournalContract === undefined
+  );
+}
+
 /** Reclaim only operations on the verified seal's ancestry whose rollback
  * target is excluded by the committed journal fence. Keep the current
  * same-contract window, even if there are newer receipts on the disk. */
@@ -244,7 +256,8 @@ export async function finalizePersonVmResignSystemDisk(
     );
   if (!(await stillActive())) return;
 
-  const receipts: { path: string; receipt: Receipt; bytes: Buffer }[] = [];
+  type Journal = { path: string; receipt: Receipt; bytes: Buffer };
+  const byCandidateSeal = new Map<string, Journal[]>();
   function verifyScope(bytes: Buffer) {
     const saved = JSON.parse(bytes.toString('utf8'));
     requireResign(
@@ -266,11 +279,13 @@ export async function finalizePersonVmResignSystemDisk(
       receipt.version === 1 &&
         receipt.state === 'prepared' &&
         receipt.operationId === operation &&
-        receipt.nativeName === nativeName &&
-        isDeepStrictEqual(receipt.scope, { vmId, personId, organizationId }) &&
-        isDeepStrictEqual(receipt.backing, active.backing),
+        isDeepStrictEqual(receipt.scope, { vmId, personId, organizationId }),
       'receipt_identity',
     );
+    // A restored directory can contain source-host journals. Their rollback
+    // disks need their own custody proof, and they cannot prove this ancestry.
+    if (!isDeepStrictEqual(receipt.backing, active.backing)) continue;
+    requireResign(receipt.nativeName === nativeName, 'receipt_identity');
     for (const revision of [receipt.original, receipt.candidate]) {
       verifyScope(referenceBytes(revision));
       const mounts = resumableMountRecord(revision.mounts);
@@ -279,52 +294,72 @@ export async function finalizePersonVmResignSystemDisk(
         'receipt_digest',
       );
     }
-    receipts.push({ path, receipt, bytes });
+    const digest = receipt.candidate.digest;
+    const journals = byCandidateSeal.get(digest);
+    if (journals) journals.push({ path, receipt, bytes });
+    else byCandidateSeal.set(digest, [{ path, receipt, bytes }]);
   }
 
-  // A cold VM can skip several boots. Anchor the chain at the actual sealed
-  // bytes and join only matching original/candidate revisions. Equivalent
-  // attempts that were rolled back can share an edge.
-  const chain: (typeof receipts)[] = [];
-  const visited = new Set<string>();
-  for (let seal = active.seal, mounts: string | undefined; ;) {
-    const digest = sha(seal);
-    if (visited.has(digest)) return;
-    visited.add(digest);
-    const links = receipts.filter(
-      ({ receipt }) => receipt.candidate.digest === digest,
-    );
-    if (!links.length) break;
-    const edge = links[0]!.receipt;
+  // Industry and restore metadata can connect several seal revisions to the
+  // same system disk. Walk those links to locate one unambiguous preceding
+  // rollback revision, without treating repeated enable/disable as a new disk.
+  const chain: Journal[][] = [];
+  const visitedRollbacks = new Set<string>();
+  let start: { seal: Buffer; mountDigest?: string } = { seal: active.seal };
+  for (;;) {
+    const frontier = [start];
+    const visitedMetadata = new Set<string>();
+    const rollbacks = new Set<Journal>();
+    for (const { seal, mountDigest } of frontier) {
+      const digest = sha(seal);
+      const key = digest + '/' + (mountDigest ?? '');
+      if (visitedMetadata.has(key)) continue;
+      visitedMetadata.add(key);
+      for (const journal of byCandidateSeal.get(digest) ?? []) {
+        const { receipt } = journal;
+        if (
+          mountDigest !== undefined &&
+          receipt.candidate.mountDigest !== mountDigest
+        )
+          continue;
+        if (!seal.equals(referenceBytes(receipt.candidate))) return;
+        if (metadataOnlyResign(receipt)) {
+          const prior = referenceBytes(receipt.original);
+          assertResignTransition(
+            receipt.transition,
+            JSON.parse(prior.toString()),
+            JSON.parse(seal.toString()),
+          );
+          frontier.push({
+            seal: prior,
+            mountDigest: receipt.original.mountDigest,
+          });
+        } else rollbacks.add(journal);
+      }
+    }
+    const links = [...rollbacks];
+    const edge = links[0]?.receipt;
+    if (!edge) break;
     if (
       links.some(
         ({ receipt }) =>
-          !seal.equals(referenceBytes(receipt.candidate)) ||
-          (mounts !== undefined && receipt.candidate.mountDigest !== mounts) ||
+          visitedRollbacks.has(receipt.operationId) ||
           !isDeepStrictEqual(receipt.original, edge.original) ||
           !isDeepStrictEqual(receipt.candidate, edge.candidate),
       )
     )
       return;
+    for (const { receipt } of links) visitedRollbacks.add(receipt.operationId);
     chain.unshift(links);
-    seal = referenceBytes(edge.original);
-    mounts = edge.original.mountDigest;
+    start = {
+      seal: referenceBytes(edge.original),
+      mountDigest: edge.original.mountDigest,
+    };
   }
 
   // Delete ancestors first so a crash cannot remove the only link to a
   // backup still awaiting cleanup. Both unlinks are safe to repeat.
   for (const links of chain) {
-    if (
-      links.every(
-        ({ receipt }) =>
-          (receipt.transition === 'restore-rebind' ||
-            receipt.transition === 'industry-enable' ||
-            receipt.transition === 'industry-disable') &&
-          !receipt.systemDisk &&
-          receipt.rollbackJournalContract === undefined,
-      )
-    )
-      continue; // a metadata-only transition holds no rollback disk
     if (
       links.some(({ receipt }) => {
         const previous =
@@ -381,6 +416,7 @@ export async function inspectStoppedIndustryResignCatalog(input: {
   seal: Buffer;
   controlsHost: string;
   signal: AbortSignal;
+  readWorkDigest(): Promise<string>;
 }): Promise<{
   mountDigest: string;
   interrupted?: { operationId: string; transition: IndustryTransition };
@@ -410,6 +446,8 @@ export async function inspectStoppedIndustryResignCatalog(input: {
   const device = (await lstat(mount, { bigint: true })).dev;
   const home = join(mount, 'microsandbox');
   requireResign((await realpath(home)) === home, 'native_home');
+  const sealDigest = sha(seal);
+  let workDigest: string | undefined;
   let matching:
     | {
         operationId: string;
@@ -430,8 +468,14 @@ export async function inspectStoppedIndustryResignCatalog(input: {
     const transition = receipt.transition;
     if (
       (transition !== 'industry-enable' && transition !== 'industry-disable') ||
-      receipt.original.digest !== sha(seal) ||
+      receipt.original.digest !== sealDigest ||
       !isDeepStrictEqual(receipt.candidate.mounts, current)
+    )
+      continue;
+    workDigest ??= await input.readWorkDigest();
+    if (
+      receipt.storageDigest !== workDigest ||
+      receipt.workDigest !== workDigest
     )
       continue;
     requireResign(
