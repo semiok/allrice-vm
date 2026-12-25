@@ -78,12 +78,18 @@ export async function organizationFeishuAppHttp(
   organizationId: string,
   fetchProvider = fetch,
 ) {
+  const { method } = request;
+  if (method !== 'GET' && method !== 'PUT')
+    return new Response(null, {
+      status: 405,
+      headers: { ...headers, allow: 'GET, PUT' },
+    });
   try {
     const context = await requirePlatformAdminContext(request);
     const expected = request.headers.get('x-allrice-expected-session-id');
     if (
       !context.sessionId ||
-      ((expected !== null || request.method !== 'GET') &&
+      ((expected !== null || method === 'PUT') &&
         expected !== context.sessionId)
     )
       throw new DataAccessError('authentication_required');
@@ -93,7 +99,7 @@ export async function organizationFeishuAppHttp(
       ...headers,
       [accountEntrySessionHeader]: context.sessionId,
     };
-    if (request.method === 'GET') {
+    if (method === 'GET') {
       if (
         deferMcpServicesHttpReply(async (send) => {
           try {

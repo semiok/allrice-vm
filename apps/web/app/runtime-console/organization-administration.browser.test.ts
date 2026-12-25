@@ -398,6 +398,13 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
           .filter({ hasText: /飞书未通过校验/ })
           .waitFor();
         const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+        const checksBeforeHead = feishuCredentialChecks;
+        const unsupported = await context.request.head(endpoint, {
+          headers: { 'x-allrice-expected-session-id': admin.sessionId! },
+        });
+        expect(unsupported.status()).toBe(405);
+        expect(unsupported.headers().allow).toBe('GET, PUT');
+        expect(feishuCredentialChecks).toBe(checksBeforeHead);
         for (const [appSecret, status, code] of [
           ['bad-disabled-fixture-secret', 400, 'FEISHU_CREDENTIALS_INVALID'],
           ['oversize-fixture-secret', 503, 'FEISHU_VALIDATION_UNAVAILABLE'],
