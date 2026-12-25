@@ -22,6 +22,7 @@ import {
   type McpServiceScope,
   type Envelope,
 } from './common.ts';
+import { configuredMcpServiceApps } from './deployment.ts';
 import {
   bplabsFeishuOrganizationId,
   type OrganizationFeishuSettings,
@@ -394,8 +395,13 @@ export async function readMcpRuntimeDisclosure(
 ) {
   const allowed = new Set<string>();
   if (!pins.length) return allowed;
-  const employees = [...new Set(pins.map((pin) => pin.employeeInstanceId))];
-  const sources = pins.map((pin, ordinal) => ({
+  const available = configuredMcpServiceApps();
+  const deployedPins = pins.filter(({ appKey }) => available.has(appKey));
+  if (!deployedPins.length) return allowed;
+  const employees = [
+    ...new Set(deployedPins.map((pin) => pin.employeeInstanceId)),
+  ];
+  const sources = deployedPins.map((pin, ordinal) => ({
     ordinal,
     workspace: pin.workspaceId,
     employee: pin.employeeInstanceId,
@@ -428,6 +434,6 @@ export async function readMcpRuntimeDisclosure(
         else f.enabled and f.encrypted_app_secret is not null and f.app_id=p.app_id
           and f.revision=p.revision end))`;
   for (const { ordinal } of approved)
-    allowed.add(mcpDisclosureKey(pins[ordinal]!));
+    allowed.add(mcpDisclosureKey(deployedPins[ordinal]!));
   return allowed;
 }

@@ -14,6 +14,7 @@ import {
   acknowledgeMcpRuntimeReceipt,
   claimMcpRuntimeOperation,
   lockMcpRuntimeConnections,
+  mcpDisclosureKey,
   mcpServiceScope,
   readMcpRuntimeDisclosure,
   readMcpRuntimeReceipt,
@@ -704,6 +705,31 @@ describe.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           feishuRevision: 1,
         };
         const documentSource = { ...pin, feishuTool: 'read_document' };
+        const gmailSource = {
+          workspaceId: f.person.workspaceId,
+          employeeInstanceId: f.employee.id,
+          appKey: 'gmail' as const,
+          generation: 1,
+        };
+        const sources = [gmailSource, documentSource];
+        expect(await readMcpRuntimeDisclosure(f.db, f.person, sources)).toEqual(
+          new Set(sources.map(mcpDisclosureKey)),
+        );
+
+        vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
+        vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
+        vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp,feishu');
+        vi.stubEnv(
+          'ALLRICE_MCP_CREDENTIALS_KEY',
+          configuration.feishu.credentialsKey,
+        );
+        try {
+          expect(
+            await readMcpRuntimeDisclosure(f.db, f.person, sources),
+          ).toEqual(new Set([mcpDisclosureKey(documentSource)]));
+        } finally {
+          vi.unstubAllEnvs();
+        }
         const catalogue = await f.rpc('allrice/catalog');
         expect(catalogue.result.services).toEqual(
           expect.arrayContaining([expect.objectContaining(pin)]),
