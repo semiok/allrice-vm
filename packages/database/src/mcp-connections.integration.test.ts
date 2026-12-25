@@ -289,6 +289,7 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
   it('adopts the exact retained internationalized endpoint and validates the serialized length before writing', async () => {
     const f = await fixture();
     const store = createMcpStore({ database: db, memberManaged: true });
+    let managedConnectionId: string | undefined;
     vi.stubEnv('ALLRICE_DEPLOYMENT_PROFILE', 'onprem');
     vi.stubEnv('ALLRICE_INSTALLATION_CAPABILITIES', 'cloudMcp');
     vi.stubEnv('ALLRICE_CLOUD_MCP_ENABLED', '1');
@@ -301,6 +302,7 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
         endpoint: legacy,
       };
       const original = await store.create(f.context, input);
+      managedConnectionId = original.id;
       await db`update allrice_mcp_binding_config set endpoint=${legacy} where binding_id=${original.id}`;
       await db`update allrice_connector_bindings set resource_scope=jsonb_set(resource_scope,'{endpoint}',to_jsonb(${legacy}::text)) where id=${original.id}`;
       const canonical = new URL(legacy).href;
@@ -340,7 +342,17 @@ suite('P16 tenant MCP authority — actual isolated PostgreSQL', () => {
         },
       ]);
     } finally {
-      vi.unstubAllEnvs();
+      try {
+        if (managedConnectionId)
+          await store.setMemberConnected(f.context, {
+            workspaceId: f.scope.workspaceId,
+            connectionId: managedConnectionId,
+            connected: false,
+            remove: true,
+          });
+      } finally {
+        vi.unstubAllEnvs();
+      }
     }
   });
 
