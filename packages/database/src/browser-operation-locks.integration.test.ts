@@ -225,6 +225,9 @@ suite(
         await expect(
           db.begin((tx) => lockDEntryBrowserOpeningPolicies(tx, [id])),
         ).resolves.toEqual([{ id, allowed: false, busy: true }]);
+        await expect(
+          db.begin((tx) => lockDEntryBrowserOpeningPolicies(tx, [id], 'retry')),
+        ).rejects.toMatchObject({ code: '55P03' });
       } finally {
         release.resolve();
         await hold;

@@ -62,8 +62,10 @@ export function dEntryBrowserOpeningPolicy(
 export async function lockDEntryBrowserOpeningPolicies(
   tx: TransactionSql,
   operationIds: string[],
+  onContention: 'skip' | 'retry' = 'skip',
 ) {
   if (!operationIds.length) return [];
+  const lock = onContention === 'retry' ? tx`nowait` : tx`skip locked`;
   return tx<{ id: string; allowed: boolean; busy: boolean }[]>`
     with operations as materialized (
       select id,organization_id,workspace_id,snapshot,member_automation
@@ -72,14 +74,14 @@ export async function lockDEntryBrowserOpeningPolicies(
       select p.* from allrice_runtime_policy_controls p
       where exists (select 1 from operations op
         where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id)
-      order by p.organization_id,p.workspace_id for share of p skip locked
+      order by p.organization_id,p.workspace_id for share of p ${lock}
     ), approvals as materialized (
       select a.id from allrice_approval_requests a
       join operations op on a.resource_id=op.id and a.resource_type='runtime_operation'
         and a.organization_id=op.organization_id and a.workspace_id=op.workspace_id
     ), pinned_approvals as materialized (
       select a.* from allrice_approval_requests a join approvals on approvals.id=a.id
-      order by a.id for share of a skip locked
+      order by a.id for share of a ${lock}
     )
     select op.id,${dEntryBrowserOpeningPolicy(tx, tx`op`, true)} as allowed,
       (exists (select 1 from allrice_runtime_policy_controls p

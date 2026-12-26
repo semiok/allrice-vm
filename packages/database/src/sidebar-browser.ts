@@ -570,9 +570,11 @@ export async function lockDEntrySidebarBrowserView(
     for share of w, t, task, r, o nowait`;
   if (!current) throw stale();
   if (view.mode === 'agent' || view.mode === 'human' || view.mode === 'login') {
-    const [policy] = await lockDEntryBrowserOpeningPolicies(tx, [
-      current.operation_id,
-    ]);
+    const [policy] = await lockDEntryBrowserOpeningPolicies(
+      tx,
+      [current.operation_id],
+      'retry',
+    );
     if (!policy?.allowed || policy.busy) throw stale();
   }
   const latest = await readCurrentSidebarBrowser(
