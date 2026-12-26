@@ -2923,7 +2923,11 @@ describe('account command catalog, office preview, and publication terminal mux'
       value: {
         default: { provider: 'deepseek', model: 'deepseek-v4-pro' },
         groups: [
-          { id: 'deepseek', name: 'DeepSeek', models: directory.get('deepseek') },
+          {
+            id: 'deepseek',
+            name: 'DeepSeek',
+            models: directory.get('deepseek'),
+          },
         ],
         routableProviders: ['deepseek'],
         failures: [],
