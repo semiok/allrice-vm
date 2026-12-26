@@ -199,6 +199,8 @@ import {
   clickSidebarNewSession,
   timeIdleNewSessionClick,
   recordGuidePaints,
+  readFirstNewSessionFrame,
+  expectGuideBackButton,
   verifyComposerFrames,
 } from './new-session-guide.browser-cases';
 import {
@@ -6353,12 +6355,21 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               ] as const) {
                 await hide();
                 await automations.click();
-                if (label === '员工详情')
+                if (label === '员工详情') {
                   await clickEmployeeDetails(page, '数据分析');
-                else
+                } else if (label === '创建员工') {
+                  await sidebar
+                    .getByRole('button', { name: '员工市场', exact: true })
+                    .click();
+                  await page
+                    .getByRole('region', { name: '员工市场', exact: true })
+                    .getByRole('button', { name: label, exact: true })
+                    .click();
+                } else {
                   await sidebar
                     .getByRole('button', { name: label, exact: true })
                     .click();
+                }
                 const dialog = page.getByRole('dialog', { name, exact: true });
                 await dialog.waitFor();
                 const hasFocus = () =>
@@ -10584,19 +10595,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             name: '返回新会话',
             exact: true,
           });
-          const guideHeading = guide.getByRole('heading', {
-            name: '使用指南',
-            exact: true,
-          });
-          await expect
-            .poll(async () => {
-              const button = await guideBack.boundingBox();
-              const heading = await guideHeading.boundingBox();
-              return button && heading
-                ? Math.abs(button.x - heading.x)
-                : Infinity;
-            })
-            .toBeLessThanOrEqual(0.5);
+          await expectGuideBackButton(page);
           expect(await guideBack.getAttribute('data-slot')).toBe(
             'workbench-button',
           );
@@ -15933,6 +15932,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           expect(localCards.width).toBeCloseTo(localComposer.width, 0);
           expect(await local.getByRole('textbox').innerText()).toBe('');
           expect(await sessionRow(openingRoot.threadId).count()).toBe(0);
+          await expandComposerSidebar();
           await sessionRow(created.threadId).click();
           await editor(created).waitFor();
           expect(await editor(created).textContent()).toBe(openingDraft);
@@ -18609,26 +18609,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             versions: [zeroVersion],
           });
           directory.revision++;
-          // A roster update refreshes Team access on the current root.
-          // Observe that exact authorized reply before opening the draft or
-          // changing the shared fixture's authority from a second page.
-          const rosterTeam = page
-            .waitForRequest(
-              (request) =>
-                teamAccessSession(request) === offRoot.nativeSessionId,
-              { timeout: 15_000 },
-            )
-            .then((request) => request.response());
-          void rosterTeam.catch(() => {});
-          await publishFixtureDirectory!(browserDirectory());
-          const rosterReply = await rosterTeam;
-          expect(rosterReply?.status()).toBe(200);
-          expect(await rosterReply?.json()).toMatchObject({
-            result: { ok: true },
-          });
-          const zeroPlus = page.getByRole('button', {
-            name: `和 ${zeroName} 开新会话`,
-          });
           const industryReply = Promise.withResolvers<void>();
           const packRoute = '**/api/v1/me/industry-packs?*';
           const pack = materialsSciencePackRelease;
@@ -18670,6 +18650,27 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               },
             });
           };
+          await page.route(packRoute, fillPack);
+          // A roster update refreshes Team access on the current root.
+          // Observe that exact authorized reply before opening the draft or
+          // changing the shared fixture's authority from a second page.
+          const rosterTeam = page
+            .waitForRequest(
+              (request) =>
+                teamAccessSession(request) === offRoot.nativeSessionId,
+              { timeout: 15_000 },
+            )
+            .then((request) => request.response());
+          void rosterTeam.catch(() => {});
+          await publishFixtureDirectory!(browserDirectory());
+          const rosterReply = await rosterTeam;
+          expect(rosterReply?.status()).toBe(200);
+          expect(await rosterReply?.json()).toMatchObject({
+            result: { ok: true },
+          });
+          const zeroPlus = page.getByRole('button', {
+            name: `和 ${zeroName} 开新会话`,
+          });
           phase = 'draft-zero-history-open';
           const emptyRows = () => db<{ id: string }[]>`
             select id from allrice_chat_sessions where employee_instance_id=${zero.id} and archived_at is null
@@ -18687,16 +18688,69 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               join allrice_employee_runs r on r.run_id=d.run_id where r.session_id=${id}`,
             ).toEqual([]);
           };
-          await page.route(packRoute, fillPack);
+          const originalDraftViewport = page.viewportSize()!;
+          let createGate = Promise.withResolvers<void>();
+          const selectSeen = Promise.withResolvers<void>();
+          const holdNewDraft = async (route: Route) => {
+            if (
+              route.request().method() !== 'POST' ||
+              route.request().postDataJSON()?.selection?.employeeInstanceId !==
+                zero.id
+            )
+              return route.fallback();
+            selectSeen.resolve();
+            await createGate.promise;
+            await route.fallback();
+          };
+          async function returnToForeground() {
+            await expandComposerSidebar();
+            await employeeHeader(/^产品策划$/).press('ArrowRight');
+            if (!(await sessionRow(foreground.threadId).isVisible()))
+              await sidebar
+                .getByRole('group', { name: '产品策划的会话' })
+                .getByRole('button', { name: /展开其余|展开更多会话/ })
+                .click();
+            await clickSidebarSession(/^产品策划$/, foreground.threadId);
+            await waitForFocusedRoot(foreground);
+          }
+          await page.route('**/api/v1/d-entry/account/select', holdNewDraft);
           try {
-            await clickSidebarNewSession(zeroPlus);
+            await page.setViewportSize({ width: 390, height: 844 });
+            await page
+              .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
+              .waitFor();
+            await expandComposerSidebar();
+            const first = await readFirstNewSessionFrame(zeroPlus);
+            await waitForAccountFixture(
+              'mobile new-session Host selection',
+              selectSeen.promise,
+            );
+            expect(first).toEqual({
+              drawer: false,
+              editors: 0,
+              title: `你好，我是${zeroName}`,
+              cards: ['apps', 'guide'],
+            });
+            const opening = page.locator('[data-allrice-pending-new-session]');
+            await opening.getByRole('button', { name: '展开侧边栏' }).click();
+            await page.locator('#chat-sidebar[data-mobile-page]').waitFor();
+            createGate.resolve();
             await expect
               .poll(() => explicitCreates.at(-1)?.employeeInstanceId)
               .toBe(zero.id);
             const zeroRoot = explicitCreates.at(-1)!;
             await waitForFocusedRoot(zeroRoot);
+            const mobileDrawer = page.locator(
+              '#chat-sidebar[data-mobile-page]',
+            );
+            expect(await mobileDrawer.isVisible()).toBe(true);
+            await mobileDrawer
+              .getByRole('button', { name: '收起侧边栏' })
+              .click();
             const hot = editor(zeroRoot);
             await hot.waitFor();
+            const beforeMobile = (await hot.boundingBox())!;
+            await page.setViewportSize(originalDraftViewport);
             const before = (await hot.boundingBox())!;
             await expect.poll(() => coldPackRead).toBe(true);
             industryReply.resolve();
@@ -18711,20 +18765,74 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             expect(await emptyRows()).toEqual([{ id: zeroRoot.threadId }]);
             expect(await sessionRow(zeroRoot.threadId).count()).toBe(0);
             await assertNoFirstTurn(zeroRoot.threadId);
+            await page.setViewportSize({ width: 390, height: 844 });
+            const afterMobile = (await hot.boundingBox())!;
+            expect({ y: afterMobile.y, height: afterMobile.height }).toEqual({
+              y: beforeMobile.y,
+              height: beforeMobile.height,
+            });
+            // The industry detail owns the only mobile return entry.
+            await blankSessionGuide(page)
+              .locator('[data-guide-page="industry"]')
+              .click();
+            await expectGuideBackButton(page);
+            await page
+              .getByRole('button', { name: '返回新会话', exact: true })
+              .press('Escape');
+            await page
+              .getByRole('button', { name: '展开侧边栏', exact: true })
+              .waitFor();
+            await page.setViewportSize(originalDraftViewport);
             // Use a completed history row to release the active blank view.
             // The separate saved-but-empty fixture is hidden when unfocused.
+            await returnToForeground();
+            // An already resolved workspace catalog must project the third card
+            // before the next Host selection reply, even across employees.
+            createGate = Promise.withResolvers<void>();
+            await page.setViewportSize({ width: 390, height: 844 });
+            await page
+              .locator('[data-sidebar-drawer][data-sidebar-collapsed]')
+              .waitFor();
             await expandComposerSidebar();
-            await employeeHeader(/^产品策划$/).press('ArrowRight');
-            if (!(await sessionRow(foreground.threadId).isVisible()))
-              await sidebar
-                .getByRole('group', { name: '产品策划的会话' })
-                .getByRole('button', { name: /展开其余|展开更多会话/ })
-                .click();
-            await clickSidebarSession(/^产品策划$/, foreground.threadId);
-            await waitForFocusedRoot(foreground);
+            const warm = await readFirstNewSessionFrame(zeroPlus);
+            expect(warm).toEqual({
+              drawer: false,
+              editors: 0,
+              title: `你好，我是${zeroName}`,
+              cards: ['industry', 'apps', 'guide'],
+            });
+            await page.evaluate(recordGuidePaints);
+            createGate.resolve();
+            await waitForFocusedRoot(zeroRoot);
+            await nativeConversation(page)
+              .locator('[data-guide-pages="3"]')
+              .waitFor();
+            const paints = await collectGuidePaints(
+              page,
+              zeroRoot.nativeSessionId,
+            );
+            expect(paints.home).toHaveLength(1);
+            expect(paints.home[0]?.cards).toEqual([
+              'industry',
+              'apps',
+              'guide',
+            ]);
+            expect(await emptyRows()).toEqual([{ id: zeroRoot.threadId }]);
+            await returnToForeground();
+            console.info('Mobile new-session first frames', {
+              cold: first.cards,
+              warm: warm.cards,
+              native: paints.home[0]?.cards,
+            });
           } finally {
+            createGate.resolve();
             industryReply.resolve();
+            await page.unroute(
+              '**/api/v1/d-entry/account/select',
+              holdNewDraft,
+            );
             await page.unroute(packRoute, fillPack);
+            await page.setViewportSize(originalDraftViewport);
           }
           // A cold zero-history draft may check the native Team affordance
           // for the admitted root. It must stay out of the retired directory.

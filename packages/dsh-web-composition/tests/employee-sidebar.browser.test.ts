@@ -1493,7 +1493,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
           await sidebar.locator('[data-row-key^="session:"]').count(),
         ).toBe(0);
     }
-    expect(legacyRequests).toEqual([]);
+    expect(legacyRequests).toEqual(['/api/v1/employee-market']);
   }, 60_000);
 
   it('drives controlled Cordis/reference lifetimes from real sidebar clicks and ignores superseded UI results', async () => {
@@ -2762,7 +2762,7 @@ suite('real AllRice sidebar in installed native profiles', () => {
 <script>const t=document.getElementById('theme'),e=document.getElementById('expanded');function show(){document.getElementById('before').src='base3x-'+e.value+'1440-'+t.value+'.png';document.getElementById('after').src='native-'+e.value+'1440-'+t.value+'.png'}t.onchange=e.onchange=show;show();</script>`,
     );
     expect(errors).toEqual([]);
-    expect(legacyRequests).toEqual([]);
+    expect(legacyRequests).toEqual(['/api/v1/employee-market']);
     expect(comparisons).toHaveLength(4);
     expect(
       comparisons.filter(

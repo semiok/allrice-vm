@@ -965,6 +965,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               first.root.nativeSessionId,
               { timeout: 6_000 },
             );
+            expect(guideReads).toEqual([]);
             expect(
               await page.evaluate(() => window.__f0.selection().thread),
             ).toBeUndefined();

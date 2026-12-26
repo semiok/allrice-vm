@@ -213,7 +213,8 @@
         [data-global-panel]:has(
           [data-allrice-vocational-catalog],
           [data-allrice-employee-market],
-          [data-allrice-automation-manager]
+          [data-allrice-automation-manager],
+          [data-allrice-pending-new-session]
         )
     ) {
     padding-block-start: 0;
@@ -226,7 +227,8 @@
             :is(
               [data-allrice-vocational-catalog],
               [data-allrice-employee-market],
-              [data-allrice-automation-manager]
+              [data-allrice-automation-manager],
+              [data-allrice-pending-new-session]
             )
         )
         > [data-shell-leading]
@@ -435,6 +437,21 @@
     :global(
       [data-sidebar-drawer]:has(> div #chat-sidebar[data-mobile-page])
         > [data-sidebar-mask]
+    ) {
+    display: none;
+  }
+
+  /* The guide is mounted only for the admitted blank conversation.
+   * Its secondary page supplies the mobile leading action. */
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:has([data-allrice-guide-detail-open])
+        header[data-window-drag]:has([data-conversation-header-leading])
+    ),
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:has([data-allrice-guide-detail-open])
+        > [data-shell-leading]
     ) {
     display: none;
   }

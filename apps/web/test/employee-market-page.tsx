@@ -1,6 +1,13 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { createRoot } from 'react-dom/client';
-import { EmployeeMarket } from '../app/chatflow/employee-market';
+import {
+  EmployeeMarket,
+  employeeMarketCatalogRead,
+} from '../app/chatflow/employee-market';
+import { ChatSidebarFrame } from '../app/chatflow/chat-sidebar-frame';
+import { EmployeeCreateDialog } from '../app/chatflow/employee-create-dialog';
+import { SidebarSettingsButton } from '../app/chatflow/sidebar-settings-trigger';
 import { EmployeeSidebarView } from '../app/chatflow/employee-sidebar-view';
 import { useEmployeeSidebarManagement } from '../app/chatflow/4.0/employee-sidebar-management';
 import type { Workspace } from '../app/chatflow/chatflow-types';
@@ -21,9 +28,10 @@ function Page() {
     (Workspace & { loginSessionId: string }) | null
   >(null);
   const [version, setVersion] = useState(0);
-  const [market, setMarket] = useState(true);
+  const [market, setMarket] = useState(parameters.get('market') !== 'closed');
+  const [creating, setCreating] = useState(false);
   const [sidebar, setSidebar] = useState(innerWidth > 767);
-  const refresh = () => setVersion((value) => value + 1);
+  const refresh = useCallback(() => setVersion((value) => value + 1), []);
   useEffect(() => {
     const refreshDirectory = () => setVersion((value) => value + 1);
     window.addEventListener('fixture-directory-changed', refreshDirectory);
@@ -42,54 +50,108 @@ function Page() {
       });
     return () => controller.abort();
   }, [version]);
-  const owner = {
-    scopeId: workspace?.loginSessionId ?? '',
-    headers: {
-      'x-allrice-expected-session-id': workspace?.loginSessionId ?? '',
-    },
-    onDirectoryChanged: refresh,
-    onEmployeeChanged: refresh,
-    onSessionChanged() {},
-  };
+  const { organizationId, workspaceId, viewerId, loginSessionId } =
+    workspace ?? {};
+  const access = useMemo(() => {
+    if (!organizationId || !workspaceId || !viewerId || !loginSessionId) return;
+    const lifetime = new AbortController();
+    const queries = createWorkbenchQueryDocument(
+      {
+        documentGeneration: loginSessionId,
+        organizationId,
+        personId: viewerId,
+      },
+      lifetime.signal,
+    );
+    return {
+      lifetime,
+      query: queries.openWorkspaceScope(
+        { workspaceId, moduleId: 'employee-market' },
+        lifetime.signal,
+      ),
+    };
+  }, [organizationId, workspaceId, viewerId, loginSessionId]);
+  useEffect(() => () => access?.lifetime.abort(), [access]);
+  const owner = useMemo(
+    () => ({
+      scopeId: loginSessionId ?? '',
+      headers: {
+        'x-allrice-expected-session-id': loginSessionId ?? '',
+      },
+      lifetime: access?.lifetime.signal,
+      onDirectoryChanged: refresh,
+      onEmployeeChanged: refresh,
+      onSessionChanged() {},
+    }),
+    [access, loginSessionId, refresh],
+  );
+  const roster = JSON.stringify([
+    workspace?.materialsScienceEnabled,
+    workspace?.employees.map(({ instanceId }) => instanceId).sort(),
+  ]);
+  const previousRoster = useRef({ access, roster });
+  useEffect(() => {
+    const previous = previousRoster.current;
+    previousRoster.current = { access, roster };
+    if (access && previous.access === access && previous.roster !== roster)
+      void access.query.revalidateResource('catalog').catch(() => {});
+  }, [access, roster]);
+  const prefetch = useCallback(() => {
+    if (workspaceId)
+      void access?.query
+        .prefetch(employeeMarketCatalogRead(workspaceId, owner))
+        .catch(() => {});
+  }, [access, workspaceId, owner]);
   const management = useEmployeeSidebarManagement(workspace, owner);
   if (!workspace?.viewerId) return <p>读取工作区</p>;
   return (
     <main className="fixture" data-sidebar={sidebar}>
       {sidebar && (
         <aside aria-label="工作台侧栏">
-          <button
-            type="button"
-            onClick={() => {
+          <ChatSidebarFrame
+            style={{ height: '100%' }}
+            archive={management?.archive}
+            employeeArchiveOpen={management?.showArchive}
+            onOpenArchive={management?.openArchive}
+            collapsed={false}
+            overlay={innerWidth < 768}
+            mobilePage={innerWidth < 768}
+            employeeMarketActive={market}
+            onCollapsedChange={() => setSidebar(false)}
+            onCreateEmployee={() => setCreating(true)}
+            onPrefetchEmployeeMarket={prefetch}
+            onOpenEmployeeMarket={() => {
               setMarket(true);
               if (innerWidth < 768) setSidebar(false);
             }}
-          >
-            员工市场
-          </button>
-          <button type="button" onClick={management?.openArchive}>
-            查看归档
-          </button>
-          <p>我的员工</p>
-          {management?.order?.notice && (
-            <p role="status">{management.order.notice}</p>
-          )}
-          {management?.actionError && (
-            <p role="alert">{management.actionError}</p>
-          )}
-          <EmployeeSidebarView
-            workspace={workspace}
-            sessions={workspace.sessions}
-            collapsed={false}
-            activeId={null}
-            onSelectSession={() => {}}
-            onDetails={management?.openDetails}
-            onRename={management?.openRename}
-            onArchiveEmployee={management?.openArchiveConfirmation}
-            order={management?.order}
+            settings={
+              <SidebarSettingsButton collapsed={false} onOpen={() => {}} />
+            }
+            employeeTree={
+              <>
+                {management?.order?.notice && (
+                  <p role="status">{management.order.notice}</p>
+                )}
+                {management?.actionError && (
+                  <p role="alert">{management.actionError}</p>
+                )}
+                <EmployeeSidebarView
+                  workspace={workspace}
+                  sessions={workspace.sessions}
+                  collapsed={false}
+                  activeId={null}
+                  onSelectSession={() => {}}
+                  onDetails={management?.openDetails}
+                  onRename={management?.openRename}
+                  onArchiveEmployee={management?.openArchiveConfirmation}
+                  order={management?.order}
+                />
+              </>
+            }
           />
         </aside>
       )}
-      {market ? (
+      {market && access ? (
         <EmployeeMarket
           workspaceId={workspace.workspaceId}
           organizationId={workspace.organizationId}
@@ -97,10 +159,8 @@ function Page() {
           materialsScienceEnabled={workspace.materialsScienceEnabled}
           writable={workspace.writable}
           management={owner}
-          rosterFingerprint={workspace.employees
-            .map(({ instanceId }) => instanceId)
-            .sort()
-            .join(',')}
+          catalogQuery={access.query}
+          onCreateEmployee={() => setCreating(true)}
           onBack={() => setMarket(false)}
         />
       ) : (
@@ -109,6 +169,22 @@ function Page() {
         </button>
       )}
       {management?.overlays}
+      {creating && (
+        <EmployeeCreateDialog
+          personal
+          workspace={{
+            organizationId: workspace.organizationId,
+            workspaceId: workspace.workspaceId,
+            viewerId: workspace.viewerId,
+          }}
+          headers={owner.headers}
+          onClose={() => setCreating(false)}
+          onCreated={() => {
+            refresh();
+            setCreating(false);
+          }}
+        />
+      )}
     </main>
   );
 }

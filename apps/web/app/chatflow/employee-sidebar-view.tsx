@@ -18,21 +18,18 @@ import {
   IconEditOutlineRegular,
   IconUserOutlineRegular,
   IconClockOutlineRegular,
+  IconMailReadOutlineRegular,
+  IconMailUnreadOutlineRegular,
   IconPlusOutlineRegular,
+  Menu,
+  MenuItemButton,
   StateDot,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type { useSessionArchive } from './use-session-archive';
 import type { Session, Workspace } from './chatflow-types';
 import { SessionNodeItem } from './dsh-upstream/workspace/Rows';
-import {
-  Button as WorkbenchButton,
-  DropdownMenu,
-  DropdownMenuContent,
-  DropdownMenuItem,
-  DropdownMenuTrigger,
-  IconButton,
-} from '@allrice/ui/workbench';
+import { Button as WorkbenchButton, IconButton } from '@allrice/ui/workbench';
 import type { EmployeeSidebarOrderActions } from './4.0/use-employee-sidebar-order';
 import type { EmployeeSidebarManagement } from './4.0/employee-sidebar-management';
 import {
@@ -98,6 +95,7 @@ export function EmployeeSidebarView({
   directoryPages,
   scheduledSessions,
   renderSessionLeading,
+  onMarkSession,
   excludedEmployeeInstanceIds,
   onlyEmployeeInstanceId,
 }: {
@@ -105,6 +103,7 @@ export function EmployeeSidebarView({
   directoryPages?: EmployeeSidebarManagement['directoryPages'];
   scheduledSessions?: ReadonlySet<string>;
   renderSessionLeading?: (id: string) => ReactNode;
+  onMarkSession?: (id: string, unread: boolean) => void;
   workspace: Workspace;
   sessions: Session[];
   activeId: string | null;
@@ -131,15 +130,47 @@ export function EmployeeSidebarView({
   const visibleIds = useRef<string[]>([]);
   const requestedDirectoryPreviews = useRef(new Set<string>());
   const activeSession = sessions.find((session) => session.id === activeId);
-  const { outcomes, foreignSessionIds } = useMemo(() => {
+  const { outcomes, readings, foreignSessionIds } = useMemo(() => {
     const outcomes = new Map<string, Session['completionOutcome']>();
+    const readings = new Map<string, boolean>();
     const foreignSessionIds = new Set<string>();
-    for (const { id, completionOutcome, ownerId } of sessions) {
+    for (const { id, completionOutcome, readingUnread, ownerId } of sessions) {
       outcomes.set(id, completionOutcome);
+      if (readingUnread !== undefined) readings.set(id, readingUnread);
       if (ownerId && ownerId !== workspace.viewerId) foreignSessionIds.add(id);
     }
-    return { outcomes, foreignSessionIds };
+    return { outcomes, readings, foreignSessionIds };
   }, [sessions, workspace.viewerId]);
+  function sessionActions(
+    id: string,
+    archived: boolean,
+  ): NonNullable<typeof archive>['renderActions'] | undefined {
+    if (foreignSessionIds.has(id)) return;
+    const unread = readings.get(id);
+    if (archived || unread === undefined || !onMarkSession)
+      return archive?.renderActions;
+    const Icon = unread
+      ? IconMailReadOutlineRegular
+      : IconMailUnreadOutlineRegular;
+    return (name, props, context) => (
+      <>
+        {archive?.renderActions(name, props, context)}
+        {name === 'sidebar.workspaces.session.menu.item' && context && (
+          <div className={css.menuItems}>
+            <MenuItemButton
+              icon={<Icon size={14} />}
+              onSelect={() => {
+                context.hookContext[1](false);
+                onMarkSession(id, !unread);
+              }}
+            >
+              {unread ? '标为已读' : '标为未读'}
+            </MenuItemButton>
+          </div>
+        )}
+      </>
+    );
+  }
   const reads = nativeReads;
   const [expansion, setExpansion] = useState(() => readEmployeeExpansion(key));
   const [all, setAll] = useState<Record<string, boolean>>({});
@@ -676,65 +707,69 @@ export function EmployeeSidebarView({
                   </Tooltip>
                 )}
                 {onDetails && hasDetails && (
-                  <DropdownMenu
+                  <Menu
                     open={menu === group.key}
-                    onOpenChange={(open) =>
-                      setMenu(open ? group.key : undefined)
+                    onClose={() => setMenu(undefined)}
+                    align="end"
+                    portal
+                    autoFocus
+                    listClassName={css.menuItems}
+                    anchor={
+                      <IconButton
+                        variant="ghost"
+                        size="sidebar-action"
+                        aria-label={`${group.label}的员工操作`}
+                        aria-haspopup="menu"
+                        aria-expanded={menu === group.key}
+                        onClick={(event) => {
+                          menuOpener.current = event.currentTarget;
+                          setMenu(menu === group.key ? undefined : group.key);
+                        }}
+                      >
+                        <IconEllipsisOutlineRegular size={15} />
+                      </IconButton>
                     }
                   >
-                    <DropdownMenuTrigger
-                      render={
-                        <IconButton
-                          variant="ghost"
-                          size="sidebar-action"
-                          aria-label={`${group.label}的员工操作`}
-                          onClick={(event) => {
-                            menuOpener.current = event.currentTarget;
-                          }}
-                          onKeyDown={(event) => {
-                            menuOpener.current = event.currentTarget;
-                          }}
-                        >
-                          <IconEllipsisOutlineRegular size={15} />
-                        </IconButton>
+                    <MenuItemButton
+                      icon={<IconUserOutlineRegular size={15} />}
+                      onSelect={() => {
+                        setMenu(undefined);
+                        onDetails(group.key, menuOpener.current ?? undefined);
+                      }}
+                    >
+                      员工详情
+                    </MenuItemButton>
+                    <MenuItemButton
+                      icon={<IconEditOutlineRegular size={15} />}
+                      disabled={
+                        !onRename ||
+                        workspace.writable !== true ||
+                        !employee?.canRename
                       }
-                    />
-                    <DropdownMenuContent align="end">
-                      <DropdownMenuItem
-                        onClick={() =>
-                          onDetails(group.key, menuOpener.current ?? undefined)
-                        }
-                      >
-                        <IconUserOutlineRegular size={15} /> 员工详情
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={
-                          !onRename ||
-                          workspace.writable !== true ||
-                          !employee?.canRename
-                        }
-                        onClick={() => {
-                          if (menuOpener.current)
-                            onRename?.(group.key, menuOpener.current);
-                        }}
-                      >
-                        <IconEditOutlineRegular size={15} /> 重命名
-                      </DropdownMenuItem>
-                      <DropdownMenuItem
-                        disabled={
-                          !onArchiveEmployee ||
-                          workspace.writable !== true ||
-                          !employee?.canArchive
-                        }
-                        onClick={() => {
-                          if (menuOpener.current)
-                            onArchiveEmployee?.(group.key, menuOpener.current);
-                        }}
-                      >
-                        <IconArchiveOutlineRegular size={15} /> 归档员工
-                      </DropdownMenuItem>
-                    </DropdownMenuContent>
-                  </DropdownMenu>
+                      onSelect={() => {
+                        setMenu(undefined);
+                        if (menuOpener.current)
+                          onRename?.(group.key, menuOpener.current);
+                      }}
+                    >
+                      重命名
+                    </MenuItemButton>
+                    <MenuItemButton
+                      icon={<IconArchiveOutlineRegular size={15} />}
+                      disabled={
+                        !onArchiveEmployee ||
+                        workspace.writable !== true ||
+                        !employee?.canArchive
+                      }
+                      onSelect={() => {
+                        setMenu(undefined);
+                        if (menuOpener.current)
+                          onArchiveEmployee?.(group.key, menuOpener.current);
+                      }}
+                    >
+                      归档员工
+                    </MenuItemButton>
+                  </Menu>
                 )}
               </div>
             </div>
@@ -777,11 +812,7 @@ export function EmployeeSidebarView({
                       }
                       now={Date.now()}
                       onOpen={selectSession}
-                      renderSlot={
-                        foreignSessionIds.has(node.id)
-                          ? undefined
-                          : archive?.renderActions
-                      }
+                      renderSlot={sessionActions(node.id, node.archived)}
                       t={(key, params) => {
                         const label = employeeTranslate(key, params);
                         const read = reads[node.id];

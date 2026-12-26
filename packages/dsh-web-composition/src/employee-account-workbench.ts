@@ -46,6 +46,7 @@ import {
 import type { DelegationReader } from './employee-delegation-card';
 import {
   employeeChoice,
+  employeeChoiceId,
   employeeChoices,
   sessionEmployeeKey,
 } from '../../../apps/web/app/chatflow/employee-instances';
@@ -60,6 +61,8 @@ import {
 } from '../../../apps/web/lib/d-entry/account-workbench';
 import {
   bindEmployeeSidebar,
+  MobileSidebarButton,
+  employeeNewSessionPendingPanel,
   type EmployeeSidebarPort,
   type EmployeeSidebarSnapshot,
 } from './employee-sidebar';
@@ -114,7 +117,7 @@ import {
   subscribeScheduleDirectory,
 } from '../../../apps/web/lib/d-entry/schedule-directory';
 import { bindEmployeeNewSessionGuide } from './employee-new-session-guide';
-import { watchGuideIndustry } from './employee-new-session-guide-catalog';
+import { subscribeIndustryPackChanges } from './employee-science-pack-http';
 import { bindEmployeeAccountTaskQueue } from './employee-account-task-queue';
 import { bindEmployeeMemoryToolViews } from './employee-memory-tool-view';
 import { checkEmployeeMemoryReceipt } from '../../../apps/web/lib/memory/employee-memory-client';
@@ -525,6 +528,7 @@ export function bindEmployeeAccountWorkbench(
             creating?: DEntrySelectionInput;
             workspaceStartedAt: number;
             creationReceipt?: Promise<string | undefined>;
+            mobileDirectoryNew?: true;
             completion: Promise<EmployeeAccountActiveRoot | null>;
             cancelAndRestore?: () => void;
             prefill?: string;
@@ -599,6 +603,22 @@ export function bindEmployeeAccountWorkbench(
           return title.length > 36
             ? title.slice(0, 36).join('') + '…'
             : title.join('') || '含附件的消息';
+        },
+        () => {
+          if (
+            active.aborted ||
+            native.layout.panelInfo.getSnapshot().activePanelId !== null ||
+            document.visibilityState !== 'visible' ||
+            !document.hasFocus()
+          )
+            return;
+          const root = getSelected()?.root;
+          const binding =
+            root &&
+            native.sessions.binding(
+              root.target.nativeSessionId as SessionReference['sessionId'],
+            );
+          if (binding?.session.getSnapshot().openState === 'open') return root;
         },
       );
       const keepalive = bindEmployeeSessionKeepalive(
@@ -821,9 +841,16 @@ export function bindEmployeeAccountWorkbench(
                   ) ?? candidates[0];
                 if (thread) choose(employeeInstanceId, thread.id, false);
               },
-              onNewSession(employeeInstanceId) {
+              onNewSession(employeeInstanceId, keepMobileSidebarOpen) {
                 automations?.cancel();
-                startNewSession(employeeInstanceId);
+                startNewSession(employeeInstanceId, { keepMobileSidebarOpen });
+              },
+              onMarkSession(threadId, unread) {
+                if (
+                  !active.aborted &&
+                  sidebarStatus.markReading(threadId, unread)
+                )
+                  publish();
               },
             },
           };
@@ -855,6 +882,34 @@ export function bindEmployeeAccountWorkbench(
 
       const unavailable = 'allrice-account-thread-unavailable' as MainPanelId;
       const retryPanel = 'allrice-session-history-retry' as MainPanelId;
+      native.slots.inject('main', () =>
+        native.slots.register(
+          { name: 'main', key: employeeNewSessionPendingPanel },
+          function PendingDraftPanel() {
+            const opening = useSyncExternalStore(subscribe, () =>
+              request?.mobileDirectoryNew && !request.signal.aborted
+                ? request
+                : undefined,
+            );
+            const Pending = guideCatalog?.Pending;
+            const leading = createElement(MobileSidebarButton, {
+              onOpen: () => native.layout.toggleSidebar(),
+            });
+            return opening?.creating && Pending
+              ? createElement(Pending, {
+                  target: opening.creating,
+                  signal: opening.signal,
+                  leading,
+                })
+              : createElement(
+                  'section',
+                  { 'data-allrice-pending-new-session': '' },
+                  leading,
+                  createElement(StatusNotice, null, '正在打开会话…'),
+                );
+          },
+        ),
+      );
       function RetrySessionPanel() {
         const retry = useSyncExternalStore(subscribe, () =>
           retryView?.canRestore?.() === false ||
@@ -2210,9 +2265,17 @@ export function bindEmployeeAccountWorkbench(
 
       function startNewSession(
         employeeInstanceId: string,
-        prefill?: string,
-        source: 'initial' | 'history' | 'user' = 'user',
-        workspaceStartedAt?: number,
+        {
+          prefill,
+          source = 'user',
+          workspaceStartedAt,
+          keepMobileSidebarOpen,
+        }: {
+          prefill?: string;
+          source?: 'initial' | 'history' | 'user';
+          workspaceStartedAt?: number;
+          keepMobileSidebarOpen?: () => boolean;
+        } = {},
       ) {
         const workspace = port.getDirectory()?.workspace;
         if (!workspace || !employeeChoice(workspace, employeeInstanceId))
@@ -2226,6 +2289,8 @@ export function bindEmployeeAccountWorkbench(
           prefill,
           restoreOnly: source === 'history',
           workspaceStartedAt,
+          keepMobileSidebarOpen,
+          mobileDirectoryNew: keepMobileSidebarOpen ? true : undefined,
         });
       }
 
@@ -2649,6 +2714,7 @@ export function bindEmployeeAccountWorkbench(
           restoreOnly?: boolean;
           opening?: WorkbenchThreadOpening;
           keepMobileSidebarOpen?: () => boolean;
+          mobileDirectoryNew?: true;
           focusComposer?: false;
           workspaceStartedAt?: number;
         } = {},
@@ -2665,6 +2731,8 @@ export function bindEmployeeAccountWorkbench(
           (source !== 'plugin' || !options.admission)
         ) {
           request.prefill ??= options.prefill;
+          if (options.mobileDirectoryNew && request.mobileDirectoryNew)
+            native.layout.selectPanel(employeeNewSessionPendingPanel);
           return request.completion;
         }
         const view = getSelected();
@@ -2776,6 +2844,7 @@ export function bindEmployeeAccountWorkbench(
           ...(preparingNew && {
             creating: selection,
             creationReceipt,
+            mobileDirectoryNew: options.mobileDirectoryNew,
           }),
         };
         let committing = false;
@@ -2813,6 +2882,16 @@ export function bindEmployeeAccountWorkbench(
           resolveCreation?.();
           if (committing) return;
           finish(null);
+          if (
+            options.mobileDirectoryNew &&
+            currentIntent() &&
+            native.layout.panelInfo.getSnapshot().activePanelId ===
+              employeeNewSessionPendingPanel
+          ) {
+            const reopenSidebar = options.keepMobileSidebarOpen?.();
+            native.layout.selectPanel(null);
+            if (reopenSidebar) native.layout.toggleSidebar();
+          }
           if (
             !active.aborted &&
             order === selectionOrder &&
@@ -3041,7 +3120,7 @@ export function bindEmployeeAccountWorkbench(
                 scope.throwIfAborted();
                 // Guide readiness is independent of native history.
                 if (attempt === 0 && preparingNew)
-                  void guideCatalog?.prepare(root, scope)?.catch(() => {});
+                  guideCatalog?.prepare(root, scope);
                 [binding] = await Promise.all([
                   reference.ready,
                   preparingNew ? port.blankCreationIntent?.(root) : undefined,
@@ -3264,6 +3343,7 @@ export function bindEmployeeAccountWorkbench(
             }
           }
           if (!member) return 'pending';
+          if (adoptFreshDraft) guideCatalog?.prepare(root, signal);
           stopCatalogWait?.();
           if (prepareNow) {
             if (preparation?.root !== root) return 'unavailable';
@@ -3415,6 +3495,32 @@ export function bindEmployeeAccountWorkbench(
         }
         if (!initial || preparingNew)
           port.onSelectionStarted?.(signal, create ? undefined : selection);
+        if (options.mobileDirectoryNew && !signal.aborted) {
+          const employeeVersion = employeeFor(selection.employeeInstanceId)
+            ?.currentVersion.id;
+          const checkTarget = () => {
+            if (
+              queryDocument.isDenied(selection) ||
+              port.getDirectory()?.workspace.workspaceId !==
+                selection.workspaceId ||
+              employeeFor(selection.employeeInstanceId)?.currentVersion.id !==
+                employeeVersion
+            )
+              current.abort();
+          };
+          const offAccess = queryDocument.subscribeAccess(checkTarget);
+          const offDirectory = port.subscribeDirectory(checkTarget);
+          signal.addEventListener(
+            'abort',
+            () => {
+              offAccess();
+              offDirectory();
+            },
+            { once: true },
+          );
+          // Selecting a DSH main panel collapses its mobile drawer in the same update.
+          native.layout.selectPanel(employeeNewSessionPendingPanel);
+        }
         if (deferNavigation) {
           const expectedPanel =
             native.layout.panelInfo.getSnapshot().activePanelId;
@@ -3713,8 +3819,12 @@ export function bindEmployeeAccountWorkbench(
                   });
             releaseAfterFocus(retained, confirmation);
           }
-          if (retryView && currentIntent())
+          if (retryView && currentIntent()) {
+            const reopenSidebar =
+              options.mobileDirectoryNew && options.keepMobileSidebarOpen?.();
             native.layout.selectPanel(retryPanel);
+            if (reopenSidebar && currentIntent()) native.layout.toggleSidebar();
+          }
           publish();
         };
         function waitForCatalog() {
@@ -4113,10 +4223,12 @@ export function bindEmployeeAccountWorkbench(
       const offFailedFocus = port.subscribeFocusFailure?.((root) => {
         if (activeRoot() === root) withdrawCurrent(true, false);
       });
+      let lastReadPanel = native.layout.panelInfo.getSnapshot().activePanelId;
       const offPanel = native.layout.panelInfo.subscribe(() => {
         const panelId = native.layout.panelInfo.getSnapshot().activePanelId;
-        if (deferredSidebarHighlight && panelId !== null) {
-          deferredSidebarHighlight = undefined;
+        if (panelId !== lastReadPanel) {
+          lastReadPanel = panelId;
+          if (panelId !== null) deferredSidebarHighlight = undefined;
           publish();
         }
         if (
@@ -4127,6 +4239,11 @@ export function bindEmployeeAccountWorkbench(
         )
           native.layout.selectPanel(unavailable);
       });
+      document.addEventListener('visibilitychange', publish, {
+        signal: active,
+      });
+      window.addEventListener('focus', publish, { signal: active });
+      window.addEventListener('blur', publish, { signal: active });
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
       bindEmployeeSessionDisplay(native, port, selection, (root) => {
@@ -4192,28 +4309,32 @@ export function bindEmployeeAccountWorkbench(
         }),
       });
       let prefetchVocationalSkillsRef: (() => void) | undefined;
-      bindEmployeeSidebar(native, {
-        ...port.sidebar,
-        inspectEmployee: features.inspectEmployee,
-        getSnapshot: () => sidebarSnapshot,
-        subscribe,
-        openAutomations: automations?.open,
-        cancelAutomationsNavigation: automations?.cancel,
-        ...(port.loginSessionId && {
-          vocationalSkillsPanel,
-          employeeMarket: true,
-          prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),
-          EmployeePlugins: bindEmployeeDetailPlugins(
-            native,
-            port.principal,
-            port.loginSessionId,
-            selection,
-            pluginNavigation.selectPluginEmployee,
-            active,
-            Boolean(port.brandMediaReadAuthority),
-          ),
-        }),
-      });
+      bindEmployeeSidebar(
+        native,
+        {
+          ...port.sidebar,
+          inspectEmployee: features.inspectEmployee,
+          getSnapshot: () => sidebarSnapshot,
+          subscribe,
+          openAutomations: automations?.open,
+          cancelAutomationsNavigation: automations?.cancel,
+          ...(port.loginSessionId && {
+            vocationalSkillsPanel,
+            employeeMarket: true,
+            prefetchVocationalSkills: () => prefetchVocationalSkillsRef?.(),
+            EmployeePlugins: bindEmployeeDetailPlugins(
+              native,
+              port.principal,
+              port.loginSessionId,
+              selection,
+              pluginNavigation.selectPluginEmployee,
+              active,
+              Boolean(port.brandMediaReadAuthority),
+            ),
+          }),
+        },
+        queryHub,
+      );
       const loginSessionId = port.loginSessionId;
       if (loginSessionId) {
         native.inject(['conversation', 'remote', 'remote.skills'], (ctx) =>
@@ -4250,8 +4371,22 @@ export function bindEmployeeAccountWorkbench(
                           ?.currentVersion.id
                       : undefined;
                   const authority = effectiveReadAuthority();
-                  if (!version || signal.aborted || authority.aborted) return;
+                  if (
+                    !version ||
+                    signal.aborted ||
+                    authority.aborted ||
+                    queryDocument.isDenied({ workspaceId, employeeInstanceId })
+                  )
+                    return;
                   return {
+                    target: {
+                      workspaceId,
+                      employeeInstanceId,
+                      organizationId,
+                      personId,
+                      loginSessionId,
+                      employeeVersionId: version,
+                    },
                     key: JSON.stringify([
                       loginSessionId,
                       organizationId,
@@ -4284,21 +4419,93 @@ export function bindEmployeeAccountWorkbench(
                     subscribe: (listener) => port.subscribeDirectory(listener),
                   },
                 }),
-                watchIndustry(scope, signal, publish, visibility) {
-                  watchGuideIndustry(
-                    { ...scope, loginSessionId },
-                    signal,
-                    publish,
-                    visibility,
-                  );
-                },
               },
             );
             guideCatalog = binding;
-            return () => {
-              if (guideCatalog === binding) {
-                guideCatalog = undefined;
+            let workbenchReady = !('threadId' in port.initial);
+            const syncIndustry = () => {
+              if (!workbenchReady) {
+                if (!getSelected()) return;
+                workbenchReady = true;
               }
+              const workspace = port.getDirectory()?.workspace;
+              const { organizationId, personId } = port.principal;
+              if (
+                workspace?.organizationId !== organizationId ||
+                workspace.viewerId !== personId ||
+                queryDocument.isDenied({ workspaceId: workspace.workspaceId })
+              ) {
+                binding.industry.setWorkspace(undefined);
+                return;
+              }
+              const { workspaceId } = workspace;
+              let query: WorkbenchQueryScope;
+              try {
+                query = queryHub.openWorkspaceScope(
+                  workspaceId,
+                  'new-session-guide',
+                );
+              } catch {
+                binding.industry.setWorkspace(undefined);
+                return;
+              }
+              const roster = employeeChoices(workspace)
+                .map(
+                  (employee) =>
+                    [
+                      employeeChoiceId(employee),
+                      employee.currentVersion.id,
+                    ] as const,
+                )
+                .sort(([left], [right]) => left.localeCompare(right));
+              binding.industry.setWorkspace({
+                scope: {
+                  organizationId,
+                  personId,
+                  workspaceId,
+                  loginSessionId,
+                },
+                query,
+                versions: new Map(roster),
+                rosterKey: JSON.stringify(roster),
+              });
+            };
+            const stopDirectory = port.subscribeDirectory(syncIndustry);
+            const stopStartup = subscribe(() => {
+              if (!getSelected()) return;
+              stopStartup();
+              syncIndustry();
+            });
+            const stopRead = port.subscribeQueryReadAuthority?.(syncIndustry);
+            const stopAccess = queryDocument.subscribeAccess(syncIndustry);
+            let revalidateWorkspace: string | undefined;
+            const revalidateIndustry = () => {
+              const panel = native.layout.panelInfo.getSnapshot().activePanelId;
+              if (panel !== null && panel !== employeeNewSessionPendingPanel)
+                return;
+              const workspaceId = revalidateWorkspace;
+              revalidateWorkspace = undefined;
+              if (
+                workspaceId &&
+                port.getDirectory()?.workspace.workspaceId === workspaceId
+              )
+                void binding.industry.refresh().catch(() => {});
+            };
+            const stopPanel =
+              native.layout.panelInfo.subscribe(revalidateIndustry);
+            const stopIndustry = subscribeIndustryPackChanges(() => {
+              revalidateWorkspace = port.getDirectory()?.workspace.workspaceId;
+              revalidateIndustry();
+            }, active);
+            syncIndustry();
+            return () => {
+              stopDirectory();
+              stopStartup();
+              stopRead?.();
+              stopAccess();
+              stopPanel();
+              stopIndustry();
+              if (guideCatalog === binding) guideCatalog = undefined;
               binding.dispose();
             };
           }),
@@ -4422,7 +4629,7 @@ export function bindEmployeeAccountWorkbench(
                 employeeInstanceId: employee.id,
               })
             )
-              startNewSession(employee.id, prompt);
+              startNewSession(employee.id, { prefill: prompt });
           },
           open: (employee, threadId) => {
             const target = {
@@ -4469,11 +4676,9 @@ export function bindEmployeeAccountWorkbench(
             if ('threadId' in result.data)
               select(result.data, false, 'history');
             else
-              startNewSession(
-                result.data.employeeInstanceId,
-                undefined,
-                'history',
-              );
+              startNewSession(result.data.employeeInstanceId, {
+                source: 'history',
+              });
           },
           { signal: active },
         );
@@ -4486,12 +4691,11 @@ export function bindEmployeeAccountWorkbench(
         if (request) return;
         if ('threadId' in port.initial) select(port.initial, false, 'initial');
         else
-          startNewSession(
-            port.initial.employeeInstanceId,
-            port.initialPrefill,
-            port.restoringDraftHistory ? 'history' : 'initial',
-            port.initialWorkspaceStartedAt,
-          );
+          startNewSession(port.initial.employeeInstanceId, {
+            prefill: port.initialPrefill,
+            source: port.restoringDraftHistory ? 'history' : 'initial',
+            workspaceStartedAt: port.initialWorkspaceStartedAt,
+          });
       });
       const clear = () => {
         releaseCancelledCreation?.();

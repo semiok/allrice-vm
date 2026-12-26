@@ -224,7 +224,7 @@ export function employeeGroups(
       session.id,
       {
         running: session.running ?? false,
-        completionUnread: session.completionOutcome === 'succeeded',
+        completionUnread: session.completed === true,
         ...(session.pendingInteraction
           ? { pendingInteraction: { kind: session.pendingInteraction } }
           : {}),

@@ -25,11 +25,15 @@ import {
   TabsContent,
   TabsList,
   TabsTrigger,
+  useWorkbenchQuery,
+  type WorkbenchQueryScope,
+  type WorkbenchRead,
 } from '@allrice/ui/workbench';
 import {
   IconChevronLeftOutlineRegular,
   IconChevronRightOutlineRegular,
   IconCloseOutlineRegular,
+  IconPlusOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   beginEmployeePageWrite,
@@ -38,6 +42,7 @@ import {
 import { readJson } from './chatflow-utils';
 import { EmployeeAvatar } from './employee-avatar';
 import type { EmployeeSidebarManagement } from './4.0/employee-sidebar-management';
+import { VocationalCatalogSkeleton } from '../../../../packages/dsh-web-composition/src/employee-vocational-industry';
 import catalogCss from '../../../../packages/dsh-web-composition/src/employee-vocational-catalog.module.css';
 import css from './employee-market.module.css';
 
@@ -47,6 +52,48 @@ type Skill = Role['skills'][number];
 type View = 'team' | 'role';
 type Details = { teamId: string; roleId?: string; fromTeam?: boolean };
 const circles = ['①', '②', '③', '④', '⑤'];
+
+type MarketReadResult =
+  | { catalog: EmployeeMarketCatalog; error?: never }
+  | { catalog?: never; error: string };
+
+export function employeeMarketCatalogRead(
+  workspaceId: string,
+  management: EmployeeSidebarManagement,
+): WorkbenchRead<MarketReadResult> {
+  const { headers, scopeId, lifetime, onAuthenticationRequired } = management;
+  return {
+    resource: 'catalog',
+    params: [scopeId],
+    staleTime: 30_000,
+    gcTime: Infinity,
+    async read(caller) {
+      const signal = lifetime ? AbortSignal.any([caller, lifetime]) : caller;
+      signal.throwIfAborted();
+      const query = new URLSearchParams({ workspaceId });
+      const reply = await fetch('/api/v1/employee-market?' + query, {
+        headers,
+        signal,
+        cache: 'no-store',
+      });
+      signal.throwIfAborted();
+      try {
+        const catalog = EmployeeMarketCatalogSchema.parse(
+          await readJson(reply, { read: true, onAuthenticationRequired }),
+        );
+        signal.throwIfAborted();
+        return { catalog };
+      } catch (error) {
+        if (!signal.aborted && [401, 403, 404].includes(reply.status))
+          return {
+            error:
+              error instanceof Error ? error.message : '暂时无法读取员工市场。',
+          };
+        throw error;
+      }
+    },
+  };
+}
 
 function hiddenMarketRequests(
   prefix: string,
@@ -240,29 +287,36 @@ export function EmployeeMarket({
   workspaceId,
   organizationId,
   viewerId,
-  rosterFingerprint,
+  catalogQuery,
   materialsScienceEnabled,
   writable,
   management,
-  subscribeIndustryPackChanges,
+  onCreateEmployee,
   onBack,
 }: {
   workspaceId: string;
   organizationId: string;
   viewerId: string;
-  rosterFingerprint?: string;
+  catalogQuery: WorkbenchQueryScope;
   materialsScienceEnabled?: boolean;
   writable?: boolean;
   management: EmployeeSidebarManagement;
-  subscribeIndustryPackChanges?: (changed: () => void) => () => void;
+  onCreateEmployee?(): void;
   onBack(): void;
 }) {
   const { headers, lifetime, onAuthenticationRequired } = management;
   const receiptStorage = () =>
     management.marketReceiptStorage ?? sessionStorage;
-  const [catalog, setCatalog] = useState<EmployeeMarketCatalog>();
-  const [error, setError] = useState('');
-  const [reload, setReload] = useState(0);
+  const read = employeeMarketCatalogRead(workspaceId, management);
+  const catalogRead = useWorkbenchQuery(read, undefined, catalogQuery);
+  const catalog = catalogRead.data?.catalog;
+  const error =
+    catalogRead.data?.error ??
+    (catalogRead.error instanceof Error ? catalogRead.error.message : '');
+  const refresh = () =>
+    void catalogQuery
+      .revalidate(read.resource, ...(read.params ?? []))
+      .catch(() => {});
   const [view, setView] = useState<View>('team');
   const [category, setCategory] = useState('all');
   const [details, setDetails] = useState<Details>();
@@ -279,7 +333,7 @@ export function EmployeeMarket({
   const receiptIds = useRef(new Map<string, string>());
   const scroller = useRef<HTMLElement>(null);
   const titleId = useId();
-  const canHire = writable !== false && catalog?.canHire === true;
+  const canHire = !error && writable !== false && catalog?.canHire === true;
 
   useEffect(() => {
     const controller = new AbortController();
@@ -291,70 +345,26 @@ export function EmployeeMarket({
     return () => controller.abort();
   }, [workspaceId, management.scopeId, writable]);
   useEffect(() => {
-    const controller = new AbortController();
-    const signal = lifetime
-      ? AbortSignal.any([controller.signal, lifetime])
-      : controller.signal;
-    setError('');
-    void (async () => {
-      try {
-        const query = new URLSearchParams({ workspaceId });
-        const reply = await fetch('/api/v1/employee-market?' + query, {
-          headers,
-          signal,
-          cache: 'no-store',
-        });
-        const received = EmployeeMarketCatalogSchema.parse(
-          await readJson(reply, { read: true, onAuthenticationRequired }),
-        );
-        if (signal.aborted) return;
-        const available = received.teams.filter(
-          (team) =>
-            !team.requiresMaterialsScience ||
-            (materialsScienceEnabled !== false &&
-              received.materialsScienceEnabled),
-        );
-        setCatalog(received);
-        setCategory((value) =>
-          value === 'all' ||
-          value === 'hired' ||
-          available.some((team) => team.category === value)
-            ? value
-            : 'all',
-        );
-        setDetails((item) =>
-          item && available.some(({ id }) => id === item.teamId)
-            ? item
-            : undefined,
-        );
-      } catch (cause) {
-        if (signal.aborted) return;
-        setCatalog(undefined);
-        setError(
-          cause instanceof Error ? cause.message : '暂时无法读取员工市场。',
-        );
-      }
-    })();
-    return () => controller.abort();
-  }, [
-    workspaceId,
-    management.scopeId,
-    lifetime,
-    rosterFingerprint,
-    materialsScienceEnabled,
-    writable,
-    reload,
-  ]);
-
-  useEffect(() => {
-    const refresh = () => setReload((current) => current + 1);
-    const unsubscribe = subscribeIndustryPackChanges?.(refresh);
-    window.addEventListener('focus', refresh);
-    return () => {
-      unsubscribe?.();
-      window.removeEventListener('focus', refresh);
-    };
-  }, [subscribeIndustryPackChanges]);
+    if (!catalog) {
+      setDetails(undefined);
+      return;
+    }
+    const available = catalog.teams.filter(
+      (team) =>
+        !team.requiresMaterialsScience ||
+        (materialsScienceEnabled !== false && catalog.materialsScienceEnabled),
+    );
+    setCategory((value) =>
+      value === 'all' ||
+      value === 'hired' ||
+      available.some((team) => team.category === value)
+        ? value
+        : 'all',
+    );
+    setDetails((item) =>
+      item && available.some(({ id }) => id === item.teamId) ? item : undefined,
+    );
+  }, [catalog, materialsScienceEnabled]);
 
   const teams =
     catalog?.teams.filter(
@@ -506,7 +516,7 @@ export function EmployeeMarket({
       }
       if (count) {
         setNotice(`已核对招聘结果，共 ${count} 位员工。`);
-        setReload((value) => value + 1);
+        refresh();
         management.onDirectoryChanged?.();
       }
       if (results.includes(null))
@@ -588,7 +598,7 @@ export function EmployeeMarket({
           ? '已招聘' + receipt.employees[0]!.name
           : `已招聘${activeTeam!.name} · ${receipt.employees.length} 位员工`,
       );
-      setReload((current) => current + 1);
+      refresh();
       management.onDirectoryChanged?.();
     } catch (cause) {
       if (!signal.aborted) {
@@ -597,7 +607,7 @@ export function EmployeeMarket({
             ? cause.message
             : '招聘结果待确认，请重试。',
         );
-        if (outcome) setReload((current) => current + 1);
+        if (outcome) refresh();
       }
     } finally {
       finish?.(outcome);
@@ -632,6 +642,16 @@ export function EmployeeMarket({
               员工，或直接组建一支专业团队，把复杂的工作协同做完。
             </p>
           </div>
+          {onCreateEmployee && writable !== false && (
+            <Button
+              type="button"
+              startIcon={<IconPlusOutlineRegular size={16} />}
+              aria-haspopup="dialog"
+              onClick={onCreateEmployee}
+            >
+              创建员工
+            </Button>
+          )}
         </header>
         {notice && (
           <div role="status" className={css.notice}>
@@ -653,17 +673,10 @@ export function EmployeeMarket({
         {error ? (
           <StatusNotice tone="danger">
             {error}{' '}
-            <Button
-              variant="outline"
-              onClick={() => setReload((value) => value + 1)}
-            >
+            <Button variant="outline" onClick={() => refresh()}>
               重试
             </Button>
           </StatusNotice>
-        ) : !catalog ? (
-          <p role="status" className={css.loading}>
-            正在读取员工市场…
-          </p>
         ) : (
           <Tabs
             value={view}
@@ -679,87 +692,110 @@ export function EmployeeMarket({
             >
               <TabsTrigger value="team">
                 团队招聘{' '}
-                <span className={catalogCss.count}>{teams.length}</span>
+                <span
+                  className={
+                    catalog ? catalogCss.count : catalogCss.tabCountSpace
+                  }
+                >
+                  {catalog && teams.length}
+                </span>
               </TabsTrigger>
               <TabsTrigger value="role">
                 岗位招聘{' '}
-                <span className={catalogCss.count}>{roles.length}</span>
+                <span
+                  className={
+                    catalog ? catalogCss.count : catalogCss.tabCountSpace
+                  }
+                >
+                  {catalog && roles.length}
+                </span>
               </TabsTrigger>
             </TabsList>
             <TabsContent
               value={view}
-              className={`${catalogCss.body} ${catalogCss.directory}`}
+              className={
+                catalog
+                  ? `${catalogCss.body} ${catalogCss.directory}`
+                  : catalogCss.body
+              }
             >
-              <nav className={catalogCss.categorySidebar} aria-label="职能">
-                <Button
-                  variant="ghost"
-                  type="button"
-                  className={`${catalogCss.categoryTab} ${css.filter}`}
-                  aria-pressed={category === 'hired'}
-                  onClick={() => filter('hired')}
-                >
-                  <span>已招{unit}</span>
-                  <span className={catalogCss.count}>
-                    {entries.reduce((sum, entry) => sum + entry.hired, 0)}
-                  </span>
-                </Button>
-                {['all', ...categories].map((item) => (
-                  <Button
-                    variant="ghost"
-                    type="button"
-                    className={`${catalogCss.categoryTab} ${css.filter}`}
-                    data-starts-group={item === 'all' || undefined}
-                    key={item}
-                    aria-pressed={category === item}
-                    onClick={() => filter(item)}
-                  >
-                    <span>{item === 'all' ? '全部' : item}</span>
-                    <span className={catalogCss.count}>
-                      {item === 'all'
-                        ? entries.length
-                        : entries.filter(({ team }) => team.category === item)
-                            .length}
-                    </span>
-                  </Button>
-                ))}
-              </nav>
-              {visible.length ? (
-                <div className={css.cards} data-view={view}>
-                  {visible.map(({ team, role }) =>
-                    role ? (
-                      <RoleCard
-                        key={role.id}
-                        team={team}
-                        role={role}
-                        onOpen={(event) =>
-                          choose(
-                            { teamId: team.id, roleId: role.id },
-                            event.currentTarget,
-                          )
-                        }
-                      />
-                    ) : (
-                      <TeamCard
-                        key={team.id}
-                        team={team}
-                        onOpen={(event) =>
-                          choose({ teamId: team.id }, event.currentTarget)
-                        }
-                      />
-                    ),
-                  )}
-                </div>
+              {!catalog ? (
+                <VocationalCatalogSkeleton label="正在加载员工市场" />
               ) : (
-                <div className={css.empty}>
-                  <h2>
-                    {category === 'hired'
-                      ? '还没有已招' + unit
-                      : '该职能暂无' + unit}
-                  </h2>
-                  <Button variant="outline" onClick={() => filter('all')}>
-                    查看全部
-                  </Button>
-                </div>
+                <>
+                  <nav className={catalogCss.categorySidebar} aria-label="职能">
+                    <Button
+                      variant="ghost"
+                      type="button"
+                      className={`${catalogCss.categoryTab} ${css.filter}`}
+                      aria-pressed={category === 'hired'}
+                      onClick={() => filter('hired')}
+                    >
+                      <span>已招{unit}</span>
+                      <span className={catalogCss.count}>
+                        {entries.reduce((sum, entry) => sum + entry.hired, 0)}
+                      </span>
+                    </Button>
+                    {['all', ...categories].map((item) => (
+                      <Button
+                        variant="ghost"
+                        type="button"
+                        className={`${catalogCss.categoryTab} ${css.filter}`}
+                        data-starts-group={item === 'all' || undefined}
+                        key={item}
+                        aria-pressed={category === item}
+                        onClick={() => filter(item)}
+                      >
+                        <span>{item === 'all' ? '全部' : item}</span>
+                        <span className={catalogCss.count}>
+                          {item === 'all'
+                            ? entries.length
+                            : entries.filter(
+                                ({ team }) => team.category === item,
+                              ).length}
+                        </span>
+                      </Button>
+                    ))}
+                  </nav>
+                  {visible.length ? (
+                    <div className={css.cards} data-view={view}>
+                      {visible.map(({ team, role }) =>
+                        role ? (
+                          <RoleCard
+                            key={role.id}
+                            team={team}
+                            role={role}
+                            onOpen={(event) =>
+                              choose(
+                                { teamId: team.id, roleId: role.id },
+                                event.currentTarget,
+                              )
+                            }
+                          />
+                        ) : (
+                          <TeamCard
+                            key={team.id}
+                            team={team}
+                            onOpen={(event) =>
+                              choose({ teamId: team.id }, event.currentTarget)
+                            }
+                          />
+                        ),
+                      )}
+                    </div>
+                  ) : (
+                    <div className={css.empty}>
+                      <h2>
+                        {category === 'hired'
+                          ? '还没有已招' + unit
+                          : '该职能暂无' + unit}
+                      </h2>
+                      <Button variant="outline" onClick={() => filter('all')}>
+                        查看全部
+                      </Button>
+                    </div>
+                  )}
+                </>
               )}
             </TabsContent>
           </Tabs>
@@ -841,8 +877,8 @@ export function EmployeeMarket({
                 <>
                   <p>
                     {activeRole
-                      ? '招聘后，该员工会置顶显示在「我的员工」。'
-                      : `招聘后，${activeTeam.roles.length} 位员工会按团队顺序置顶显示在「我的员工」。`}
+                      ? '招聘后，该员工会置顶显示在侧栏员工列表。'
+                      : `招聘后，${activeTeam.roles.length} 位员工会按团队顺序置顶显示在侧栏员工列表。`}
                   </p>
                   {warnings.length > 0 && (
                     <p className={css.reinstall} role="status">

@@ -48,6 +48,7 @@ export interface Session {
   pendingInteraction?: 'approval' | 'plan-review' | 'question';
   nativeTask?: { state: DEntryTaskQueueState; terminalTurn?: number };
   completed?: boolean;
+  readingUnread?: boolean;
   completionOutcome?: 'succeeded' | 'failed' | 'cancelled' | 'unknown';
   runningSubagentCount?: number;
 }

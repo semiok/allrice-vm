@@ -21,23 +21,22 @@
   flex: none;
 }
 
-.header .column {
-  padding-block-end: var(--ar-space-1);
+/* The loading panel uses the guide's layout without mounting an input owner. */
+.pending {
+  block-size: 100%;
 }
 
-.header .guideBack[data-slot='workbench-button'] {
-  margin-inline-start: var(--guide-detail-inset);
-  padding-inline-start: var(--ar-space-1);
+.pendingLeading {
+  flex: none;
+  padding: max(var(--ar-space-2), env(safe-area-inset-top)) var(--ar-space-1)
+    var(--ar-space-2);
 }
 
-@media (width < 768px) {
-  :global([data-sidebar-drawer][data-sidebar-collapsed])
-    .header
-    .guideBack[data-slot='workbench-button'] {
-    margin-inline-start: calc(
-      var(--dsh-frame-leading-clearance, 44px) + var(--guide-detail-inset)
-    );
-  }
+.pendingComposer {
+  min-block-size: calc(var(--ar-space-10) * 2);
+  border: 1px solid var(--dsw-alias-border-l2);
+  border-radius: var(--dsw-radius-lg);
+  background: var(--ar-surface-subtle);
 }
 
 .scroll {

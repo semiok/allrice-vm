@@ -25,6 +25,11 @@ export type SciencePackClientScope = Readonly<{
   loginSessionId?: string;
 }>;
 
+export type SciencePackWorkspaceScope = Omit<
+  SciencePackClientScope,
+  'employeeInstanceId'
+>;
+
 type IndustryPackReadObserver = (
   scope: SciencePackClientScope,
   packs: readonly MeIndustryPackView[] | undefined,
@@ -228,7 +233,7 @@ export function peekCachedIndustryPacks(
   return undefined;
 }
 
-export function sciencePackHeaders(scope: SciencePackClientScope) {
+export function sciencePackHeaders(scope: SciencePackWorkspaceScope) {
   return {
     'x-allrice-organization-id': scope.organizationId,
     'x-allrice-workspace-id': scope.workspaceId,
@@ -256,7 +261,7 @@ function waitWithAbort<T>(
 }
 
 function recordScopeAccessLoss(
-  scope: SciencePackClientScope,
+  scope: SciencePackWorkspaceScope & { employeeInstanceId?: string },
   response: Response,
 ) {
   const hub = boundQueryHub;
@@ -266,13 +271,19 @@ function recordScopeAccessLoss(
     hub.document.denyScope('login');
   } else if (loss === 'workspace') {
     hub.document.denyScope('workspace', { workspaceId: scope.workspaceId });
-  } else if (loss === 'employee') {
+  } else if (loss === 'employee' && scope.employeeInstanceId) {
     hub.document.denyScope('employee', {
       workspaceId: scope.workspaceId,
       employeeInstanceId: scope.employeeInstanceId,
     });
-  } else if (response.status === 403 || response.status === 404) {
-    const queryScope = openIndustryPackQueryScope(scope);
+  } else if (
+    scope.employeeInstanceId &&
+    (response.status === 403 || response.status === 404)
+  ) {
+    const queryScope = openIndustryPackQueryScope({
+      ...scope,
+      employeeInstanceId: scope.employeeInstanceId,
+    });
     if (queryScope && !queryScope.signal.aborted) {
       void queryScope.evict('industry-packs').catch(() => {});
     }
@@ -292,9 +303,9 @@ export function findEnabledSciencePack(
   return employee?.enabled ? pack : undefined;
 }
 
-/** Guide views already hold their own employee-scoped catalog and lifetime. */
+/** The endpoint returns the workspace pack directory and employee matrix. */
 export async function readIndustryPackCatalog(
-  scope: SciencePackClientScope,
+  scope: SciencePackWorkspaceScope & { employeeInstanceId?: string },
   signal: AbortSignal,
   assertCurrent = () => signal.throwIfAborted(),
   publish = true,
@@ -313,7 +324,11 @@ export async function readIndustryPackCatalog(
     response.headers.get('x-allrice-panel-access-loss') !== null
   ) {
     recordScopeAccessLoss(scope, response);
-    if (publish) publishIndustryPackRead(scope);
+    if (publish && scope.employeeInstanceId)
+      publishIndustryPackRead({
+        ...scope,
+        employeeInstanceId: scope.employeeInstanceId,
+      });
     throw vocationalRequestError(response);
   }
   if (!response.ok) throw vocationalRequestError(response);
@@ -329,7 +344,11 @@ export async function readIndustryPackCatalog(
     });
     throw new VocationalSkillRequestError(403, 'workspace');
   }
-  if (publish) publishIndustryPackRead(scope, parsed.packs);
+  if (publish && scope.employeeInstanceId)
+    publishIndustryPackRead(
+      { ...scope, employeeInstanceId: scope.employeeInstanceId },
+      parsed.packs,
+    );
   return parsed;
 }
 

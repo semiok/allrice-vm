@@ -19,6 +19,23 @@ import { dEntryNewSessionTitle } from '@allrice/contracts';
 
 export type SidebarNativeSessionId = SessionListState['ids'][number];
 type SidebarSession = Session & { blank?: boolean };
+type Reading = {
+  completedTurn: number;
+  readTurn: number;
+  manualUnread: boolean;
+  nativeUnread: boolean;
+  nativeAcknowledged: boolean;
+  viewing: boolean;
+};
+
+function isUnread(reading: Reading) {
+  return (
+    reading.manualUnread ||
+    (!reading.viewing &&
+      (reading.completedTurn > reading.readTurn ||
+        (reading.nativeUnread && !reading.nativeAcknowledged)))
+  );
+}
 
 function pendingKind(kind: string | undefined): Session['pendingInteraction'] {
   switch (kind) {
@@ -121,11 +138,14 @@ function projectedQuestionKind(
   if (pending.length) return 'question';
 }
 
-/** Observe the account's native catalog without retaining or opening a Session. */
+/** Observe every authorized directory root without retaining or opening a Session. */
 export function createEmployeeSidebarStatus(
   native: {
     list: Context['sessions']['list'];
-    activity: Context['uiSession']['sessionStatus'];
+    activity: Pick<
+      Context['uiSession']['sessionStatus'],
+      'getSnapshot' | 'subscribe'
+    >;
   },
   principal: AccountWorkbenchPrincipal,
   getDirectory: () => AccountWorkbenchDirectory | null,
@@ -138,17 +158,22 @@ export function createEmployeeSidebarStatus(
     liveTitle?: string,
   ) => string | undefined,
   firstMessageTitle?: (root: AccountWorkbenchRoot) => string | undefined,
+  getViewedRoot?: () => AccountWorkbenchRoot | undefined,
 ) {
   let directory: AccountWorkbenchDirectory | null = null;
   let rows: SidebarSession[] = [];
   let roots = new Map<string, AccountWorkbenchRoot>();
   const titleAgreement = new WeakMap<AccountWorkbenchRoot, string>();
+  // Account carriers filter the Host-wide reading RPCs. Track reminders only
+  // for this document's live directory grants using its authorized turn facts.
+  const readings = new WeakMap<AccountWorkbenchRoot, Reading>();
   const outcomes = new WeakMap<
     AccountWorkbenchRoot,
     {
       outcome: Session['completionOutcome'];
       seq: number;
       turn: number;
+      live: boolean;
     }
   >();
   const runs = new WeakMap<
@@ -187,6 +212,41 @@ export function createEmployeeSidebarStatus(
       });
   }
 
+  function canReadRoot(root: AccountWorkbenchRoot) {
+    return !root.signal.aborted && !prompt?.readAuthority(root).aborted;
+  }
+
+  function projectReading(
+    root: AccountWorkbenchRoot,
+    turn: number | undefined,
+    receivedTurn: number | undefined,
+    nativeUnread: boolean,
+    viewing: boolean,
+  ) {
+    let reading = readings.get(root);
+    if (!reading) {
+      reading = {
+        completedTurn: turn ?? 0,
+        readTurn: turn ?? 0,
+        manualUnread: false,
+        nativeUnread: false,
+        nativeAcknowledged: false,
+        viewing: false,
+      };
+      readings.set(root, reading);
+    }
+    reading.completedTurn = Math.max(reading.completedTurn, turn ?? 0);
+    reading.nativeUnread = nativeUnread;
+    if (!nativeUnread) reading.nativeAcknowledged = false;
+    if (viewing) {
+      reading.readTurn = Math.max(reading.readTurn, receivedTurn ?? 0);
+      reading.nativeAcknowledged = nativeUnread;
+      if (!reading.viewing) reading.manualUnread = false;
+    }
+    reading.viewing = viewing;
+    return isUnread(reading);
+  }
+
   function getSnapshot() {
     const next = getDirectory();
     const directoryChanged = directory !== next;
@@ -217,6 +277,7 @@ export function createEmployeeSidebarStatus(
       projectionsBySession,
     } = native.list.getSnapshot();
     const listed = new Set(nativeIds);
+    const viewed = getViewedRoot?.();
     const ids = new Map<string, SidebarNativeSessionId>();
     let changed = directoryChanged;
     const sessions = rows.map((thread, index) => {
@@ -229,7 +290,12 @@ export function createEmployeeSidebarStatus(
       const live = id ? activity.get(id) : undefined;
       const nativeRow = id && listed.has(id) ? byId[id] : undefined;
       const projections = id ? projectionsBySession[id]?.values : undefined;
-      const running = live?.running ?? nativeRow?.running ?? thread.running;
+      const queueReadable = root && canReadRoot(root);
+      const candidate = queueReadable ? thread.nativeTask : undefined;
+      const running =
+        live?.running ??
+        nativeRow?.running ??
+        (candidate?.state === 'running' ? true : thread.running);
       const pendingInteraction =
         pendingKind(live?.pendingInteraction?.kind) ??
         projectedQuestionKind(projections, nativeRow?.projectionValues) ??
@@ -243,9 +309,7 @@ export function createEmployeeSidebarStatus(
             : undefined;
       const projected = Array.isArray(outline) ? outline.at(-1) : undefined;
       const projectedTurn = projected?.turn;
-      const queueReadable = id && root && !prompt?.readAuthority(root).aborted;
       const observation = root && outcomes.get(root);
-      const candidate = queueReadable ? thread.nativeTask : undefined;
       const run = root && runs.get(root);
       const queueBusy =
         candidate &&
@@ -316,31 +380,59 @@ export function createEmployeeSidebarStatus(
           ? task.state
           : undefined;
       const taskSucceeded =
-        task?.state === 'succeeded' &&
-        task.terminalTurn !== undefined &&
-        task.terminalTurn === lastTurn;
-      const success =
-        (taskSucceeded || (!task && verified === 'succeeded')) && !starting;
-      const unread =
-        live?.completionUnread && !starting
-          ? success
-            ? 'succeeded'
-            : 'unknown'
+        task?.state === 'succeeded' && task.terminalTurn !== undefined;
+      const terminalOutcome =
+        taskFailure ?? (verified === 'succeeded' ? undefined : verified);
+      const nativeUnread = live?.completionUnread === true && !starting;
+      const observedTurn = observation?.outcome ? observation.turn : undefined;
+      const terminalTurn =
+        taskSucceeded || taskFailure === 'failed'
+          ? task?.terminalTurn
+          : observation?.live &&
+              (verified === 'succeeded' || verified === 'failed')
+            ? observedTurn
+            : undefined;
+      const readingUnread =
+        getViewedRoot && queueReadable && root
+          ? projectReading(
+              root,
+              terminalTurn,
+              observedTurn,
+              nativeUnread,
+              root === viewed,
+            )
           : undefined;
+      const unread = !starting && (readingUnread ?? nativeUnread);
+      const nativeFailureRead =
+        terminalOutcome === 'failed' &&
+        (readingUnread ?? live?.completionUnread) === false &&
+        observation?.outcome === 'failed' &&
+        (!taskFailure || task?.terminalTurn === observedTurn);
+      const showCompletion =
+        queueReadable &&
+        !queueBusy &&
+        !queueUnconfirmed &&
+        !running &&
+        !pendingInteraction;
       const completionOutcome: Session['completionOutcome'] =
-        !queueReadable ||
-        queueBusy ||
-        queueUnconfirmed ||
-        running ||
-        pendingInteraction
-          ? undefined
-          : (taskFailure ??
-            (verified && verified !== 'succeeded' ? verified : undefined) ??
+        showCompletion && root
+          ? ((nativeFailureRead ? undefined : terminalOutcome) ??
+            (unread && live?.completionFailed ? 'failed' : undefined) ??
             (!candidate && prompt?.read(root)?.confirmedFailure
               ? 'failed'
               : undefined) ??
-            unread);
-      const completed = completionOutcome === 'succeeded';
+            (unread
+              ? taskSucceeded || (!task && verified === 'succeeded')
+                ? 'succeeded'
+                : 'unknown'
+              : undefined))
+          : undefined;
+      // The Host's reading record can arrive without a turn outline or a
+      // queue receipt. It also covers explicit unread marks on older turns.
+      const completed =
+        unread &&
+        (completionOutcome === 'succeeded' ||
+          (completionOutcome === 'unknown' && terminalOutcome === undefined));
       const children =
         projections?.subagentCatalog ??
         nativeRow?.projectionValues?.subagentCatalog;
@@ -387,6 +479,7 @@ export function createEmployeeSidebarStatus(
         !thread.activeRunIds?.length &&
         !children?.length &&
         !!root &&
+        !live?.completionUnread &&
         lastTurn === undefined &&
         !pendingTitle &&
         (!blocksBlank || blocksBlank(root) === false) &&
@@ -400,6 +493,7 @@ export function createEmployeeSidebarStatus(
         previous.running === running &&
         previous.pendingInteraction === pendingInteraction &&
         previous.completed === completed &&
+        previous.readingUnread === readingUnread &&
         previous.completionOutcome === completionOutcome &&
         previous.runningSubagentCount === runningSubagentCount &&
         snapshot.nativeSessionIds.get(thread.id) === id
@@ -413,6 +507,7 @@ export function createEmployeeSidebarStatus(
         running,
         pendingInteraction,
         completed,
+        readingUnread,
         completionOutcome,
         runningSubagentCount,
       };
@@ -423,6 +518,19 @@ export function createEmployeeSidebarStatus(
 
   return {
     getSnapshot,
+    markReading(threadId: string, unread: boolean) {
+      getSnapshot();
+      const root = roots.get(threadId);
+      if (!root || !canReadRoot(root)) return false;
+      const reading = readings.get(root);
+      if (!reading || unread === isUnread(reading)) return false;
+      reading.manualUnread = unread;
+      if (!unread) {
+        reading.readTurn = reading.completedTurn;
+        reading.nativeAcknowledged = reading.nativeUnread;
+      }
+      return true;
+    },
     observeOutcome(
       root: AccountWorkbenchRoot,
       binding: SessionBinding,
@@ -460,15 +568,29 @@ export function createEmployeeSidebarStatus(
                 : boundary.type === 'turn/end'
                   ? 'unknown'
                   : undefined;
-        outcomes.set(root, { outcome, seq: boundary.seq, turn });
+        const live =
+          boundary.type === 'turn/end' &&
+          (Boolean(runs.get(root)?.busy) ||
+            (previous?.turn === turn && previous.outcome === undefined));
+        outcomes.set(root, { outcome, seq: boundary.seq, turn, live });
         notify();
         if (boundary.type === 'turn/end' && previous) reconcileCompletion();
       };
       const off = binding.eventSource.subscribe(update);
+      let openState = getViewedRoot && binding.session.getSnapshot().openState;
+      const offView =
+        getViewedRoot &&
+        binding.session.subscribe(() => {
+          const next = binding.session.getSnapshot().openState;
+          if (next === openState) return;
+          openState = next;
+          notify();
+        });
       active.addEventListener(
         'abort',
         () => {
           off();
+          offView?.();
           if (
             (authority?.aborted || root.signal.aborted) &&
             outcomes.delete(root)

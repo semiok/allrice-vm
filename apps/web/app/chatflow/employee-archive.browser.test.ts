@@ -978,6 +978,10 @@ suite('U1 employee archive lifecycle', () => {
         dark,
       });
       try {
+        await page.setViewportSize({
+          width,
+          height: width === 390 ? 844 : 900,
+        });
         const sidebar = page.locator('#chat-sidebar');
         const row = sidebar.locator(`[data-row-key="session:${id(1)}"]`);
         const menu = () => row.locator('button[aria-label]').last().click();
@@ -989,6 +993,23 @@ suite('U1 employee archive lifecycle', () => {
         expect(
           await page.getByText('复制对话编号', { exact: true }).count(),
         ).toBe(0);
+        for (const name of ['重命名', '归档会话']) {
+          const action = page.getByRole('menuitem', { name, exact: true });
+          const geometry = await action.evaluate((button) => {
+            const [icon, label] = button.children;
+            const text = document.createRange();
+            text.selectNodeContents(label!);
+            return {
+              gap:
+                text.getBoundingClientRect().left -
+                icon!.getBoundingClientRect().right,
+              alignment: getComputedStyle(button).justifyContent,
+            };
+          });
+          expect(geometry.alignment).toBe('flex-start');
+          expect(geometry.gap).toBeGreaterThanOrEqual(7.5);
+          expect(geometry.gap).toBeLessThanOrEqual(10.5);
+        }
         await page.getByText('重命名', { exact: true }).click();
         const rename = page.getByRole('dialog', {
           name: '重命名会话',

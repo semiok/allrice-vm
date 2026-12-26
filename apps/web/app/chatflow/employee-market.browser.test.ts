@@ -1101,4 +1101,162 @@ suite('employee market with Chromium and the real recruitment API', () => {
       await page.close();
     }
   });
+
+  it('keeps the sidebar footer compact and reuses one market load across navigation', async () => {
+    for (const width of [1440, 390]) {
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const page = await browser.newPage({
+          viewport: { width, height: width === 390 ? 844 : 900 },
+          colorScheme,
+        });
+        const load = testGate();
+        let reads = 0;
+        await page.route('**/api/v1/employee-market?*', async (route) => {
+          reads++;
+          await load.promise;
+          await route.continue().catch(() => {});
+        });
+        try {
+          await page.goto(`${origin}/?theme=${colorScheme}&market=closed`);
+          const sidebar = page.locator('#chat-sidebar');
+          const openSidebar = page.getByRole('button', { name: '切换侧栏' });
+          if (width === 390) await openSidebar.click();
+          const marketLink = sidebar.getByRole('button', {
+            name: '员工市场',
+            exact: true,
+          });
+          await marketLink.waitFor();
+          expect(await sidebar.getByText(/^我的员工/).count()).toBe(0);
+          expect(
+            await sidebar
+              .getByRole('button', { name: '创建员工', exact: true })
+              .count(),
+          ).toBe(0);
+          const footer = sidebar.locator('[data-sidebar-footer]');
+          const settings = (await footer
+            .getByRole('button', { name: '设置' })
+            .boundingBox())!;
+          const archive = footer.getByRole('button', { name: '查看归档' });
+          const archived = (await archive.boundingBox())!;
+          expect(
+            Math.abs(
+              settings.y +
+                settings.height / 2 -
+                archived.y -
+                archived.height / 2,
+            ),
+          ).toBeLessThanOrEqual(0.5);
+          expect(archived.x).toBeGreaterThan(settings.x);
+          expect(await archive.getAttribute('aria-pressed')).toBe('false');
+          await page.screenshot({
+            path: resolve(
+              evidence,
+              `market-sidebar-${width}-${colorScheme}.png`,
+            ),
+            animations: 'disabled',
+          });
+          const employee = sidebar.getByRole('treeitem', {
+            name: '工作台助手',
+            exact: true,
+          });
+          await employee.hover();
+          await sidebar
+            .getByRole('button', { name: '工作台助手的员工操作' })
+            .click();
+          const item = page.getByRole('menuitem', {
+            name: '员工详情',
+            exact: true,
+          });
+          await item.waitFor();
+          for (const name of ['员工详情', '重命名', '归档员工']) {
+            const geometry = await page
+              .getByRole('menuitem', { name, exact: true })
+              .evaluate((row) => {
+                const [icon, label] = row.children;
+                const left = document.createRange();
+                left.selectNodeContents(label!);
+                return {
+                  gap:
+                    left.getBoundingClientRect().left -
+                    icon!.getBoundingClientRect().right,
+                  align: getComputedStyle(row).justifyContent,
+                };
+              });
+            expect(geometry.align).toBe('flex-start');
+            expect(geometry.gap).toBeGreaterThanOrEqual(7.5);
+            expect(geometry.gap).toBeLessThanOrEqual(10.5);
+          }
+          await item.press('Escape');
+          await marketLink.hover();
+          await expect.poll(() => reads).toBe(1);
+          await marketLink.click();
+          const market = page.getByRole('region', {
+            name: '员工市场',
+            exact: true,
+          });
+          const loading = market.getByRole('status', {
+            name: '正在加载员工市场',
+          });
+          await loading.waitFor();
+          expect(await loading.getAttribute('aria-busy')).toBe('true');
+          expect(
+            (await market.getByRole('tab').allTextContents()).map((label) =>
+              label.trim(),
+            ),
+          ).toEqual(['团队招聘', '岗位招聘']);
+          const placeholders = await loading.evaluate((status) => {
+            const [filters, cards] = status.firstElementChild!.children;
+            const left = filters!.getBoundingClientRect();
+            const right = cards!.getBoundingClientRect();
+            return {
+              separated: left.right < right.left,
+              stacked: left.bottom <= right.top,
+              border: getComputedStyle(filters!).borderInlineEndWidth,
+              animation: getComputedStyle(filters!.querySelector('span')!)
+                .animationDuration,
+            };
+          });
+          expect(placeholders.animation).not.toBe('0s');
+          expect(
+            width === 390 ? placeholders.stacked : placeholders.separated,
+          ).toBe(true);
+          if (width === 1440) expect(placeholders.border).toBe('1px');
+          const create = market.getByRole('button', {
+            name: '创建员工',
+            exact: true,
+          });
+          const title = (await market
+            .getByRole('heading', { name: '员工市场', exact: true })
+            .boundingBox())!;
+          const action = (await create.boundingBox())!;
+          expect(action.height).toBe(36);
+          expect(Math.abs(title.y - action.y)).toBeLessThanOrEqual(0.5);
+          expect(action.x).toBeGreaterThan(title.x);
+          expect(action.x + action.width).toBeLessThanOrEqual(width);
+          await page.screenshot({
+            path: resolve(
+              evidence,
+              `market-skeleton-${width}-${colorScheme}.png`,
+            ),
+            animations: 'disabled',
+          });
+          await create.click();
+          const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
+          await dialog.waitFor();
+          await dialog.getByRole('button', { name: '关闭' }).click();
+          load.resolve();
+          await loading.waitFor({ state: 'hidden' });
+          await market.getByRole('button', { name: '返回聊天' }).click();
+          if (width === 390) await openSidebar.click();
+          await marketLink.click();
+          await market.getByRole('tab', { name: /^团队招聘 \d/ }).waitFor();
+          expect(await loading.count()).toBe(0);
+          expect(reads).toBe(1);
+        } finally {
+          load.resolve();
+          await page.close();
+        }
+      }
+    }
+  }, 60_000);
 });

@@ -220,13 +220,23 @@
   flex: none;
 }
 
-.employeeHeading {
+.employeeDivider {
+  flex: none;
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+  margin-block: var(--ar-space-2) var(--ar-space-1);
+}
+
+.footerActions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin: var(--ar-space-2) 0 0;
-  padding: 0 var(--ar-space-3);
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-  font-variant-numeric: tabular-nums;
+  gap: var(--ar-space-1);
+}
+
+.footerActions[data-rail] {
+  flex-direction: column;
+}
+
+.settingsSeat {
+  flex: 1;
+  min-inline-size: 0;
 }

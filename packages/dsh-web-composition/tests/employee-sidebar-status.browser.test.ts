@@ -16,6 +16,7 @@ declare global {
     __withdrawSidebarQueue: () => void;
     __sidebarStatusFixture: {
       pending(sessionId: string, kind?: string): void;
+      schedule(sessionId: string): Promise<boolean>;
       deleteSchedule(id: string): Promise<boolean>;
       theme(mode: 'light' | 'dark'): void;
     };
@@ -227,6 +228,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }, roots);
       await routeManagedAccountEntry(page, host.origin);
       await page.goto(host.origin);
+      await page.bringToFront();
       await page.waitForFunction(() => !!window.__sidebarStatusFixture);
       const row = (id: string) =>
         page.locator(`[data-row-key="session:${id}"]`);
@@ -234,6 +236,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       const clock = '[data-session-schedule-mark]';
       const aRow = row('thread-a');
       const bRow = row('thread-b');
+      const bReference = row('reference-b');
       const aClock = aRow.locator(clock);
       const referenceClock = row('reference-a').locator(clock);
       const composer = (id: string) =>
@@ -252,6 +255,27 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             window.__sidebarStatusFixture.pending(sessionId, kind),
           { sessionId, kind },
         );
+      async function expectDotSlot(id: string, state: 'done' | 'error') {
+        const marker = row(id).locator(
+          `:scope > span:first-child ${dot(state)}`,
+        );
+        await marker.waitFor();
+        const bounds = await marker.evaluate((element) => {
+          const row = element.closest('[data-row-key]')!;
+          const slot = row.children[0]!.getBoundingClientRect();
+          const title = row.children[1]!.getBoundingClientRect();
+          const marker = element.getBoundingClientRect();
+          return {
+            slotWidth: slot.width,
+            visible:
+              marker.width > 0 &&
+              marker.height > 0 &&
+              marker.left >= slot.left &&
+              marker.right <= title.left,
+          };
+        });
+        expect(bounds).toEqual({ slotWidth: 16, visible: true });
+      }
 
       await composer(a.nativeSessionId).waitFor();
       await aClock.waitFor();
@@ -283,8 +307,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(await avatarDurations()).toEqual([]);
 
       await writeFile(join(fixture, 'release-b'), '');
-      await bRow.locator('[data-session-outcome="unknown"]').waitFor();
-      expect(await bRow.locator(dot('done')).count()).toBe(0);
+      await expectDotSlot('thread-b', 'done');
+      expect(await composer(b.nativeSessionId).count()).toBe(0);
       for (const [kind, label] of [
         ['approval', '待审批'],
         ['plan-review', '计划待审'],
@@ -304,8 +328,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       expect(await aClock.count()).toBe(0);
       await pending(a.nativeSessionId);
       await aRow.locator(dot('ongoing')).waitFor();
-      await bRow.locator('[data-session-outcome="unknown"]').waitFor();
-      expect(await bRow.locator(dot('done')).count()).toBe(0);
+      await bRow.locator(dot('done')).waitFor();
       await referenceClock.waitFor();
 
       const evidence =
@@ -331,7 +354,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       }
       await capture('live');
       await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
-      await bRow.locator(dot('done')).waitFor();
+      await expectDotSlot('thread-b', 'done');
       await composer(a.nativeSessionId).waitFor();
       expect(await composer(b.nativeSessionId).count()).toBe(0);
       for (const state of ['failed', 'cancelled', 'uncertain'] as const) {
@@ -345,17 +368,26 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .locator('[data-session-outcome]')
             .waitFor({ state: 'hidden' });
         else await bRow.locator(`[data-session-outcome="${state}"]`).waitFor();
+        if (state === 'failed') await expectDotSlot('thread-b', 'error');
       }
       await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
       await bRow.locator(dot('done')).waitFor();
       await bRow.click();
       await page.getByText('A6-b-start A6-b-complete').waitFor();
-      await bRow
-        .locator('[data-session-outcome="unknown"]')
-        .waitFor({ state: 'hidden' });
+      await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
       await bRow.locator(clock).waitFor({ state: 'hidden' });
       await aRow.locator(dot('ongoing')).waitFor();
       await capture('read');
+      await aRow.click();
+      await composer(a.nativeSessionId).waitFor();
+      await bRow.hover();
+      await bRow.getByRole('button', { name: /分析工作/ }).click();
+      await page
+        .getByRole('menuitem', { name: '标为未读', exact: true })
+        .click();
+      await expectDotSlot('thread-b', 'done');
+      await bRow.click();
+      await bRow.locator(dot('done')).waitFor({ state: 'hidden' });
       await page.evaluate(() => window.__withdrawSidebarQueue());
       await expect
         .poll(() => bRow.locator('[data-session-outcome]').count())
@@ -382,6 +414,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       ).toBe(true);
       await referenceClock.waitFor({ state: 'hidden' });
       await aClock.waitFor();
+
+      expect(
+        await page.evaluate(
+          (id) => window.__sidebarStatusFixture.schedule(id),
+          b.referenceNativeSessionId,
+        ),
+      ).toBe(true);
+      await bReference.locator(dot('ongoing')).waitFor({ timeout: 15_000 });
+      await writeFile(join(fixture, 'release-sidebar-status-failure'), '');
+      await expectDotSlot('reference-b', 'error');
+      expect(await composer(b.referenceNativeSessionId).count()).toBe(0);
+      await bReference.click();
+      await composer(b.referenceNativeSessionId).waitFor();
+      await bReference.locator(dot('error')).waitFor({ state: 'hidden' });
     } finally {
       await browser?.close();
       await host.close();

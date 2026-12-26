@@ -38,6 +38,7 @@ import type {
 import { employeeTranslate } from './employee-navigation';
 import { readJson, requireChatflowSignIn } from './chatflow-utils';
 import { SessionRenameDialog } from './session-rename-dialog';
+import employeeMenu from './employee-sidebar.module.css';
 
 type Page = {
   sessions: Session[];
@@ -941,7 +942,7 @@ export function useSessionArchive({
       filter === 'only' &&
       !session.archivedAt;
     return (
-      <>
+      <div className={employeeMenu.menuItems}>
         {!readOnlyHistory && !entry && !session.archivedAt ? (
           <MenuItemButton
             icon={<IconPinOutlineRegular size={14} />}
@@ -1011,7 +1012,7 @@ export function useSessionArchive({
             复制对话编号
           </MenuItemButton>
         )}
-      </>
+      </div>
     );
   };
   return {

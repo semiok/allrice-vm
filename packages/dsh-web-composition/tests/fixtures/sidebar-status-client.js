@@ -13,6 +13,15 @@ window.__ModuleLoader__.load({
             ? publishPending({ sessionId, kind, key: kind }, async () => {})
             : undefined;
         },
+        async schedule(sessionId) {
+          const result = await ctx.remote.schedule.create({
+            title: '后台定时失败验收',
+            prompt: '检查后台失败状态',
+            timing: { kind: 'after', after_seconds: 1 },
+            target: { kind: 'session', sessionId },
+          });
+          return result.ok;
+        },
         async deleteSchedule(id) {
           const result = await ctx.remote.schedule.edit({
             id,

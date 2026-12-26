@@ -1377,7 +1377,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         await history(1);
         await writeFile(join(fixture, 'release-keepalive-run'), '');
         await page
-          .getByRole('treeitem', { name: /保活会话 5/ })
+          .getByRole('treeitem', { name: /保活会话 5(?:\s|$)/ })
           .locator('[data-state="done"]')
           .waitFor();
 

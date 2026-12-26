@@ -2,7 +2,10 @@ import {
   brandMediaModule,
   brandMediaRelease,
   MATERIALS_SCIENCE_PACK_ID,
+  materialsSciencePackRelease,
+  type MeIndustryPacksResponse,
 } from '@allrice/contracts';
+import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
 import { afterEach, expect, it, vi } from 'vitest';
 import { observeBrandMediaGrant } from './employee-brand-media';
 import { readBrandMediaBindingShelf } from './employee-brand-media-shelf';
@@ -11,7 +14,7 @@ import {
   createGuideCatalogCache,
   newSessionGuidePages,
   watchGuideBrandMedia,
-  watchGuideIndustry,
+  createGuideIndustryCatalog,
 } from './employee-new-session-guide-catalog';
 import {
   employeePluginDirectoryChanged,
@@ -250,51 +253,120 @@ it('keeps a warm guide catalog across views and rejects an old employee grant', 
   cache.dispose();
 });
 
-it('rechecks the industry catalog when a read finishes between preload and guide mount', async () => {
-  vi.stubGlobal('document', new EventTarget());
+it('projects even an unwatched employee from one workspace prefetch and rejects stale versions', async () => {
   const scope = {
     organizationId: 'org',
     personId: 'viewer',
     workspaceId: 'space',
-    employeeInstanceId: 'employee',
   };
-  const response = {
+  const owner = new AbortController();
+  const queries = createWorkbenchQueryDocument(
+    {
+      documentGeneration: 'guide-test',
+      organizationId: scope.organizationId,
+      personId: scope.personId,
+    },
+    owner.signal,
+  );
+  const query = queries.openWorkspaceScope(
+    { workspaceId: scope.workspaceId, moduleId: 'guide' },
+    owner.signal,
+  );
+  const industry = createGuideIndustryCatalog();
+  const watchPlugins = vi.fn();
+  const cache = createGuideCatalogCache(watchPlugins, industry);
+  const release = materialsSciencePackRelease;
+  const response: MeIndustryPacksResponse = {
     organizationId: scope.organizationId,
     viewerId: scope.personId,
     workspaceId: scope.workspaceId,
-    packs: [],
+    packs: [
+      {
+        packId: release.packId,
+        displayName: release.displayName,
+        shortName: release.shortName,
+        description: release.description,
+        contentVersion: release.contentVersion,
+        contractVersion: release.contractVersion,
+        releaseDigest: release.releaseDigest,
+        memoryTierMiB: release.defaultMemoryTierMiB,
+        revision: 1,
+        volumeHealth: 'mounted',
+        volumes: [...release.volumes],
+        catalog: release.catalog,
+        employees: [
+          {
+            instanceId: 'employee-49',
+            enabled: true,
+            optedOut: false,
+            bindingRevision: 1,
+            revokedAt: null,
+          },
+        ],
+        canManage: false,
+      },
+    ],
   };
-  const firstRead = Promise.withResolvers<typeof response>();
   const read = vi.mocked(readIndustryPackCatalog);
-  read.mockReturnValueOnce(firstRead.promise).mockResolvedValueOnce(response);
-  const authority = new AbortController();
-  const cache = createGuideCatalogCache((target, signal, update, visibility) =>
-    watchGuideIndustry(
-      target,
-      signal,
-      (industry, industryStatus) => update({ industry, industryStatus }),
-      visibility,
-    ),
+  const stale = Promise.withResolvers<MeIndustryPacksResponse>();
+  const refreshed = Promise.withResolvers<MeIndustryPacksResponse>();
+  read
+    .mockResolvedValueOnce(response)
+    .mockReturnValueOnce(stale.promise)
+    .mockReturnValueOnce(refreshed.promise);
+  const versions = new Map(
+    Array.from({ length: 50 }, (_, index) => [`employee-${index}`, 'v1']),
   );
+  const target = {
+    ...scope,
+    employeeInstanceId: 'employee-49',
+    employeeVersionId: 'v1',
+  };
+  const allowed = () => cache.get('employee/v1', owner.signal, target).industry;
   try {
-    const releasePreload = cache.watch('industry', authority.signal, scope);
-    expect(read).toHaveBeenCalledOnce();
-    releasePreload?.();
-    firstRead.resolve(response);
-    await firstRead.promise;
-    expect(
-      cache.get('industry', authority.signal).industryStatus,
-    ).toBeUndefined();
-
-    const releaseGuide = cache.watch('industry', authority.signal, scope);
+    industry.setWorkspace({ scope, query, versions, rosterKey: 'first' });
     await vi.waitFor(() =>
-      expect(cache.get('industry', authority.signal).industryStatus).toBe(
-        'ready',
-      ),
+      expect(allowed().map(({ id }) => id)).toEqual([release.packId]),
     );
-    expect(read).toHaveBeenCalledTimes(2);
-    releaseGuide?.();
+    expect(
+      cache.get('another/v1', new AbortController().signal, {
+        ...target,
+        employeeInstanceId: 'employee-0',
+      }).industry,
+    ).toEqual([]);
+    expect(watchPlugins).not.toHaveBeenCalled();
+    expect(read).toHaveBeenCalledOnce();
+    const current = allowed();
+    const background = industry.refresh().catch(() => {});
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
+    expect(allowed()).toBe(current);
+    const changed = new Map(versions).set(target.employeeInstanceId, 'v2');
+    industry.setWorkspace({
+      scope,
+      query,
+      versions: changed,
+      rosterKey: 'second',
+    });
+    const nextAuthority = new AbortController();
+    const updated = () =>
+      cache.get('employee/v2', nextAuthority.signal, {
+        ...target,
+        employeeVersionId: 'v2',
+      }).industry;
+    expect(updated()).toEqual([]);
+    await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(3));
+    stale.resolve(response);
+    await background;
+    expect(updated()).toEqual([]);
+    refreshed.resolve({ ...response, packs: [] });
+    await vi.waitFor(() => expect(allowed()).toEqual([]));
+    expect(updated()).toEqual([]);
+    owner.abort();
+    expect(allowed()).toEqual([]);
+    expect(updated()).toEqual([]);
   } finally {
+    owner.abort();
+    industry.setWorkspace(undefined);
     cache.dispose();
   }
 });
