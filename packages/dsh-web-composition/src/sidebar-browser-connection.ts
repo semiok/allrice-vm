@@ -169,6 +169,7 @@ type PaintedRect = { left: number; top: number; width: number; height: number };
 
 const changesViewport = (event: SidebarBrowserInput) =>
   event.type === 'zoom' || event.type === 'refresh';
+const viewportRetryDelays = [100, 200, 400, 800, 1600];
 
 export function sidebarBrowserPoint(
   rect: PaintedRect | null,
@@ -222,13 +223,13 @@ export function connectSidebarBrowser(
   let ready = false;
   let seq = 0;
   let awaiting = 0;
-  let resizing = 0;
+  let resizing: { seq: number; size: SidebarBrowserViewportSize } | undefined;
   let changingViewport = 0;
   let viewportInputPending = false;
   let viewport: SidebarBrowserViewport | undefined;
   let desiredViewport: SidebarBrowserViewportSize | undefined;
   let viewportRetry: ReturnType<typeof setTimeout> | undefined;
-  let viewportBackoff = 100;
+  let viewportFailures = 0;
   let paintedRevision = 0;
   let composing = false;
   let latest: { data: Blob; revision: number } | undefined;
@@ -245,18 +246,14 @@ export function connectSidebarBrowser(
       !viewportInputPending &&
       !changingViewport,
     );
-  const needsResize = () =>
-    desiredViewport &&
-    (viewport?.width !== desiredViewport.width ||
-      viewport?.height !== desiredViewport.height);
 
   function retryViewport() {
-    if (viewportRetry || !needsResize()) return;
+    const delay = viewportRetryDelays[viewportFailures++];
+    if (delay === undefined) return;
     viewportRetry = setTimeout(() => {
       viewportRetry = undefined;
       transmit();
-    }, viewportBackoff);
-    viewportBackoff = Math.min(1600, viewportBackoff * 2);
+    }, delay);
   }
 
   function transmit() {
@@ -288,24 +285,31 @@ export function connectSidebarBrowser(
       controlInFlight = true;
       ws.send(JSON.stringify({ kind: 'control', control }));
       control = undefined;
-    } else if (!viewportRetry && !composing && needsResize()) {
-      resizing = ++seq;
-      events.painted(false);
-      ws.send(JSON.stringify({ kind: 'viewport', seq, size: desiredViewport }));
+    } else if (
+      desiredViewport &&
+      !viewportRetry &&
+      viewportFailures <= viewportRetryDelays.length &&
+      !composing &&
+      (viewport.width !== desiredViewport.width ||
+        viewport.height !== desiredViewport.height)
+    ) {
+      resizing = { seq: ++seq, size: desiredViewport };
+      // Keep the last frame on screen until a new revision is confirmed.
+      ws.send(JSON.stringify({ kind: 'viewport', ...resizing }));
     }
   }
 
   function reset() {
     ready = false;
     awaiting = 0;
-    resizing = 0;
+    resizing = undefined;
     changingViewport = 0;
     viewportInputPending = false;
     viewport = undefined;
     desiredViewport = undefined;
     clearTimeout(viewportRetry);
     viewportRetry = undefined;
-    viewportBackoff = 100;
+    viewportFailures = 0;
     paintedRevision = 0;
     composing = false;
     controlInFlight = false;
@@ -427,15 +431,16 @@ export function connectSidebarBrowser(
       } else if (
         message.kind === 'viewport' &&
         resizing &&
-        resizing === message.seq
+        resizing.seq === message.seq
       ) {
-        resizing = 0;
-        if (message.failed) retryViewport();
-        else {
+        const sameTarget = resizing.size === desiredViewport;
+        resizing = undefined;
+        if (message.failed) {
+          if (sameTarget) retryViewport();
+        } else {
+          viewportFailures = 0;
           applyViewport(sidebarBrowserViewport.parse(message.viewport));
-          viewportBackoff = 100;
         }
-        if (hasCurrentPaint()) events.painted(true);
         void paint();
         transmit();
       } else if (message.kind === 'ack' && awaiting === message.seq) {
@@ -498,7 +503,7 @@ export function connectSidebarBrowser(
       desiredViewport = next;
       clearTimeout(viewportRetry);
       viewportRetry = undefined;
-      viewportBackoff = 100;
+      viewportFailures = 0;
       transmit();
     },
     paintedRect: () => (hasCurrentPaint() ? paintedRect(canvas) : null),

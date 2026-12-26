@@ -69,6 +69,52 @@ describe('sidebar browser viewer lifetime', () => {
     await current.detach();
   });
 
+  it('retires the viewer when a failed click leaves composition active', async () => {
+    const abort = vi.fn();
+    const owner = createOwner(new AbortController().signal, abort);
+    owner.mode = 'human';
+    const click = { type: 'click', x: 0.5, y: 0.5 } as const;
+    const failure = 'BROWSER_LOGIN_INSPECTION_FAILED';
+    const initial = { width: 1280, height: 720 };
+    const portrait = { width: 390, height: 780 };
+    const driver = {
+      input: vi
+        .fn()
+        .mockRejectedValueOnce(Error(failure))
+        .mockResolvedValueOnce(undefined)
+        .mockRejectedValueOnce(Error(failure)),
+      clearInput: vi.fn(async () => {}),
+      startScreencast: vi.fn(async () => {}),
+      stopScreencast: vi.fn(async () => {}),
+      viewportSize: vi.fn(() => initial),
+      viewportZoom: vi.fn(async () => 1),
+      resizeViewport: vi.fn(async () => {
+        driver.viewportSize.mockReturnValue(portrait);
+      }),
+    };
+    owner.driver = driver as unknown as LiveBrowserDriver;
+    const first = viewer();
+    const connection = await owner.attach(1, first);
+    await expect(connection.input(click, 1)).rejects.toThrow(failure);
+    expect(first.stop).not.toHaveBeenCalled();
+    await connection.input({ type: 'composition', text: 'ni' }, 1);
+    await expect(connection.resize(portrait)).rejects.toThrow(
+      'BROWSER_VIEWPORT_BUSY',
+    );
+
+    await expect(connection.input(click, 1)).rejects.toThrow(failure);
+    expect(first.stop).toHaveBeenCalledOnce();
+    const replacement = await owner.attach(1, viewer());
+    expect(driver.clearInput).toHaveBeenCalledOnce();
+    await expect(replacement.resize(portrait)).resolves.toEqual({
+      ...portrait,
+      viewportRevision: 2,
+      zoom: 1,
+    });
+    expect(abort).not.toHaveBeenCalled();
+    await replacement.detach();
+  });
+
   it.each(['browser', 'caller'] as const)(
     'ends login waiting when the %s authority ends',
     async (ending) => {

@@ -296,7 +296,6 @@ it('retries a busy viewport after composition and coalesces a newer target while
     expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 4, size: portrait });
     renderer.resize(larger);
     json({ kind: 'viewport', seq: 4, failed: true });
-    await vi.advanceTimersByTimeAsync(100);
     expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 5, size: larger });
     json({
       kind: 'viewport',
@@ -315,6 +314,67 @@ it('retries a busy viewport after composition and coalesces a newer target while
     renderer.close();
     await vi.advanceTimersByTimeAsync(5000);
     expect(sent).toHaveLength(6);
+  } finally {
+    renderer.close();
+  }
+});
+
+it('caps retries for an unchanged target and keeps the last frame visible', async () => {
+  vi.useFakeTimers();
+  const { sent, socket, json } = stubSidebarSocket();
+  vi.stubGlobal(
+    'createImageBitmap',
+    vi.fn(async () => ({ width: 640, height: 360, close() {} })),
+  );
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({ drawImage() {} }),
+    getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 400 }),
+  } as unknown as HTMLCanvasElement;
+  const events = sidebarEvents();
+  const renderer = connectSidebarBrowser(selection, view, canvas, events);
+  const portrait = { width: 390, height: 780 };
+  try {
+    json({
+      kind: 'state',
+      view,
+      viewport: { width: 1280, height: 720, viewportRevision: 1 },
+    });
+    deliverFrame(socket, 1);
+    await vi.advanceTimersByTimeAsync(0);
+    const painted = renderer.paintedRect();
+    expect(painted).not.toBeNull();
+    events.painted.mockClear();
+
+    renderer.resize(portrait);
+    for (const [index, delay] of [100, 200, 400, 800, 1600].entries()) {
+      const seq = index + 1;
+      expect(sent.at(-1)).toEqual({ kind: 'viewport', seq, size: portrait });
+      json({ kind: 'viewport', seq, failed: true });
+      await vi.advanceTimersByTimeAsync(delay - 1);
+      expect(sent).toHaveLength(seq);
+      await vi.advanceTimersByTimeAsync(1);
+    }
+    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 6, size: portrait });
+    json({ kind: 'viewport', seq: 6, failed: true });
+    renderer.resize(portrait);
+    await vi.advanceTimersByTimeAsync(60_000);
+    expect(sent).toHaveLength(6);
+    expect(events.painted).not.toHaveBeenCalledWith(false);
+    expect(renderer.paintedRect()).toEqual(painted);
+
+    expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ kind: 'input', viewportRevision: 1 });
+    json({ kind: 'ack', seq: 7 });
+    expect(sent).toHaveLength(7);
+
+    const wider = { width: 520, height: 950 };
+    renderer.resize(wider);
+    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 8, size: wider });
+    json({ kind: 'viewport', seq: 8, failed: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 9, size: wider });
   } finally {
     renderer.close();
   }

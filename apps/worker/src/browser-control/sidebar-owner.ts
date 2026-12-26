@@ -361,7 +361,8 @@ export class SidebarBrowserOwner {
         (changesViewport ||
           event.type === 'composition' ||
           event.type === 'commit' ||
-          event.type === 'blur')
+          event.type === 'blur' ||
+          (event.type === 'click' && this.composing))
       )
         this.disconnect();
       throw error;
