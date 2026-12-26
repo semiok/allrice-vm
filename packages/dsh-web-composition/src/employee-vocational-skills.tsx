@@ -113,6 +113,10 @@ import {
   EmployeeVocationalPluginDialog,
   type VocationalPlugin,
 } from './employee-vocational-plugin-card';
+import {
+  teamTaskDirectoryEntry,
+  vocationalApplicationPluginCatalog,
+} from './employee-vocational-plugin-catalog';
 import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
 import {
   panelReadAccessLoss,
@@ -137,9 +141,9 @@ import type { VocationalIconInput } from './vocational-skill-icons/resolve-icon'
 
 const teamTaskIcon = {
   kind: 'plugin',
-  moduleId: teamTaskPlugin.id,
-  title: teamTaskPlugin.name,
-  description: teamTaskPlugin.description,
+  moduleId: teamTaskDirectoryEntry.id,
+  title: teamTaskDirectoryEntry.title,
+  description: teamTaskDirectoryEntry.description,
 } as const;
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
@@ -1860,7 +1864,14 @@ function VocationalView({
           setEmployees={industry.setEmployees}
         />
       );
-    if (section === 'plugins')
+    if (section === 'plugins') {
+      const entries = vocationalApplicationPluginCatalog.flatMap<
+        typeof teamTaskDirectoryEntry | VocationalPlugin
+      >((entry) => {
+        if (entry.kind === 'built-in') return [entry];
+        const plugin = plugins.find(({ id }) => id === entry.id);
+        return plugin ? [plugin] : [];
+      });
       return (
         <>
           {!catalog && loadFailed && catalogFeedback()}
@@ -1868,15 +1879,7 @@ function VocationalView({
           {groupedDirectory(
             'plugins',
             '应用插件筛选',
-            independentVocationalEntries(
-              [
-                ...(brandEnabled ? [brand] : []),
-                { kind: 'built-in' as const, id: teamTaskPlugin.id },
-                subagent,
-              ],
-              industryPackages,
-              'plugins',
-            ),
+            independentVocationalEntries(entries, industryPackages, 'plugins'),
             (plugin) => plugin.kind === 'built-in' || plugin.installed === true,
             ({ kind }) => (kind === 'panel' ? '工作台面板' : '对话能力'),
             (plugin) =>
@@ -1900,6 +1903,7 @@ function VocationalView({
           )}
         </>
       );
+    }
     if (!catalog) return catalogFeedback();
     if (section === 'skills')
       return (

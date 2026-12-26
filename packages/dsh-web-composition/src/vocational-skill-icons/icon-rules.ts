@@ -98,7 +98,7 @@ export const semanticRules = [
   ['图片修图 修图 裁切 image', ['image-edit', 'camera'], ['rose', 'teal']],
   ['税票 税务 报税 增值税 tax', ['tax-invoice'], ['amber']],
   ['发票 开票 收据 invoice', ['invoice'], ['amber']],
-  ['报销 费用 expense', ['expense', 'numeric-recompute'], ['green', 'teal']],
+  ['差旅报销 报销单 费用申请 expense', ['expense'], ['green']],
   [
     '现金流 汇兑 货币 外汇 cashflow currency',
     ['cash-flow', 'currency-exchange'],
@@ -142,6 +142,45 @@ export const semanticRules = [
   ['离心 离心机 centrifuge', ['centrifuge'], ['violet']],
   ['温度 温控 thermometer', ['thermometer'], ['coral']],
   ['试管 比色管 test_tube', ['test-tubes'], ['green']],
+  [
+    '衍射 diffraction gsas',
+    ['gsas2', 'mat-xrd-phase-rietveld'],
+    ['orange', 'teal'],
+  ],
+  [
+    '光谱 谱线 spectroscopy',
+    ['spectra', 'mat-raman-spectroscopy'],
+    ['teal', 'violet'],
+  ],
+  [
+    '二元相图 相平衡 calphad',
+    ['pycalphad', 'mat-pycalphad-phase-diagram'],
+    ['coral', 'orange'],
+  ],
+  [
+    '阻抗 等效电路 impedance eis',
+    ['impedance-py', 'mat-eis-impedance-fit'],
+    ['blue'],
+  ],
+  [
+    '晶格 原胞 晶体结构 crystal',
+    ['pymatgen', 'mat-pymatgen-analysis'],
+    ['violet', 'green'],
+  ],
+  [
+    '离线参考库 参考数据复核',
+    ['oqmd-alexandria', 'mat-offline-refdb-verify'],
+    ['blue', 'amber'],
+  ],
+  ['热力学 热力数据库 thermodynamics', ['materials-tdb'], ['coral']],
+  ['材料接口 晶体接口 materials_project', ['mp-proxy'], ['violet']],
+  ['群组 团队协作 协同分工', ['agent-team', 'org-chart'], ['blue', 'violet']],
+  ['任务分派 并行子任务 多代理', ['subagent', 'webhook'], ['violet', 'teal']],
+  [
+    '品牌资产 品牌刊物 素材管理',
+    ['allrice.brand-media', 'content-calendar'],
+    ['orange', 'rose'],
+  ],
   ['散点 相关性 scatter', ['scatter-plot'], ['teal']],
   ['直方 分布 histogram', ['histogram'], ['blue']],
   ['饼图 占比 pie_chart', ['pie-chart'], ['violet']],
@@ -162,12 +201,12 @@ export const semanticRules = [
     ['blue', 'teal', 'violet'],
   ],
   [
-    '公文 印章 行文',
-    ['official-document', 'compliance-stamp'],
-    ['coral', 'slate'],
+    '公文 印章 行文 审查',
+    ['official-document', 'evidence-ledger-research'],
+    ['coral', 'slate', 'plum'],
   ],
   [
-    '对账 财务 收支 财务核对',
+    '对账 发票 审计 财务 收支 报销 费用 财务核对',
     [
       'business-reconciliation',
       'numeric-recompute',
@@ -182,7 +221,7 @@ export const semanticRules = [
   ],
   [
     '日历 日程 计划 待办 排期 日报 周报 calendar',
-    ['weekly-review', 'calendar', 'product-requirements'],
+    ['weekly-review', 'product-requirements'],
     ['blue', 'violet', 'amber'],
   ],
   [

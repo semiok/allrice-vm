@@ -1,29 +1,28 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import {
-  brandMediaModule,
-  brandMediaRelease,
   INDUSTRY_PACK_RELEASES,
   OfficialSkillSourceSchema,
 } from '@allrice/contracts';
-import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
 import { mcpServiceCatalog } from '@allrice/contracts/mcp-services';
-import { teamTaskPlugin } from '@allrice/contracts/team-task-plugin';
 import { renderToStaticMarkup } from 'react-dom/server';
 import { describe, expect, it } from 'vitest';
+import { vocationalApplicationPluginCatalog } from '../src/employee-vocational-plugin-catalog';
 import { approvedGlyphs } from '../src/vocational-skill-icons/approved-glyphs';
 import { vocationalGlyphs } from '../src/vocational-skill-icons/glyphs';
+import { officialSkills } from '../src/vocational-skill-icons/icon-map';
 import {
-  mcp,
-  officialSkills,
-  packMembers,
-  packs,
-  plugins,
-} from '../src/vocational-skill-icons/icon-map';
+  categoryPools,
+  fallbackPool,
+  semanticRules,
+} from '../src/vocational-skill-icons/icon-rules';
 import { vocationalIconPalettes } from '../src/vocational-skill-icons/palettes';
 import {
   resolveVocationalIcon,
   type VocationalIconInput,
 } from '../src/vocational-skill-icons/resolve-icon';
+import { semanticGlyphs } from '../src/vocational-skill-icons/semantic-glyphs';
+import designV1 from './fixtures/vocational-icon-design-v1.json';
 
 function readJson(path: string) {
   return JSON.parse(
@@ -57,13 +56,75 @@ function expectAccessiblePalette(
   expect(contrast(dark.fg, dark.bg), name + ' dark').toBeGreaterThanOrEqual(7);
 }
 
+function sha256(value: unknown) {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex');
+}
+
+function canonicalGeometry(markup: string) {
+  const records: unknown[] = [];
+  for (const [, closing, tag, attributes] of markup.matchAll(
+    /<(\/?)([a-z]+)\b([^<>]*)>/gu,
+  )) {
+    if (closing) {
+      if (tag === 'g') records.push(['/g']);
+      continue;
+    }
+    const sorted = Array.from(
+      attributes!.matchAll(/([\w-]+)="([^"]*)"/gu),
+      ([, key, value]) => [
+        key,
+        value!
+          .replaceAll('var(--ar-vocational-icon-paper)', 'var(--white)')
+          .replaceAll('--ar-vocational-icon-', '--'),
+      ],
+    ).sort();
+    records.push([tag, sorted]);
+  }
+  return records;
+}
+
+function identity(entry: VocationalIconInput) {
+  switch (entry.kind) {
+    case 'skill':
+    case 'official-skill':
+      return `${entry.kind}:${entry.skillId}`;
+    case 'plugin':
+      return `plugin:${entry.moduleId}`;
+    case 'mcp':
+      return `mcp:${entry.appKey}`;
+    case 'pack':
+      return `pack:${entry.packId}`;
+    case 'member':
+      return `member:${entry.packId}/${entry.memberId}`;
+  }
+}
+
 describe('AllRice Icon Engine', () => {
   it('renders the full approved library and 150+ local vector shapes', () => {
-    expect(Object.keys(approvedGlyphs)).toHaveLength(86);
+    expect(Object.keys(approvedGlyphs).sort()).toEqual(
+      Object.keys(designV1.glyphSha256).sort(),
+    );
+    expect(Object.keys(vocationalGlyphs)).toHaveLength(
+      Object.keys(approvedGlyphs).length + Object.keys(semanticGlyphs).length,
+    );
+    for (const key of Object.keys(designV1.glyphSha256)) {
+      const artwork = vocationalGlyphs[key as keyof typeof approvedGlyphs];
+      expect(
+        sha256(canonicalGeometry(renderToStaticMarkup(artwork))),
+        key,
+      ).toBe(designV1.glyphSha256[key as keyof typeof designV1.glyphSha256]);
+    }
     const artwork = Object.values(vocationalGlyphs).map((glyph) =>
       renderToStaticMarkup(glyph),
     );
-    expect(new Set(artwork).size).toBeGreaterThanOrEqual(150);
+    expect(new Set(artwork).size).toBeGreaterThanOrEqual(151);
+    expect(
+      new Set([
+        ...semanticRules.flatMap(([, shapes]) => shapes),
+        ...Object.values(categoryPools).flatMap(([shapes]) => shapes),
+        ...fallbackPool[0],
+      ]).size,
+    ).toBeGreaterThanOrEqual(150);
     for (const markup of artwork) {
       expect(markup).toMatch(/<(?:path|rect|circle|ellipse|g)\b/);
       expect(markup).not.toMatch(
@@ -71,6 +132,19 @@ describe('AllRice Icon Engine', () => {
       );
     }
     expect(Object.keys(vocationalIconPalettes)).toHaveLength(12);
+    const themeTokens = Object.keys(vocationalIconPalettes)
+      .sort()
+      .map((key) => {
+        const palette =
+          vocationalIconPalettes[key as keyof typeof vocationalIconPalettes];
+        return [
+          key,
+          ...[palette.light, palette.dark].map(
+            ({ bg, fg, accent, ink, white }) => [bg, fg, accent, ink, white],
+          ),
+        ];
+      });
+    expect(sha256(themeTokens)).toBe(designV1.paletteSha256);
     for (const [palette, { light, dark }] of Object.entries(
       vocationalIconPalettes,
     )) {
@@ -103,17 +177,14 @@ describe('AllRice Icon Engine', () => {
           category,
         }),
       ),
-      ...[teamTaskPlugin, subagentPlugin].map(({ id, name, description }) => ({
-        kind: 'plugin' as const,
-        moduleId: id,
-        title: name,
-        description,
-      })),
-      {
-        kind: 'plugin',
-        moduleId: brandMediaRelease.moduleId,
-        title: brandMediaModule.displayName,
-      },
+      ...vocationalApplicationPluginCatalog.map(
+        ({ id, title, description }) => ({
+          kind: 'plugin' as const,
+          moduleId: id,
+          title,
+          description,
+        }),
+      ),
       ...mcpServiceCatalog.map(({ appKey, name, description, category }) => ({
         kind: 'mcp' as const,
         appKey,
@@ -148,13 +219,6 @@ describe('AllRice Icon Engine', () => {
         ).toEqual(
           catalog.skills.map(({ name, skillUuid }) => [name, skillUuid]).sort(),
         );
-        const members = memberGroups.flatMap(([type, list]) =>
-          list.map(({ id }) => `${type}:${id}`),
-        );
-        expect(members).toHaveLength(34);
-        expect(Object.keys(packMembers[packId] ?? {}).sort()).toEqual(
-          members.sort(),
-        );
       }
       for (const [type, list] of memberGroups) {
         for (const item of list) {
@@ -169,34 +233,53 @@ describe('AllRice Icon Engine', () => {
       }
     }
 
-    const approvedChoices = [
-      ...Object.values(officialSkills).map(([, choice]) => choice),
-      ...Object.values(plugins),
-      ...Object.values(mcp),
-      ...Object.values(packs),
-      ...Object.values(packMembers).flatMap((members) =>
-        Object.values(members),
-      ),
-    ];
-    expect(
-      new Set(approvedChoices.map(([glyph]) => glyph)).size,
-    ).toBeGreaterThanOrEqual(79);
-
-    const resolved = input.map((entry) => {
-      const icon = resolveVocationalIcon(entry);
-      expect(['explicit', 'brand', 'semantic'], entry.title).toContain(
-        icon.source,
-      );
-      expect(vocationalGlyphs[icon.glyph], entry.title).toBeDefined();
-      expectAccessiblePalette(entry.title, icon);
-      return icon.glyph;
-    });
-    for (const [glyph] of approvedChoices) {
-      expect(resolved).toContain(glyph);
+    const resolved = new Map(
+      input.map((entry) => {
+        const icon = resolveVocationalIcon(entry);
+        expect(['explicit', 'brand', 'semantic'], entry.title).toContain(
+          icon.source,
+        );
+        expect(vocationalGlyphs[icon.glyph], entry.title).toBeDefined();
+        expectAccessiblePalette(entry.title, icon);
+        return [identity(entry), icon] as const;
+      }),
+    );
+    expect(resolved.size).toBe(input.length);
+    expect(Object.keys(designV1.bindings)).toHaveLength(79);
+    for (const [id, [glyph, palette]] of Object.entries(designV1.bindings)) {
+      expect(resolved.get(id), id).toEqual({
+        glyph,
+        palette,
+        source: 'explicit',
+      });
     }
     for (const [name, [id]] of Object.entries(officialSkills)) {
       expect(catalog.find((item) => item.name === name)?.id).toBe(id);
     }
+  });
+
+  it.each([
+    ['公众号选题调研', 'wechat-research', 'green', 'semantic'],
+    ['浏览器截图', 'browser-research', 'teal', 'semantic'],
+    ['费用报销核对', 'numeric-recompute', 'green', 'semantic'],
+    ['论文引用核验', 'evidence-ledger-research', 'teal', 'semantic'],
+    ['周报整理', 'weekly-review', 'blue', 'semantic'],
+    ['星屿', '_branch', 'teal', 'hash'],
+  ])(
+    'preserves the approved assignment for %s',
+    (title, glyph, palette, source) => {
+      expect(resolveVocationalIcon({ kind: 'skill', title })).toEqual({
+        glyph,
+        palette,
+        source,
+      });
+    },
+  );
+
+  it.each(['审计', '审查'])('retains %s as a semantic keyword', (title) => {
+    expect(resolveVocationalIcon({ kind: 'skill', title }).source).toBe(
+      'semantic',
+    );
   });
 
   it('prefers stable official IDs and isolates MCP brands and pack members', () => {
@@ -299,13 +382,18 @@ describe('AllRice Icon Engine', () => {
   });
 
   it('keeps voc1 shape and color pinned to immutable Unicode IDs through refresh and edits', () => {
+    expect(sha256(fallbackPool)).toBe(designV1.fallbackSha256);
     const initial = {
       kind: 'skill' as const,
       skillId: '技能:星屿',
       title: '星屿',
     };
     const original = resolveVocationalIcon(initial);
-    expect(original.source).toBe('hash');
+    expect(original).toEqual({
+      glyph: '_pin',
+      palette: 'plum',
+      source: 'hash',
+    });
     expect(resolveVocationalIcon(JSON.parse(JSON.stringify(initial)))).toEqual(
       original,
     );
@@ -316,11 +404,13 @@ describe('AllRice Icon Engine', () => {
         description: '归拢旧事',
       }),
     ).toEqual(original);
-    expect(resolveVocationalIcon({ kind: 'skill', title: '星屿' })).toEqual({
-      glyph: '_branch',
-      palette: 'teal',
-      source: 'hash',
-    });
+    expect(
+      resolveVocationalIcon({
+        kind: 'skill',
+        title: '星屿',
+        skillId: '66eee741-1665-4602-a2ac-2abb8921181a',
+      }),
+    ).toEqual({ glyph: '_branch', palette: 'rose', source: 'hash' });
     expect(
       resolveVocationalIcon({
         kind: 'mcp',

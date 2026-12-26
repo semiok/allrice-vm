@@ -5,6 +5,10 @@
   --ar-vocational-icon-edge-opacity: 0;
 }
 
+.icon[data-pack] {
+  --ar-vocational-icon-edge-opacity: 0.2;
+}
+
 :global(:is(.dark, [data-theme='dark'], body[data-ds-dark-theme])) .icon {
   color-scheme: dark;
   --ar-vocational-icon-edge-opacity: 0.13;

@@ -1,13 +1,13 @@
 # AllRice Icon Engine
 
-职业技能页的通用技能、应用插件、MCP 服务、行业能力及包内资源共用同一个引擎。正式实现位于 [dsh-web-composition](../../packages/dsh-web-composition/src/vocational-skill-icons/) 。职业技能卡片通过 `CapabilityCard` 的媒体槽渲染，详情和管理弹窗使用同一条目身份。
+职业技能页的通用技能、应用插件、MCP 服务、行业能力及包内资源共用同一个引擎。职业技能卡片通过 `CapabilityCard` 的媒体槽渲染，详情和管理弹窗使用同一条目身份。[引擎源码](../../packages/dsh-web-composition/src/vocational-skill-icons/)
 
 设计基准是 2026-12-26 用户确认的 `AllRice-Skill-Icons.zip`，图标清单版本 1，归档 SHA-256 为 `5b4aaba2790203ee53e2e8ad1f73e4c40b10a308bdff9523a04246c641d0cc6c`。归档收录原始 `Icon-Spec.md`、`icon-map.json` 和 79 项的 158 个明暗定稿。仓内 [approved-glyphs.tsx](../../packages/dsh-web-composition/src/vocational-skill-icons/approved-glyphs.tsx) 保存其中的 86 个基础矢量。新增职场与行业造型维护在 [semantic-glyphs.tsx](../../packages/dsh-web-composition/src/vocational-skill-icons/semantic-glyphs.tsx)。
 
 ## 画板和主题
 
 - 在 24×24 画板上画图形，常见边距 1.5–2.5 单位。主线 1.8，端点和转角用圆形。新图形的细节线用 1.4–1.6，通过局部实色或半透明辅色区分前后层。兼顾 36px 下的轮廓辨识度。
-- 目录图标为 36px，行业包勋章与详情、安装和绑定弹窗为 40px。以 36 单位容器等比缩放。主图通常占 24 个单位，应用插件和 MCP 为 25.2，行业勋章约 26。容器圆角为边长的 28%，行业包为 30%。暗色容器增加 1px、13% 主色描边。
+- 目录图标为 36px，行业包勋章与详情、安装和绑定弹窗为 40px，行业包选择器内的同款标记为 24px。以 36 单位容器等比缩放。主图通常占 24 个单位，应用插件和 MCP 为 25.2，行业勋章约 26。容器圆角为边长的 28%，行业包为 30%。描边宽度为容器画板的 1 个单位，暗色使用 13% 主色，亮色行业勋章使用 20% 主色。
 - 初露色板各角色只在图标内使用。浅色主线与底色的相对亮度对比至少 4.5:1，暗色至少 7.0:1。装饰辅色和平台品牌色遵循确认稿的识别需要。明暗共用路径和色系，CSS 随工作台 `body[data-ds-dark-theme]`、`[data-theme="dark"]` 或 `.dark` 即时换色，包含挂到当前文档的 portal。
 
 ### 初露色板
@@ -56,4 +56,4 @@ Token 以 `skill.<palette>.<role>` 表示。每格依次为底色 `bg`、主线 
 
 绘制使用仓内 React SVG 元素。业务数据只提供身份和匹配文本。严禁从上传材料或外部 URL 加载 SVG，严禁渲染用户提供的 SVG 字符串或调用 `dangerouslySetInnerHTML`。品牌剪影沿用定稿的识别性图形，新增平台图形需要有可核对的来源。
 
-[引擎单测](../../packages/dsh-web-composition/tests/vocational-skill-icon-engine.test.ts) 读取官方目录、内置应用插件、MCP 目录和材料科研包的清单与发布契约。CI 校验官方条目走显式、品牌或语义配图，主线对比达标，以及哈希稳定性和中文样例。浏览器用例通过已安装的 DSH 工作台核对明暗实时更新、36/40px、无障碍名称及详情回焦。
+[引擎单测](../../packages/dsh-web-composition/tests/vocational-skill-icon-engine.test.ts) 读取官方目录、内置应用插件、MCP 目录和材料科研包的清单与发布契约。CI 校验官方条目走显式、品牌或语义配图，主线对比达标，以及哈希稳定性和中文样例。独立从定稿 ZIP 提取的 [测试基准](../../packages/dsh-web-composition/tests/fixtures/vocational-icon-design-v1.json) 固定当前批准的 79 个身份映射、矢量摘要、色板与哈希池。浏览器用例通过已安装的 DSH 工作台核对明暗实时更新、36/40px、无障碍名称及详情回焦。

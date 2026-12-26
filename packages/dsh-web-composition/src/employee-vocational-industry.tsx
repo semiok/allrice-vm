@@ -629,6 +629,16 @@ export function independentVocationalEntries<T extends { id: string }>(
   return items.filter(({ id }) => !bundled.has(id));
 }
 
+function packIcon(pack: VocationalIndustryPackage) {
+  return {
+    kind: 'pack' as const,
+    packId: pack.packId ?? pack.id,
+    title: pack.title,
+    description: pack.description,
+    category: '行业能力',
+  };
+}
+
 function memberIcon(packId: string, member: IndustryMember) {
   return {
     kind: 'member' as const,
@@ -785,10 +795,11 @@ export function EmployeeVocationalIndustry({
     <>
       <VocationalCategorySidebar
         label="行业能力包"
-        categories={packages.map(({ id, title, shortTitle, members }) => ({
-          id,
-          label: shortTitle ?? title,
-          count: members.length,
+        categories={packages.map((pack) => ({
+          id: pack.id,
+          label: pack.shortTitle ?? pack.title,
+          count: pack.members.length,
+          media: <VocationalSkillIcon input={packIcon(pack)} size={24} />,
         }))}
         active={active}
         onSelect={(next) => {
@@ -824,15 +835,7 @@ export function EmployeeVocationalIndustry({
               >
                 <div className={css.industrySummaryHeader}>
                   <div className={css.detailTitle}>
-                    <VocationalSkillIcon
-                      input={{
-                        kind: 'pack',
-                        packId: current.packId ?? current.id,
-                        title: current.title,
-                        description: current.description,
-                        category: '行业能力',
-                      }}
-                    />
+                    <VocationalSkillIcon input={packIcon(current)} />
                     <h2>{current.title}</h2>
                   </div>
                   {current.version && <Badge>v{current.version}</Badge>}

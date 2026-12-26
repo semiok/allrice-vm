@@ -1,6 +1,6 @@
 # 新增职业技能和目录能力
 
-官方通用技能登记在 [catalog.json](catalog.json) 或 [managed-catalog.json](managed-catalog.json)。新增应用插件、MCP 服务或行业包时，先在其各自的发布目录登记。卡片与详情由 [AllRice Icon Engine](../../docs/development/allrice-vocational-skill-icons.md) 选图。
+官方通用技能登记在 [catalog.json](catalog.json) 或 [managed-catalog.json](managed-catalog.json)。新增应用插件、MCP 服务或行业包时，先在其各自的发布目录登记。应用插件的工作台目录和单测共用 [插件注册表](../../packages/dsh-web-composition/src/employee-vocational-plugin-catalog.ts)。卡片与详情由 [AllRice Icon Engine](../../docs/development/allrice-vocational-skill-icons.md) 选图。
 
 1. 提供稳定 ID、标题、分类、简介和目录契约支持的标签。先运行引擎单测，确认新条目命中显式映射、登记品牌或具体语义词条，亮暗色对比达标。分类池和哈希兜底用于未登记的条目。
 2. 通过职业技能页预览对应卡片及详情。使用已安装 DSH 的浏览器夹具时，将新条目放进实际目录响应，检查 1440px 和 390px、亮暗主题、标题长度及打开详情后的同图形与同色系。

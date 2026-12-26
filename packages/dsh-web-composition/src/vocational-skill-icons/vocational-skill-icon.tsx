@@ -43,7 +43,7 @@ export function VocationalSkillIcon({
   size = input.kind === 'pack' ? 40 : 36,
 }: {
   input: VocationalIconInput;
-  size?: 36 | 40;
+  size?: 24 | 36 | 40;
 }) {
   const { glyph, palette } = resolveVocationalIcon(input);
   const artwork = vocationalGlyphs[glyph];
@@ -64,6 +64,7 @@ export function VocationalSkillIcon({
       data-slot="vocational-skill-icon"
       data-glyph={glyph}
       data-palette={palette}
+      data-pack={pack || undefined}
       data-example={example || undefined}
       width={size}
       height={size}
@@ -82,7 +83,6 @@ export function VocationalSkillIcon({
         rx={radius - 0.5}
         stroke={foreground}
         strokeOpacity="var(--ar-vocational-icon-edge-opacity)"
-        vectorEffect="non-scaling-stroke"
       />
       <g transform={transform} stroke={foreground} strokeWidth="1.8">
         {example ? (

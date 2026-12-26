@@ -8,6 +8,7 @@ import { Button, StatusNotice } from '@allrice/ui/workbench';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { subagentPluginClient } from './employee-subagent-plugin-http';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
+import { subagentDirectoryEntry } from './employee-vocational-plugin-catalog';
 import {
   panelReadDenied,
   panelReadRetryable,
@@ -383,10 +384,7 @@ export function useSubagentVocationalPlugin({
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const unconfirmedChange = pendingChanges.get(pendingKey);
   return {
-    id: plugin.id,
-    title: plugin.name,
-    description: plugin.description,
-    kind: 'conversation',
+    ...subagentDirectoryEntry,
     source: 'DSH 原生',
     version: subagentPackage.version,
     installed: view?.installed,

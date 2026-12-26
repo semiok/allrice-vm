@@ -4,7 +4,7 @@ import { join } from 'node:path';
 import {
   brandMediaModule,
   materialsSciencePackRelease,
-  OfficialSkillSourceSchema,
+  OfficialSkillViewSchema,
   type MeIndustryPacksResponse,
 } from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
@@ -22,6 +22,7 @@ import {
 } from '../src/vocational-skill-icons/palettes';
 import { createBrowserArtifacts } from './browser-artifacts';
 import { installVocationalMcpFixture } from './fixtures/vocational-mcp-browser';
+import designV1 from './fixtures/vocational-icon-design-v1.json';
 import { startInstalledProfile } from './installed-profile';
 import { routeManagedAccountEntry } from './managed-account-boot.fixture';
 
@@ -37,6 +38,33 @@ const customSkills = [
   { title: '招聘简历筛选', glyph: 'resume-screening' },
 ] as const;
 
+const officialSkillMetadata = OfficialSkillViewSchema.omit({
+  revision: true,
+  state: true,
+  enabledEmployeeIds: true,
+}).strip();
+
+function industryMembers() {
+  const { catalog } = materialsSciencePackRelease;
+  return [
+    ...catalog.software.map(
+      ({ id, name, version }) =>
+        [`software:${id}`, `${name} ${version}`] as const,
+    ),
+    ...catalog.datasets.map(({ id, name }) => [`dataset:${id}`, name] as const),
+    ...catalog.models.map(
+      ({ id, name, version }) => [`model:${id}`, `${name} ${version}`] as const,
+    ),
+    ...catalog.skills.map(({ id, title }) => [`skill:${id}`, title] as const),
+    ...catalog.qualityRules.map(
+      ({ id, name }) => [`rule:${id}`, name] as const,
+    ),
+    ...catalog.examples.map(
+      ({ id, title }) => [`example:${id}`, title] as const,
+    ),
+  ];
+}
+
 async function officialCatalog() {
   return (
     await Promise.all(
@@ -49,18 +77,16 @@ async function officialCatalog() {
           skills: unknown[];
         };
         return input.skills.map((entry) => {
-          const {
-            directory,
-            resources,
-            requiredToolRefs,
-            sourceChecksum,
-            contentChecksum,
-            ...skill
-          } = OfficialSkillSourceSchema.parse(entry);
+          const skill = officialSkillMetadata.parse(entry);
           return {
             ...skill,
             revision: 1,
-            state: skill.tier === 'builtin' ? 'builtin' : 'uninstalled',
+            state:
+              skill.tier === 'builtin'
+                ? 'builtin'
+                : skill.tier === 'preinstalled'
+                  ? 'installed'
+                  : 'uninstalled',
             enabledEmployeeIds: skill.tier === 'builtin' ? [employee.id] : [],
           };
         });
@@ -306,6 +332,7 @@ async function captureThemes(
   icon: Locator,
   output: string,
   name: string,
+  lightEdge = '0',
 ) {
   const palette = (await icon.getAttribute(
     'data-palette',
@@ -333,7 +360,7 @@ async function captureThemes(
           }),
       ).toEqual([
         rgb(vocationalIconPalettes[palette][theme].fg),
-        theme === 'dark' ? '0.13' : '0',
+        theme === 'dark' ? '0.13' : lightEdge,
       ]);
       expect(await icon.getAttribute('data-glyph')).toBe(identity);
       expect(
@@ -545,6 +572,11 @@ suite('AllRice Skill Icons on the installed DSH workbench', () => {
             .click();
 
           await tab('行业能力');
+          await expectIcon(
+            catalog.getByRole('tab', { name: /^材料科研/ }),
+            'allrice.materials-science',
+            24,
+          );
           const pack = catalog.getByRole('region', {
             name: materialsSciencePackRelease.displayName,
             exact: true,
@@ -554,23 +586,46 @@ suite('AllRice Skill Icons on the installed DSH workbench', () => {
             'allrice.materials-science',
             40,
           );
-          await expect
-            .poll(() => catalog.getByRole('article').count())
-            .toBe(34);
-          const members = await catalog
-            .getByRole('article')
-            .locator(iconSlot)
-            .evaluateAll((icons) =>
-              icons.map((icon) => ({
-                glyph: icon.getAttribute('data-glyph'),
-                example: icon.hasAttribute('data-example'),
-                width: icon.getBoundingClientRect().width,
-              })),
+          const expectedMembers = industryMembers();
+          const cards = catalog.getByRole('article');
+          await expect.poll(() => cards.count()).toBe(expectedMembers.length);
+          const members = await cards.evaluateAll(
+            (rows, selector) =>
+              rows.map((row) => {
+                const icon = row.querySelector(selector);
+                return {
+                  title: row.getAttribute('aria-label'),
+                  glyph: icon?.getAttribute('data-glyph'),
+                  palette: icon?.getAttribute('data-palette'),
+                  example: icon?.hasAttribute('data-example'),
+                  width: icon?.getBoundingClientRect().width,
+                  icons: row.querySelectorAll(selector).length,
+                };
+              }),
+            iconSlot,
+          );
+          expect(members.map(({ title }) => title).sort()).toEqual(
+            expectedMembers.map(([, title]) => title).sort(),
+          );
+          expect(
+            members.every(
+              ({ glyph, width, icons }) => glyph && width === 36 && icons === 1,
+            ),
+          ).toBe(true);
+          for (const [memberId, title] of expectedMembers) {
+            const identity = `member:${materialsSciencePackRelease.packId}/${memberId}`;
+            const approved =
+              designV1.bindings[identity as keyof typeof designV1.bindings];
+            const example = memberId.startsWith('example:');
+            expect(members, title).toContainEqual(
+              expect.objectContaining(
+                approved
+                  ? { title, glyph: approved[0], palette: approved[1], example }
+                  : { title, example },
+              ),
             );
-          expect(new Set(members.map(({ glyph }) => glyph)).size).toBe(34);
-          expect(members.filter(({ example }) => example)).toHaveLength(6);
-          expect(members.every(({ width }) => width === 36)).toBe(true);
-          await captureThemes(page, packIcon, output, 'industry');
+          }
+          await captureThemes(page, packIcon, output, 'industry', '0.2');
           const example = art(/^MAT01 · QE 硅原胞/);
           const exampleTitle = (await example.getAttribute('aria-label'))!;
           const exampleIcon = await expectIcon(example, 'example-mat01-qe', 36);
