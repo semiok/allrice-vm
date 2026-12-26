@@ -9,7 +9,7 @@ import {
 import { createThreadTrajectoryHttp } from './http.js';
 
 vi.mock('@allrice/database', async (load) => ({
-  ...(await load<typeof import('@allrice/database')>()),
+  ...(await load<Record<string, unknown>>()),
   authenticatePlatformSession: vi.fn(),
   closeDatabase: vi.fn(),
   closeDiagnosticsDatabase: vi.fn(),
