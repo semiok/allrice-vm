@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { nativePromptAccepted } from '../d-entry-first-prompt.ts';
 import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -93,6 +93,9 @@ type DraftAdmission = {
 };
 
 const jsonValue = z.json();
+const singleTextPrompt = z.tuple([
+  z.strictObject({ type: z.literal('text'), text: z.string() }),
+]);
 const ownerSkipKey = 'ownerSkipRequest';
 const reservedInputKeys = [
   ownerSkipKey,
@@ -1296,6 +1299,7 @@ export function createIntakeMethods(
       context: RequestContext,
       threadId: string,
       originalRequestId: string,
+      { includeTextDigest = false }: { includeTextDigest?: boolean } = {},
     ) {
       if (
         !context.sessionId ||
@@ -1314,16 +1318,19 @@ export function createIntakeMethods(
             native_accepted: boolean | null;
             native_prompt_not_accepted: boolean | null;
             purged_failure: boolean | null;
+            content?: unknown;
           }[]
         >`
           select ${authorizedQueueThread(tx, context, thread)} as thread_visible,
                  admitted.state, admitted.native_accepted, admitted.native_prompt_not_accepted,
                  admitted.purged_failure
+                 ${includeTextDigest ? tx`, admitted.content` : tx``}
           from (select 1) request
           left join lateral (
             select q.state, ${nativePromptAccepted(tx)} as native_accepted, q.native_prompt_not_accepted,
               case when ${unconfirmedDispatch(tx)}
                 then not ${currentQueueRoot(tx)} else false end as purged_failure
+                ${includeTextDigest ? tx`, q.input->'request'->'content' as content` : tx``}
             from allrice_d_entry_task_queue q
             where q.request_id=${requestId} and q.source='prompt'
               and q.thread_id=${thread} and q.login_session_id=${context.sessionId}
@@ -1335,6 +1342,12 @@ export function createIntakeMethods(
             where login.id=${context.sessionId} and login.user_id=${context.actor.id}
               and login.revoked_at is null and login.expires_at>clock_timestamp())`;
         if (!receipt?.thread_visible) return deny();
+        // Queue edits are serialized with dispatch and cannot change the
+        // prompt after native acceptance. Only certify an exact text block.
+        const content =
+          includeTextDigest && receipt.native_accepted
+            ? singleTextPrompt.safeParse(receipt.content)
+            : undefined;
         return receipt.state === null
           ? null
           : DEntryPromptReceiptSchema.parse({
@@ -1348,6 +1361,11 @@ export function createIntakeMethods(
                 !receipt.native_accepted && {
                   purgedFailure: true,
                 }),
+              ...(content?.success && {
+                textDigest: createHash('sha256')
+                  .update(content.data[0].text)
+                  .digest('hex'),
+              }),
             });
       });
     },

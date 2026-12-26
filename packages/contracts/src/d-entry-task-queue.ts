@@ -90,6 +90,7 @@ export const DEntryPromptReceiptSchema = z.strictObject({
   nativeAccepted: z.boolean(),
   nativeNotAccepted: z.literal(true).optional(),
   purgedFailure: z.literal(true).optional(),
+  textDigest: z.hex().length(64).optional(),
 });
 export const DEntryFirstPromptSchema = DEntryPromptReceiptSchema.extend({
   state: DEntryTaskQueueStateSchema.exclude(['succeeded', 'cancelled']),

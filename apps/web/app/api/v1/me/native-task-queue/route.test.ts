@@ -130,7 +130,8 @@ describe('current account queue HTTP adapter', () => {
     const receipt = { requestId, state: 'failed', nativeAccepted: true };
     ports.readPromptReceipt
       .mockResolvedValueOnce(receipt)
-      .mockResolvedValueOnce(null);
+      .mockResolvedValueOnce(null)
+      .mockResolvedValueOnce({ ...receipt, textDigest: 'a'.repeat(64) });
     const reply = await GET(request(query));
     expect(reply.headers.get('cache-control')).toBe('private, no-store');
     expect(await reply.json()).toEqual({ receipt });
@@ -138,8 +139,21 @@ describe('current account queue HTTP adapter', () => {
       context,
       threadId,
       requestId,
+      {},
     );
     expect(await (await GET(request(query))).json()).toEqual({ receipt: null });
+    const proof = await GET(request(query + '&includeTextDigest=1'));
+    expect(await proof.json()).toEqual({
+      receipt: { ...receipt, textDigest: 'a'.repeat(64) },
+    });
+    expect(ports.readPromptReceipt).toHaveBeenLastCalledWith(
+      context,
+      threadId,
+      requestId,
+      {
+        includeTextDigest: true,
+      },
+    );
     expect(ports.read).not.toHaveBeenCalled();
   });
 

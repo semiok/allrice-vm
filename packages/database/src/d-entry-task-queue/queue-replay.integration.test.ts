@@ -1,4 +1,4 @@
-import { randomBytes, randomUUID } from 'node:crypto';
+import { createHash, randomBytes, randomUUID } from 'node:crypto';
 import {
   DEntryTaskQueueStateSchema,
   dEntryEmployeeAgentPresetId,
@@ -442,6 +442,17 @@ suite('A4 replay of rows persisted before the queue split', () => {
         originalRequestId: requestId,
       })),
     );
+    const edited = '已编辑的首问';
+    const receiptOptions = { includeTextDigest: true };
+    expect(await live.editQueued(context, queued.id, edited)).toBe('edited');
+    expect(
+      await live.readPromptReceipt(
+        context,
+        binding.threadId,
+        requestId,
+        receiptOptions,
+      ),
+    ).toEqual({ requestId, state: 'queued', nativeAccepted: false });
     const accepted = await live.arm(
       host,
       (await live.reserve(host))!,
@@ -450,6 +461,22 @@ suite('A4 replay of rows persisted before the queue split', () => {
     if (!accepted) throw Error('fixture_second_prompt_dispatch');
     expect(accepted.id).toBe(queued.id);
     expect(await live.accepted(host, accepted, exact)).toBe(true);
+    expect(await live.editQueued(context, queued.id, '再次编辑')).toBe(
+      'already_started',
+    );
+    expect(
+      await live.readPromptReceipt(
+        context,
+        binding.threadId,
+        requestId,
+        receiptOptions,
+      ),
+    ).toEqual({
+      requestId,
+      state: 'running',
+      nativeAccepted: true,
+      textDigest: createHash('sha256').update(edited).digest('hex'),
+    });
     const [original] = await live.readActiveAttempts(host, undefined, {
       ticket: accepted,
     });

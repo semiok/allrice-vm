@@ -79,7 +79,13 @@ export async function readAccountPromptReceipt(
   },
   requestId: string,
   signal: AbortSignal,
-  retireUnrecorded = false,
+  {
+    retireUnrecorded = false,
+    includeTextDigest = false,
+  }: {
+    retireUnrecorded?: boolean;
+    includeTextDigest?: boolean;
+  } = {},
 ): Promise<{
   withdrawn: boolean;
   loginRequired?: true;
@@ -91,6 +97,7 @@ export async function readAccountPromptReceipt(
       new URLSearchParams({
         threadId,
         requestId,
+        ...(includeTextDigest && { includeTextDigest: '1' }),
         ...(retireUnrecorded && { action: 'retire-unrecorded' }),
       }),
     {
@@ -242,7 +249,7 @@ export function createAccountFirstPromptTracker(
       { ...root.target, loginSessionId },
       requestId,
       signal,
-      retireUnrecorded,
+      { retireUnrecorded },
     ).then((result) => {
       if (result.loginRequired && !signal.aborted) tracker.retireLogin();
       return result;

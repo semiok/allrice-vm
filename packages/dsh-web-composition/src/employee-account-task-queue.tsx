@@ -123,7 +123,7 @@ type BrowserReceiptScope = Parameters<typeof readAccountPromptReceipt>[0];
 const independentSends = new WeakMap<AbortSignal, IndependentSend>();
 const browserSubmissions = new WeakMap<SessionFace, IndependentSend>();
 
-function isUnconfirmedBrowserSend(result: unknown, requestId: string) {
+function isRejectedBrowserSend(result: unknown) {
   if (!result || typeof result !== 'object' || !('error' in result))
     return false;
   const error = result.error;
@@ -132,19 +132,14 @@ function isUnconfirmedBrowserSend(result: unknown, requestId: string) {
     typeof error === 'object' &&
     'code' in error &&
     error.code === 'gateway/unavailable' &&
-    'details' in error &&
-    error.details &&
-    typeof error.details === 'object' &&
-    'requestId' in error.details &&
-    error.details.requestId === requestId,
+    'message' in error &&
+    (error.message === 'ENTRY_PROMPT_NOT_ACCEPTED' ||
+      error.message === 'ENTRY_INITIAL_PROMPT_UNRESOLVED'),
   );
 }
 
-function pendingBrowserReceipt(
-  key: string | undefined,
-): IndependentSend | undefined {
+function pendingBrowserReceipt(key: string): IndependentSend | undefined {
   try {
-    if (!key) return;
     const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? 'null');
     if (
       !value ||
@@ -167,11 +162,10 @@ function pendingBrowserReceipt(
 }
 
 function rememberBrowserReceipt(
-  key: string | undefined,
+  key: string,
   fingerprint: string,
   requestId: string,
 ) {
-  if (!key) return;
   try {
     sessionStorage.setItem(key, JSON.stringify({ fingerprint, requestId }));
   } catch {
@@ -179,17 +173,58 @@ function rememberBrowserReceipt(
   }
 }
 
-function clearBrowserReceipt(
-  key: string | undefined,
-  requestId: string | undefined,
-) {
-  if (!key || !requestId) return;
+function clearBrowserReceipt(key: string, requestId: string | undefined) {
+  if (!requestId) return;
   try {
     if (pendingBrowserReceipt(key)?.requestId === requestId)
       sessionStorage.removeItem(key);
   } catch {
     // Do not change submit outcomes because storage is unavailable.
   }
+}
+
+async function checkBrowserRequest(
+  scope: BrowserReceiptScope,
+  requestId: string,
+  originalFingerprint: string,
+  submittedFingerprint: string,
+  authority: AbortSignal,
+  retireIfAbsent: boolean,
+) {
+  const signal = AbortSignal.any([authority, AbortSignal.timeout(5000)]);
+  const current = await (async () => {
+    const result = await readAccountPromptReceipt(scope, requestId, signal, {
+      includeTextDigest: true,
+    });
+    // A new explicit submit may retire an absent ID. The existing queue
+    // transaction prevents a delayed POST from admitting that ID afterwards.
+    return retireIfAbsent && result.empty
+      ? readAccountPromptReceipt(scope, requestId, signal, {
+          retireUnrecorded: true,
+          includeTextDigest: true,
+        })
+      : result;
+  })().catch(() => undefined);
+  authority.throwIfAborted();
+  const receipt = current?.receipt;
+  if (receipt?.state === 'cancelled' || receipt?.nativeNotAccepted)
+    return {
+      kind: 'error' as const,
+      text: '原打开请求已结束，可以重新提交网址。',
+    };
+  if (!receipt?.nativeAccepted || !receipt.textDigest)
+    return { kind: 'pending' as const, requestId };
+  if (receipt.textDigest !== originalFingerprint)
+    return {
+      kind: 'error' as const,
+      text: '队列受理的消息已更改，请确认当前网址后重新提交。',
+    };
+  if (originalFingerprint !== submittedFingerprint)
+    return {
+      kind: 'error' as const,
+      text: '原网址的打开请求已受理，请确认当前网址后重新提交。',
+    };
+  return { kind: 'success' as const };
 }
 
 /** A request confirmed outside the Composer still uses the native Host
@@ -199,8 +234,7 @@ export async function submitEmployeeSessionRequest(
   session: SessionFace,
   text: string,
   authority: AbortSignal,
-  eventSource?: SessionEventSource,
-  scope?: BrowserReceiptScope,
+  scope: BrowserReceiptScope,
 ) {
   const fingerprint = Array.from(
     new Uint8Array(
@@ -209,61 +243,34 @@ export async function submitEmployeeSessionRequest(
     (byte) => byte.toString(16).padStart(2, '0'),
   ).join('');
   authority.throwIfAborted();
-  const key =
-    scope &&
-    JSON.stringify([
-      'allrice-browser-request',
-      scope.organizationId,
-      scope.workspaceId,
-      scope.personId,
-      scope.loginSessionId,
-      scope.threadId,
-    ]);
+  const key = JSON.stringify([
+    'allrice-browser-request',
+    scope.organizationId,
+    scope.workspaceId,
+    scope.personId,
+    scope.loginSessionId,
+    scope.threadId,
+  ]);
   const existing =
     browserSubmissions.get(session) ?? pendingBrowserReceipt(key);
   if (existing) {
     if (!existing.unconfirmed || !existing.requestId)
       return { kind: 'error' as const, text: '正在提交打开请求，请稍候。' };
     const { requestId } = existing;
-    const confirmation = readNativeFirstPrompt(eventSource, requestId);
-    let rejected = confirmation === 'stopped';
-    let accepted = Boolean(
-      confirmation && confirmation !== 'paged-out' && !rejected,
+    const outcome = await checkBrowserRequest(
+      scope,
+      requestId,
+      existing.fingerprint,
+      fingerprint,
+      authority,
+      true,
     );
-    if (scope && !rejected && !accepted) {
-      const checking = AbortSignal.any([authority, AbortSignal.timeout(5000)]);
-      const current = await (async () => {
-        const receipt = await readAccountPromptReceipt(
-          scope,
-          requestId,
-          checking,
-        );
-        // This is a new explicit submit from the URL dialog. If the original
-        // ID has no record, retire that ID atomically before allowing another.
-        return receipt.empty
-          ? readAccountPromptReceipt(scope, requestId, checking, true)
-          : receipt;
-      })().catch(() => undefined);
-      authority.throwIfAborted();
-      const receipt = current?.receipt;
-      rejected = receipt?.state === 'cancelled' || receipt?.state === 'failed';
-      accepted = Boolean(receipt?.nativeAccepted && !rejected);
+    if (outcome.kind !== 'pending') {
+      if (browserSubmissions.get(session)?.requestId === requestId)
+        browserSubmissions.delete(session);
+      clearBrowserReceipt(key, requestId);
     }
-    if (!accepted && !rejected) return { kind: 'pending' as const, requestId };
-    if (browserSubmissions.get(session)?.requestId === requestId)
-      browserSubmissions.delete(session);
-    clearBrowserReceipt(key, requestId);
-    if (rejected)
-      return {
-        kind: 'error' as const,
-        text: '原打开请求已结束，可以重新提交网址。',
-      };
-    if (existing.fingerprint !== fingerprint)
-      return {
-        kind: 'error' as const,
-        text: '原网址的打开请求已受理，请确认当前网址后重新提交。',
-      };
-    return { kind: 'success' as const };
+    return outcome;
   }
   const sender = conversation as typeof conversation &
     Pick<ConversationController, 'sendSession'>;
@@ -277,10 +284,23 @@ export async function submitEmployeeSessionRequest(
   browserSubmissions.set(session, submission);
   try {
     const result = await sender.sendSession(session, text, [], 'queue', signal);
-    if (result.kind === 'success') submission.unconfirmed = false;
-    return submission.unconfirmed && submission.requestId
-      ? { kind: 'pending' as const, requestId: submission.requestId }
-      : result;
+    const { requestId } = submission;
+    if (result.kind === 'error')
+      return submission.unconfirmed && requestId
+        ? { kind: 'pending' as const, requestId }
+        : result;
+    if (!requestId)
+      return { kind: 'error' as const, text: '暂时无法核对打开请求。' };
+    const outcome = await checkBrowserRequest(
+      scope,
+      requestId,
+      fingerprint,
+      fingerprint,
+      authority,
+      false,
+    );
+    submission.unconfirmed = outcome.kind === 'pending';
+    return outcome;
   } catch (error) {
     if (submission.unconfirmed && submission.requestId)
       return { kind: 'pending' as const, requestId: submission.requestId };
@@ -730,26 +750,19 @@ export function bindCancelledQueuedPromptConvergence(
               promptStarted = true;
               if (independent && requestId) {
                 independent.requestId = requestId;
+                // A cancelled HTTP wait can leave a committed queue ticket.
+                independent.unconfirmed = true;
                 independent.remember?.(requestId);
               }
               try {
                 const result: unknown = await target.prompt(...promptArgs);
-                if (
-                  independent &&
-                  requestId &&
-                  isUnconfirmedBrowserSend(result, requestId)
-                ) {
-                  independent.requestId = requestId;
-                  independent.unconfirmed = true;
-                }
+                if (independent && isRejectedBrowserSend(result))
+                  independent.unconfirmed = false;
                 return result;
               } catch (error) {
                 if (error instanceof CancelledQueuedPromptError) {
+                  if (independent) independent.unconfirmed = false;
                   submissionHandle?.abandon();
-                } else if (independent && requestId) {
-                  // The call may already have reached the Host even when the view closed.
-                  independent.requestId = requestId;
-                  independent.unconfirmed = true;
                 }
                 throw error;
               } finally {

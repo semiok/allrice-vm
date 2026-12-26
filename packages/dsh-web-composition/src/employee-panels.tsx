@@ -230,11 +230,16 @@ function SidebarBrowserPane({
   const requestOpen = async (url: string) => {
     assertEmployeePanelSession(ctx, sessionId);
     assertEmployeePanelsCurrent(binding, sessionId, snapshot, authority);
-    const sessionBinding = ctx.sessions.binding(sessionId);
-    const session = sessionBinding?.session;
+    const session = ctx.sessions.binding(sessionId)?.session;
+    const {
+      loginSessionId,
+      files: { viewerId },
+    } = snapshot;
     if (
       browser.status.snapshot().availability !== 'available' ||
-      session?.getSnapshot().openState !== 'open'
+      session?.getSnapshot().openState !== 'open' ||
+      !loginSessionId ||
+      !viewerId
     )
       return { kind: 'error' as const, text: '当前会话暂时无法发送打开请求。' };
     return submitEmployeeSessionRequest(
@@ -242,14 +247,7 @@ function SidebarBrowserPane({
       session,
       `请在云端浏览器中打开 ${url}，保持页面打开，交由我操作。`,
       authority,
-      sessionBinding?.eventSource,
-      snapshot.loginSessionId && snapshot.files.viewerId
-        ? {
-            ...browser.selection,
-            loginSessionId: snapshot.loginSessionId,
-            personId: snapshot.files.viewerId,
-          }
-        : undefined,
+      { ...browser.selection, loginSessionId, personId: viewerId },
     );
   };
   return (

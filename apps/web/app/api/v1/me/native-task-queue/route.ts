@@ -95,6 +95,10 @@ async function handle(
       signal: request.signal,
     };
     const params = new URL(request.url).searchParams;
+    const receiptOptions =
+      params.get('includeTextDigest') === '1'
+        ? { includeTextDigest: true }
+        : {};
     if (action === 'retire-unrecorded') {
       const thread = UuidSchema.safeParse(params.get('threadId'));
       const prompt = DEntryPromptRequestIdSchema.safeParse(
@@ -108,7 +112,13 @@ async function handle(
         retryOptions,
       );
       const receipt = await retryPgConcurrency(
-        () => queue.readPromptReceipt(context, thread.data, prompt.data),
+        () =>
+          queue.readPromptReceipt(
+            context,
+            thread.data,
+            prompt.data,
+            receiptOptions,
+          ),
         retryOptions,
       );
       return Response.json({ receipt }, { headers });
@@ -185,7 +195,8 @@ async function handle(
     const threadId = thread.data;
     if (requestId && threadId) {
       const receipt = await retryPgConcurrency(
-        () => queue.readPromptReceipt(context, threadId, requestId),
+        () =>
+          queue.readPromptReceipt(context, threadId, requestId, receiptOptions),
         retryOptions,
       );
       return Response.json({ receipt }, { headers });

@@ -3988,7 +3988,7 @@ export function createAccountWorkbenchBrowser(
                   identity,
                   requestId,
                   checking,
-                  !abandon,
+                  { retireUnrecorded: !abandon },
                 );
                 if (settled.withdrawn) throw Error('首条消息仍在核对。');
                 if (await apply(settled, checking)) return;
