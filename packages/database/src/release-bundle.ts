@@ -1,3 +1,8 @@
+import {
+  AccountGuestRuntimeSchema,
+  HARDWARE_VIRTUALIZATION,
+  SINGLE_COMPANY_NAMESPACES,
+} from '@allrice/contracts/account-guest-runtime';
 import { isDeepStrictEqual } from 'node:util';
 import {
   createHash,
@@ -131,6 +136,7 @@ const capability = z.enum([
 export const InstallationConfigurationSchema = z.strictObject({
   version: z.literal(2),
   installationId: z.uuid(),
+  accountGuestRuntime: AccountGuestRuntimeSchema.optional(),
   profile: z.enum(['cloud', 'onprem']),
   hostPlatform: host,
   portal,
@@ -142,6 +148,14 @@ export const InstallationConfigurationSchema = z.strictObject({
     .max(50)
     .transform((emails) => [...new Set(emails)]),
 });
+function assertInstallationRuntime(installation: InstallationConfiguration) {
+  if (
+    installation.accountGuestRuntime === SINGLE_COMPANY_NAMESPACES &&
+    installation.hostPlatform !== 'linux-arm64'
+  )
+    invalid('ACCOUNT_GUEST_RUNTIME');
+}
+
 const installationSeal = InstallationConfigurationSchema.extend({
   environment: z.literal('prod'),
   releaseManifestDigest: digest,
@@ -627,6 +641,7 @@ function assertHostConfiguration(
   raw: Record<string, unknown>,
   bundle: VerifiedRelease,
 ) {
+  assertInstallationRuntime(installation);
   const hostConfig = z
     .object({
       disk: z.object({
@@ -638,6 +653,9 @@ function assertHostConfiguration(
         binary: z.string(),
         libkrunfw: z.string(),
         agentd: z.string(),
+        namespaceAgentd: z
+          .strictObject({ binary: z.string(), checksum: digest })
+          .optional(),
         artifactChecksums: z.object({
           binary: digest,
           libkrunfw: digest,
@@ -687,7 +705,20 @@ function assertHostConfiguration(
     )
       invalid('NATIVE_CONFIGURATION');
   }
-  const { publicImageCache, accountLaunch } = hostConfig.native;
+  const { publicImageCache, accountLaunch, namespaceAgentd } =
+    hostConfig.native;
+  if (installation.accountGuestRuntime === SINGLE_COMPANY_NAMESPACES) {
+    const path = 'native/bin/allrice-namespace-agentd';
+    const binary = bundle.files.get(path);
+    if (
+      !namespaceAgentd ||
+      binary?.kind !== 'file' ||
+      !binary.executable ||
+      namespaceAgentd.binary !== join(bundle.root, path) ||
+      namespaceAgentd.checksum !== binary.checksum
+    )
+      invalid('NAMESPACE_AGENTD_CONFIGURATION');
+  } else if (namespaceAgentd) invalid('NAMESPACE_AGENTD_CONFIGURATION');
   const probe =
     'guest/volumes/.mount-probe/' + accountLaunch.probeSha256 + '/volume.ext4';
   const work = 'guest/volumes/empty-work.ext4';
@@ -777,6 +808,8 @@ export async function readInstalledRelease(
     installation.releaseManifestDigest !== bundle.manifestDigest ||
     installation.hostPlatform !== bundle.manifest.target ||
     installation.profile !== deploymentProfile(env) ||
+    (installation.accountGuestRuntime ?? HARDWARE_VIRTUALIZATION) !==
+      (env.ALLRICE_ACCOUNT_GUEST_RUNTIME ?? HARDWARE_VIRTUALIZATION) ||
     env.ALLRICE_MANAGED_BROWSER_DISABLE_CHROMIUM_SANDBOX === '1' ||
     JSON.stringify(installation.portal) !==
       JSON.stringify(productionPortalConfiguration(env)) ||
@@ -1073,6 +1106,7 @@ const backupReceipt = z.strictObject({
   kind: z.literal('allrice-backup'),
   operationId: z.uuid(),
   installationId: z.uuid(),
+  accountGuestRuntime: AccountGuestRuntimeSchema.optional(),
   releaseDigest: digest,
   host: host,
   workerUid: z.number().int().positive(),
@@ -1213,6 +1247,8 @@ export async function authorizeBackupRestore(
   recoveryKey?: string,
 ) {
   const { receipt, digest } = await readBackupReceipt(directory, sourceKey);
+  if (receipt.accountGuestRuntime === SINGLE_COMPANY_NAMESPACES)
+    throw Error('OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE');
   if (receipt.sourceRetired) {
     if (grant) invalid('RESTORE_AUTHORITY_CONFLICT');
     return {

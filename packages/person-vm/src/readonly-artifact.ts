@@ -291,6 +291,21 @@ export function assertLaunchImagePlatform(
 const GUEST_MOUNT_PROBE_DIRECTORY = '/opt/allrice/readonly-volume-probe';
 const WORK_DISK_TARGET = '/work';
 export const ACCOUNT_WORK_DISK_NAME = 'work-4.1.ext4';
+export const readNamespaceGuestMounts = String.raw`
+const fs = require('node:fs');
+const mounts = fs.readFileSync('/proc/self/mountinfo', 'utf8');
+const visible = process.argv.slice(1).map(target => {
+  const fd = fs.openSync(target, fs.constants.O_DIRECTORY | fs.constants.O_NOFOLLOW);
+  try {
+    const info = fs.readFileSync('/proc/self/fdinfo/' + fd, 'utf8');
+    const id = /^mnt_id:\s*([0-9]+)$/m.exec(info)?.[1];
+    if (!id) throw Error('mount identity missing');
+    return id + ' ' + target;
+  } finally { fs.closeSync(fd); }
+});
+process.stdout.write(mounts + '---allrice-block-devices---\n---allrice-visible-mounts---\n' + visible.join('\n'));
+`;
+
 export const READONLY_GUEST_MOUNT_PROBE =
   GUEST_MOUNT_PROBE_DIRECTORY + '/mount-proof';
 
@@ -2287,6 +2302,7 @@ export function guestHasA2PrivateMount(report: string) {
 export function assertReadonlyGuestMounts(
   report: string,
   expected: readonly ExpectedMount[],
+  namespace = false,
 ) {
   const [mountinfo, blockReport, extra] = report.split(
     BLOCK_DEVICE_SECTION + '\n',
@@ -2359,8 +2375,11 @@ export function assertReadonlyGuestMounts(
     (withWork &&
       (!root ||
         visible.get('/') !== root.mountId ||
-        devices.get(root.device)?.source !== root.source ||
-        root.fsType !== 'ext4'))
+        (namespace
+          ? !/^\/dev\/loop[0-9]+$/.test(root.source)
+          : devices.get(root.device)?.source !== root.source) ||
+        root.fsType !== 'ext4' ||
+        (namespace && root.root !== '/')))
   )
     invalid();
   if (privateMount) {
@@ -2398,7 +2417,9 @@ export function assertReadonlyGuestMounts(
       if (mount.guest !== '/.msb' || mount.source !== 'msb_runtime') invalid();
     } else if (
       mount.guest !== '/' &&
-      (devices.has(mount.device) || mount.source.startsWith('/dev/vd'))
+      (devices.has(mount.device) ||
+        mount.source.startsWith('/dev/vd') ||
+        (namespace && /^\/dev\/loop[0-9]+$/.test(mount.source)))
     )
       invalid();
   }
@@ -2419,7 +2440,7 @@ export function assertReadonlyGuestMounts(
       !mount ||
       mount.guest !== guest ||
       visible.get(guest) !== mount.mountId ||
-      mount.root !== '/' ||
+      ((!namespace || type === 'DiskImage') && mount.root !== '/') ||
       mount.options.includes(deniedAccess) ||
       (executable &&
         (mount.options.includes('noexec') ||
@@ -2429,7 +2450,12 @@ export function assertReadonlyGuestMounts(
       invalid();
     const tag = guestMountTag(guest);
     if (type === 'Bind') {
-      if (mount.fsType !== 'virtiofs' || mount.source !== tag) invalid();
+      if (
+        namespace
+          ? !options.readonly
+          : mount.fsType !== 'virtiofs' || mount.source !== tag
+      )
+        invalid();
       continue;
     }
     const device = devices.get(mount.device);
@@ -2437,11 +2463,13 @@ export function assertReadonlyGuestMounts(
       mount.fsType !== 'ext4' ||
       !mount.fsOptions.includes(access) ||
       mount.fsOptions.includes(deniedAccess) ||
-      device?.readonly !== options.readonly ||
-      device.serial !== tag ||
+      (namespace
+        ? !/^\/dev\/loop[0-9]+$/.test(mount.source)
+        : device?.readonly !== options.readonly ||
+          device.serial !== tag ||
+          (mount.source !== device.source &&
+            mount.source !== '/dev/disk/by-id/virtio-' + tag)) ||
       used.has(mount.device) ||
-      (mount.source !== device.source &&
-        mount.source !== '/dev/disk/by-id/virtio-' + tag) ||
       mounts.some(
         (entry) => entry.guest === '/' && entry.device === mount.device,
       )

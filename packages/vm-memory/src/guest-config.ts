@@ -88,6 +88,7 @@ export async function createVmMemoryGuestPlan(input: {
   platformPhysicalBytes?: number;
   /** Actual approval/config release reference, not permission granted by a string. */
   policyRef: string;
+  namespaceMemory?: true;
   /** Explicit cooperative receipt setup. The real command owner supplies a
    * fresh execution nonce per dispatch; the plan never creates one. */
   commandReceipt?: Readonly<{
@@ -170,6 +171,7 @@ export async function createVmMemoryGuestPlan(input: {
     procRoot,
     policy,
     policyRef: input.policyRef,
+    ...(input.namespaceMemory && { namespaceMemory: true }),
     ...(controls ? { protectedCommandMemory: true } : {}),
     ...(receipt ? { receiptDirectory: receipt.receiptDirectory } : {}),
   };

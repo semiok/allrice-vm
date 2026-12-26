@@ -608,6 +608,7 @@ export function createAccountHostLifecycle(
               seal: {
                 runtimeDigest: guest.seal.runtimeDigest,
                 bwrapSha256: guest.seal.bwrapSha256,
+                ...(guest.seal.namespace && { namespace: true as const }),
               },
               secret,
               ...(configuration.nativeGoalEnabled && { goalEnabled: true }),

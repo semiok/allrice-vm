@@ -2,10 +2,15 @@ import { randomUUID } from 'node:crypto';
 import { beforeAll, afterAll, describe, it, expect, vi } from 'vitest';
 import * as client from './core/client.ts';
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
+import { createEmployeeAdministrationFixture } from './employee-administration.fixture.ts';
+import { changeOrganizationAiAssignments } from './organization-employee-assignments.ts';
+import { changeAdminTenantEmployee } from './tenant-employees.ts';
 import {
+  authenticatePlatformSession,
   authenticateSession,
   createSession,
   ensureBootstrapPortalPrincipal,
+  getPlatformPortalAccount,
   login,
   readAccountDisabledLogin,
   revokeSession,
@@ -36,6 +41,14 @@ import {
 } from './mcp-services/organization-apps.ts';
 import { EmployeeAccessBusyError } from './employees/employee-access-cancellation.ts';
 import { encryptionKey, unseal } from './mcp-credentials.ts';
+import {
+  listAdminTenantMembers,
+  updateAdminTenantMember,
+} from './tenant-administration.ts';
+import {
+  enableSingleCompanyDatabase,
+  verifySingleCompanyDatabase,
+} from './single-company.ts';
 
 const integration =
   process.env.ALLRICE_RUN_DB_INTEGRATION === '1'
@@ -751,4 +764,356 @@ integration('MET-161 company and employee account administration', () => {
       resetOrganizationPassword(admin, b.organizationId, e.userId, {}),
     ).rejects.toMatchObject({ code: 'not_found' });
   });
+});
+
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>((complete) => {
+    resolve = complete;
+  });
+  return { promise, resolve };
+}
+
+integration('single-company installation', () => {
+  let fixture: Awaited<ReturnType<typeof createRuntimeFixtureDatabase>>;
+  beforeAll(async () => {
+    fixture = await createRuntimeFixtureDatabase({ ownSchemaOnly: true });
+    vi.spyOn(client, 'getDatabase').mockReturnValue(fixture.db);
+  }, 120_000);
+  afterAll(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await fixture?.close();
+  });
+
+  it('locks the one company at the database and keeps the real admin, default workspace and employee entry usable', async () => {
+    const db = fixture.db;
+    const check = () =>
+      verifySingleCompanyDatabase(AbortSignal.timeout(5_000), db);
+    await expect(check()).rejects.toThrow(
+      'OPS_SINGLE_COMPANY_DATABASE_LOCK_MISSING',
+    );
+    await db`insert into allrice_organizations (slug, name)
+      values ('legacy-one','One'), ('legacy-two','Two')`;
+    await expect(check()).rejects.toThrow(
+      'OPS_SINGLE_COMPANY_MULTIPLE_ORGANIZATIONS',
+    );
+    await expect(enableSingleCompanyDatabase(db)).rejects.toThrow(
+      'OPS_SINGLE_COMPANY_MULTIPLE_ORGANIZATIONS',
+    );
+    await db`delete from allrice_organizations where slug in ('legacy-one','legacy-two')`;
+    await enableSingleCompanyDatabase(db);
+    await check();
+
+    // Both writers enter; PostgreSQL must hold the second on the first
+    // uncommitted row, even with a repeatable-read transaction snapshot.
+    const firstInserted = deferred<number>();
+    const release = deferred<void>();
+    const secondEntered = deferred<number>();
+    const first = db.begin(async (tx) => {
+      const pid = (await tx<{ pid: number }[]>`select pg_backend_pid() pid`)[0]!
+        .pid;
+      await tx`insert into allrice_organizations (slug, name) values ('first','First')`;
+      firstInserted.resolve(pid);
+      await release.promise;
+    });
+    const second = db.begin('isolation level repeatable read', async (tx) => {
+      const pid = (await tx<{ pid: number }[]>`select pg_backend_pid() pid`)[0]!
+        .pid;
+      secondEntered.resolve(pid);
+      await firstInserted.promise;
+      await tx`insert into allrice_organizations (slug, name) values ('second','Second')`;
+    });
+    const settlements = Promise.allSettled([first, second]);
+    try {
+      const [winner, contender] = await Promise.all([
+        firstInserted.promise,
+        secondEntered.promise,
+      ]);
+      await vi.waitFor(async () => {
+        const [row] = await db<{ waiting: boolean }[]>`
+          select ${winner}::int = any(pg_blocking_pids(${contender})) waiting
+        `;
+        expect(row?.waiting).toBe(true);
+      });
+    } finally {
+      release.resolve();
+      await settlements;
+    }
+    expect(await settlements).toEqual([
+      { status: 'fulfilled', value: undefined },
+      {
+        status: 'rejected',
+        reason: expect.objectContaining({
+          code: '23505',
+          constraint_name: 'allrice_single_company_limit',
+        }),
+      },
+    ]);
+    await db`delete from allrice_organizations where slug='first'`;
+
+    vi.stubEnv('ALLRICE_ACCOUNT_GUEST_RUNTIME', 'single-company-namespaces');
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', 'single-admin@example.test');
+    const bootstrap = {
+      organizationSlug: 'demo-company',
+      organizationName: '演示公司',
+      workspaceSlug: 'default',
+      workspaceName: '默认工作区',
+      managedCompany: true as const,
+      email: 'single-admin@example.test',
+      displayName: 'Administrator',
+      role: 'member' as const,
+      login: { username: 'single-admin', password: 'single-admin-password' },
+    };
+    const company = await ensureBootstrapPortalPrincipal(bootstrap, db);
+    expect(await ensureBootstrapPortalPrincipal(bootstrap, db)).toMatchObject({
+      organizationId: company.organizationId,
+      workspaceId: company.workspaceId,
+      created: false,
+    });
+    const authenticated = await login(
+      bootstrap.login,
+      bootstrap.email,
+      'platform_admin',
+    );
+    const admin = await authenticatePlatformSession(
+      authenticated.session.token,
+    );
+    expect(admin?.organizationId).toBe(company.organizationId);
+    expect(
+      (await listManagedOrganizations(admin!)).organizations,
+    ).toMatchObject([
+      { id: company.organizationId, defaultWorkspaceId: company.workspaceId },
+    ]);
+    await expect(
+      createManagedOrganization(admin!, {
+        name: '第二家公司',
+        businessContext: '',
+      }),
+    ).rejects.toMatchObject({ code: 'single_company_limit' });
+    await expect(
+      ensureBootstrapPortalPrincipal(
+        { ...bootstrap, organizationSlug: 'another' },
+        db,
+      ),
+    ).rejects.toMatchObject({ code: 'single_company_limit' });
+    await db`drop index allrice_single_company_limit`;
+    try {
+      await expect(check()).rejects.toThrow(
+        'OPS_SINGLE_COMPANY_DATABASE_LOCK_MISSING',
+      );
+      await expect(
+        createManagedOrganization(admin!, {
+          name: '第二家公司',
+          businessContext: '',
+        }),
+      ).rejects.toMatchObject({ code: 'single_company_limit' });
+    } finally {
+      await enableSingleCompanyDatabase(db);
+    }
+
+    const result = await importOrganizationPeople(
+      admin!,
+      company.organizationId,
+      {
+        people: [{ username: 'demo-employee', displayName: '演示员工' }],
+      },
+    );
+    expect(result.created).toHaveLength(1);
+    const employee = await createEmployeeAdministrationFixture(db, {
+      previewScope: {
+        organizationId: company.organizationId,
+        workspaceId: company.workspaceId,
+        ownerId: company.user.id,
+      },
+    });
+    await employee.preview();
+    expect((await employee.publish()).valid).toBe(true);
+    const [deployment] = await db<
+      { employee_id: string; revision_id: string; version: string }[]
+    >`
+      select tenant_employee_id employee_id, revision_id, md5(to_jsonb(d)::text) version
+      from allrice_platform_employee_tenant_assignments d
+      where d.workspace_id=${company.workspaceId} and d.employee_id=${employee.employeeId}
+    `;
+    expect(deployment).toBeDefined();
+    const affected = result.created[0]!.userId;
+    // This member has not yet received a personal assignment row.
+    await db`delete from allrice_employee_assignments
+      where workspace_id=${company.workspaceId} and employee_id=${deployment!.employee_id} and user_id=${affected}`;
+    const deploymentChoice = {
+      workspaceId: company.workspaceId,
+      employeeId: employee.employeeId,
+      revisionId: deployment!.revision_id,
+      expectedVersion: deployment!.version,
+    };
+    const exclusionChoice = {
+      ...deploymentChoice,
+      action: 'exclude',
+      target: { type: 'selected', userIds: [affected] },
+    };
+    const countWaiters = async (blocker: number) => {
+      const [row] = await db<{ count: number }[]>`
+        with recursive waiting as (
+          select pid from pg_stat_activity where ${blocker} = any(pg_blocking_pids(pid))
+          union
+          select a.pid from pg_stat_activity a join waiting w on w.pid=any(pg_blocking_pids(a.pid))
+        ) select count(*)::int count from waiting`;
+      return row?.count;
+    };
+    const proofSession = await createSession(company.user.id);
+    const proofAdmin = (await authenticatePlatformSession(proofSession.token))!;
+    const releaseDeployment = deferred<void>();
+    const deploymentLocked = deferred<void>();
+    let deploymentBlocker = 0;
+    const deploymentLock = db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${company.organizationId}:${company.workspaceId}`},0))`;
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() pid`;
+      deploymentBlocker = row!.pid;
+      deploymentLocked.resolve();
+      await releaseDeployment.promise;
+    });
+    await Promise.race([deploymentLocked.promise, deploymentLock]);
+    const pendingWrites = Promise.allSettled([
+      changeOrganizationAiAssignments(
+        proofAdmin,
+        company.organizationId,
+        exclusionChoice,
+      ),
+      changeAdminTenantEmployee(proofAdmin, company.organizationId, {
+        ...deploymentChoice,
+        action: 'withdraw',
+      }),
+    ]);
+    try {
+      await expect
+        .poll(() => countWaiters(deploymentBlocker), { timeout: 5_000 })
+        .toBe(2);
+      await expect(revokeSession(proofSession.token)).resolves.toBe(
+        proofAdmin.sessionId,
+      );
+    } finally {
+      releaseDeployment.resolve();
+      await deploymentLock;
+      await pendingWrites;
+    }
+    expect(await pendingWrites).toEqual(
+      Array.from({ length: 2 }, () => ({
+        status: 'rejected',
+        reason: expect.objectContaining({ code: 'authorization_denied' }),
+      })),
+    );
+    expect(
+      await db`select request_id from allrice_audit_events where request_id=${proofAdmin.requestId}`,
+    ).toEqual([]);
+    const { members } = await listAdminTenantMembers(
+      admin!,
+      company.organizationId,
+      null,
+      undefined,
+      db,
+    );
+    const targetMember = members.find((member) => member.userId === affected)!;
+    const barrier = deferred<void>();
+    const holding = deferred<void>();
+    let blocker = 0;
+    await db`create function hold_fixture_exclusion() returns trigger language plpgsql as $$
+      begin
+        perform pg_advisory_xact_lock(hashtextextended(tg_table_schema || '/ops-pr4-exclusion-proof', 0));
+        return new;
+      end
+    $$`;
+    await db`create trigger hold_fixture_exclusion before insert on allrice_employee_assignments
+      for each row when (new.selection_mode = 'exclude') execute function hold_fixture_exclusion()`;
+    const lock = db.begin(async (tx) => {
+      await tx`select pg_advisory_xact_lock(hashtextextended(current_schema() || '/ops-pr4-exclusion-proof', 0))`;
+      const [row] = await tx<{ pid: number }[]>`select pg_backend_pid() pid`;
+      blocker = row!.pid;
+      holding.resolve();
+      await barrier.promise;
+    });
+    const blocked = () => countWaiters(blocker);
+    await Promise.race([holding.promise, lock]);
+    const exclusion = changeOrganizationAiAssignments(
+      admin!,
+      company.organizationId,
+      exclusionChoice,
+    );
+    void exclusion.catch(() => {});
+    let membershipChange:
+      ReturnType<typeof updateAdminTenantMember> | undefined;
+    try {
+      await expect.poll(blocked, { interval: 10, timeout: 5_000 }).toBe(1);
+      membershipChange = updateAdminTenantMember(
+        admin!,
+        company.organizationId,
+        targetMember.id,
+        {
+          workspaceId: targetMember.workspaceId,
+          expectedVersion: targetMember.version,
+          active: false,
+        },
+        db,
+      );
+      void membershipChange.catch(() => {});
+      await expect.poll(blocked, { interval: 10, timeout: 400 }).toBe(2);
+    } finally {
+      barrier.resolve();
+      await lock;
+      await Promise.allSettled([exclusion, membershipChange]);
+      await db`drop trigger hold_fixture_exclusion on allrice_employee_assignments`;
+      await db`drop function hold_fixture_exclusion()`;
+    }
+    await expect(exclusion).resolves.toMatchObject({
+      targetCount: 1,
+      changedCount: 1,
+    });
+    await expect(membershipChange).resolves.toMatchObject({
+      changed: true,
+      member: { active: false },
+    });
+    const membership = members.find(
+      (member) => member.userId === company.user.id,
+    )!;
+    await expect(
+      updateAdminTenantMember(
+        admin!,
+        company.organizationId,
+        membership.id,
+        {
+          workspaceId: null,
+          expectedVersion: membership.version,
+          active: false,
+        },
+        db,
+      ),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    // Retained data can contain an inactive tenant membership. It neither
+    // grants a tenant role nor withdraws the sealed platform authority.
+    await db`update allrice_memberships set active=false where id=${membership.id}`;
+    await expect(
+      authenticatePlatformSession(authenticated.session.token),
+    ).resolves.toMatchObject({
+      organizationId: company.organizationId,
+    });
+    await expect(
+      listAdminTenantMembers(
+        admin!,
+        company.organizationId,
+        null,
+        undefined,
+        db,
+      ),
+    ).resolves.toMatchObject({
+      members: expect.arrayContaining([
+        { ...membership, active: false, version: expect.any(String) },
+      ]),
+    });
+    const portal = await getPlatformPortalAccount({ email: bootstrap.email });
+    expect(portal).toMatchObject({ organization_id: company.organizationId });
+    await check();
+    expect(await db`select id from allrice_organizations`).toEqual([
+      { id: company.organizationId },
+    ]);
+  }, 30_000);
 });

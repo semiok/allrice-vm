@@ -31,16 +31,23 @@ export class ProductionPersonVmArtifactsUnavailable extends Error {
 export async function verifyProductionPersonVmExecutables(
   native: Pick<
     ProductionHostConfiguration['native'],
-    'binary' | 'libkrunfw' | 'agentd' | 'artifactChecksums'
+    'binary' | 'libkrunfw' | 'agentd' | 'artifactChecksums' | 'namespaceAgentd'
   >,
   signal: AbortSignal,
 ) {
   signal.throwIfAborted();
-  for (const name of ['binary', 'libkrunfw', 'agentd'] as const) {
+  const artifacts = (['binary', 'libkrunfw', 'agentd'] as const).map(
+    (name) => ({
+      binary: native[name],
+      checksum: native.artifactChecksums[name],
+    }),
+  );
+  if (native.namespaceAgentd) artifacts.push(native.namespaceAgentd);
+  for (const { binary, checksum: expected } of artifacts) {
     signal.throwIfAborted();
     try {
       const file = await open(
-        native[name],
+        binary,
         constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK,
       );
       let checksum: string;
@@ -66,7 +73,7 @@ export async function verifyProductionPersonVmExecutables(
         await file.close();
       }
       signal.throwIfAborted();
-      if (checksum !== native.artifactChecksums[name])
+      if (checksum !== expected)
         throw new ProductionPersonVmArtifactsUnavailable();
     } catch {
       signal.throwIfAborted();

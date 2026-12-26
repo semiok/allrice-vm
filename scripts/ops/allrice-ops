@@ -6,6 +6,7 @@ from dataclasses import asdict
 import hashlib
 import json
 import os
+import re
 from pathlib import Path
 import stat
 import sys
@@ -18,7 +19,7 @@ from ops_backup import (
     authorize_restore, backup, components, database_admin_environment, database_keys, pg_environment,
     publish_retired_backup, read_restore_target, restore_copy, restore_target, verify_restored_copy,
 )
-from ops_host import Host, OpsError, SERVICE_ROLES, require
+from ops_host import Host, OpsError, SERVICE_ROLES, SINGLE_COMPANY_NAMESPACES, require
 from ops_state import Installation, atomic_json, durable_state, load, operator_file, sealed_path, sync_directory
 
 
@@ -42,7 +43,10 @@ def create_database(install, env):
 
 
 def prepare_database(install, release, env):
-    for executable in ('migrate.js', 'platform-content/sync-cli.js', 'verify.js'):
+    release_process(install, release, env, 'packages/database/dist/migrate.js')
+    if release['installation'].get('accountGuestRuntime') == SINGLE_COMPANY_NAMESPACES:
+        db_command(install, release, env, 'single-company-enable')
+    for executable in ('platform-content/sync-cli.js', 'verify.js'):
         release_process(install, release, env, 'packages/database/dist/' + executable)
 
 
@@ -50,9 +54,22 @@ def assert_same_storage(install, active, active_env, candidate, candidate_env):
     require(candidate['installation']['installationId'] == active['installation']['installationId']
             and candidate['manifest']['target'] == active['manifest']['target'],
             'OPS_INSTALLATION_TARGET_CHANGED')
+    default_runtime = 'hardware-virtualization'
+    require(candidate['installation'].get('accountGuestRuntime', default_runtime)
+            == active['installation'].get('accountGuestRuntime', default_runtime),
+            'OPS_ACCOUNT_GUEST_RUNTIME_CHANGED')
     require(components(install, active_env, active) ==
             components(install, candidate_env, candidate),
             'OPS_PERSISTENT_STORAGE_TARGET_CHANGED')
+    if active['installation'].get('accountGuestRuntime') == SINGLE_COMPANY_NAMESPACES:
+        # Existing accounts retain the signed guest layout. A DSH re-sign
+        # targets a hardware catalog and must never be applied to these disks.
+        require(active['manifest']['dshNativeArtifactId'] == candidate['manifest']['dshNativeArtifactId'],
+                'OPS_ACCOUNT_NAMESPACE_DSH_RELEASE_CHANGE_UNSUPPORTED')
+        fields = ('artifactRoot', 'industryRoot', 'controlsHost', 'dshDirectory',
+                  'runtimeDisk', 'artifactProof')
+        require(all(active['layout'][field] == candidate['layout'][field] for field in fields),
+                'OPS_ACCOUNT_NAMESPACE_GUEST_ASSET_CHANGE_UNSUPPORTED')
     previous_db = pg_environment(active_env['DATABASE_URL'])
     next_db = pg_environment(candidate_env['DATABASE_URL'])
     fields = ('PGHOST', 'PGPORT', 'PGDATABASE', 'PGUSER')
@@ -67,7 +84,13 @@ def confirm_open(host, release, env, owners):
     require((proof, identity['bootId']) == owners['web'], 'OPS_SUCCESSOR_OWNER_CHANGED')
 
 
+def check_single_company(install, host, release, env):
+    if release.get('installation', {}).get('accountGuestRuntime') == SINGLE_COMPANY_NAMESPACES:
+        host.check_single_company_database(install.release_dir(release['manifestDigest']), env)
+
+
 def verify_and_open(install, host, release, env, expected_wake, owners, *, release_window=False):
+    check_single_company(install, host, release, env)
     has_wake = bool(expected_wake and expected_wake['count'])
     deadline = float('inf')
     if expected_wake is not None:
@@ -144,6 +167,7 @@ def maintenance_token(install):
 
 def physical_drain(install, host, release, env, result):
     try:
+        check_single_company(install, host, release, env)
         token = maintenance_token(install)
         worker, worker_identity = host.health('worker', env, release)
         web, web_identity = host.health('web', env, release)
@@ -176,6 +200,7 @@ def physical_drain(install, host, release, env, result):
             require(host.health('worker', env, release)[0] == worker and
                     host.health('web', env, release)[0] == web,
                     'OPS_PREVIOUS_OWNER_CHANGED_DURING_DRAIN')
+            check_single_company(install, host, release, env)
             install.gate('open', release)
             finish(install, result, 'drain-declined')
         raise
@@ -199,6 +224,7 @@ def recover_rollback(install, host, pending, active, requested):
                                      'before-migration', 'starting-candidate'),
             'OPS_UNFINISHED_OPERATION')
     release, env = install.verify_installed(prior)
+    check_single_company(install, host, release, env)
     gate = load(operator_file(install.admission))
     worker = host.proof('worker')
     starting = pending['phase'] == 'starting-candidate'
@@ -281,7 +307,10 @@ def doctor(install):
     if not active:
         report['release']['state'] = 'UNINSTALLED'
         try:
-            report['restoreTarget'] = restore_target(install, install.site['installation']['installationId'])
+            installation = install.site['installation']
+            require(installation.get('accountGuestRuntime') != SINGLE_COMPANY_NAMESPACES,
+                    'OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE')
+            report['restoreTarget'] = restore_target(install, installation['installationId'])
         except (OpsError, OSError, KeyError, ValueError):
             report['restoreTarget'] = None
         print(json.dumps(report, sort_keys=True))
@@ -303,12 +332,16 @@ def doctor(install):
         except (OSError, ValueError, KeyError):
             pass
         try:
-            manifest = install.release_dir(active['current']) / 'release.json'
+            bundle = install.release_dir(active['current'])
+            if release['installation'].get('accountGuestRuntime') == SINGLE_COMPANY_NAMESPACES:
+                host.preflight(bundle, release, env)
+            manifest = bundle / 'release.json'
             report['database'] = {'state': 'VERIFIED',
                                   **db_command(install, release, env, 'compatible', manifest),
                                   'wake': db_command(install, release, env, 'wake')}
-        except (OpsError, OSError):
-            pass
+        except (OpsError, OSError) as error:
+            if isinstance(error, OpsError) and re.search(r'OPS_(SINGLE_COMPANY|ACCOUNT_NAMESPACE)_', str(error)):
+                report['database']['error'] = str(error)
         for role in SERVICE_ROLES:
             try:
                 process, identity = host.health(role, env, release)
@@ -365,6 +398,8 @@ def run_restore(install, host, options, active):
 
     def check_restore(release, environment):
         nonlocal authority, result
+        require(release['installation'].get('accountGuestRuntime') != SINGLE_COMPANY_NAMESPACES,
+                'OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE')
         authority = authorize_restore(install, options.source, options.disaster_authorization, release)
         bundle = install.release_dir(release['manifestDigest'])
         protocol = install.run([bundle / 'native/node/bin/node',
@@ -480,6 +515,7 @@ def resume_open_release(install, host, pending, active, options):
         release, env = install.verify_installed(digest)
     require(gate['sourceSha'] == release['manifest']['sourceSha'],
             'OPS_RELEASE_RETRY_INPUT_CHANGED')
+    check_single_company(install, host, release, env)
     sync_directory(install.admission.parent)
     owners = start_service_owners(host, release, env, resume=True)
     confirm_open(host, release, env, owners)
@@ -530,7 +566,7 @@ def run(options):
         current, current_env = install.verify_installed(active['current'])
     def preflight(release, environment):
         bundle = install.release_dir(release['manifestDigest'])
-        host.preflight(bundle, release, environment)
+        host.preflight(bundle, release, environment, database_exists=options.action != 'init')
         if options.action in ('deploy', 'rollback'):
             assert_same_storage(install, current, current_env, release, environment)
             db_command(install, release, environment, 'compatible', bundle / 'release.json')
@@ -551,6 +587,9 @@ def run(options):
 
     target_installation = None
     if options.action == 'backup':
+        if options.retire_source:
+            require(candidate['installation'].get('accountGuestRuntime') != SINGLE_COMPANY_NAMESPACES,
+                    'OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE')
         target_installation = read_restore_target(options.restore_target)
         require(options.retire_source == (target_installation is not None),
                 'OPS_RETIRE_REQUIRES_RESTORE_TARGET')

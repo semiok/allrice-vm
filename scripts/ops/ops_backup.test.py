@@ -75,6 +75,31 @@ class RestoreTest(unittest.TestCase):
         with self.assertRaisesRegex(OpsError, 'OPS_RESTORE_UNACCOUNTED_FILE'):
             copy_component(self.install, None, destination, journal, operation, 'disks')
 
+    def test_namespace_mode_rejects_disaster_recovery_before_touching_data(self):
+        install, host = Mock(), Mock()
+        install.retired = self.root / 'retired.json'
+        install.transaction_path = self.root / 'transaction.json'
+        install.active.return_value = {'current': 'namespace-release'}
+        release = {'installation': {'accountGuestRuntime': ops.SINGLE_COMPANY_NAMESPACES}}
+        install.verify_installed.return_value = (release, {})
+        error = 'OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE'
+        with patch.object(ops, 'Installation', return_value=install), \
+             patch.object(ops, 'Host', return_value=host), \
+             patch.object(ops, 'physical_drain') as drain:
+            with self.assertRaisesRegex(OpsError, error):
+                ops.run(SimpleNamespace(root=self.root, action='backup', retire_source=True))
+            drain.assert_not_called()
+
+        def stage(_bundle, _config, *, check, expected_digest):
+            check(release, {})
+
+        install.stage.side_effect = stage
+        with patch.object(ops, 'authorize_restore') as authorize:
+            with self.assertRaisesRegex(OpsError, error):
+                ops.run_restore(install, host, SimpleNamespace(bundle=None, host_config=None), None)
+            authorize.assert_not_called()
+        self.assertFalse(install.transaction_path.exists())
+
     def test_gate_rechecks_the_worker_after_database_handoff_verification(self):
         install, host = Mock(), Mock()
         release, env, wake = {'manifestDigest': 'current'}, {}, {'count': 1}

@@ -424,10 +424,13 @@ async function prepareAccountWorkspace(
 /** Provision only under the person VM's exact work volume and root-owned
  * directories. Called by the trusted Guest bootstrap, outside the DSH tool
  * context. The volume and these paths are reserved for the 4.1 layout. */
-export function provisionLinuxEmployeeHostLayout(signal: AbortSignal) {
+export function provisionLinuxEmployeeHostLayout(
+  signal: AbortSignal,
+  namespace = false,
+) {
   signal.throwIfAborted();
   const { mounts, work } = requireGuest();
-  linuxEmployeeRuntimeMounts(mounts);
+  linuxEmployeeRuntimeMounts(mounts, namespace);
   const {
     employees,
     shared,
@@ -493,9 +496,10 @@ export function provisionLinuxEmployeeHostLayout(signal: AbortSignal) {
 export async function provisionLinuxEmployeeLayout(
   layout: LinuxEmployeeLayout,
   signal = new AbortController().signal,
+  namespace = false,
 ) {
   const cwd = employeeGuestDirectory(layout.employeeId);
-  provisionLinuxEmployeeHostLayout(signal);
+  provisionLinuxEmployeeHostLayout(signal, namespace);
   checkEmployeeUid(layout);
   await prepareAccountWorkspace(cwd, layout, signal);
 }
@@ -517,6 +521,12 @@ const INDUSTRY_VOLUME_ROOT_ENTRIES: readonly (readonly [
 ]);
 const SEALED_VIRTIO_DISK_SOURCE =
   /^\/dev\/(?:vd[a-z]+|disk\/by-id\/virtio-[A-Za-z0-9_-]+)$/;
+const SEALED_LOOP_DISK_SOURCE = /^\/dev\/loop[0-9]+$/;
+export type LinuxEmployeeRuntimeSeal = Readonly<{
+  runtimeDigest: string;
+  bwrapSha256: string;
+  namespace?: true;
+}>;
 
 /** Verify and project sealed read-only industry volumes (`/opt/science/<id>` and
  * `/opt/refdata/<id>`) into bwrap `--ro-bind` arguments. Fail closed on any
@@ -526,6 +536,7 @@ export function linuxEmployeeIndustryVolumeMounts(
   verifyDirectory: (directory: string) => void = (directory) => {
     requireDirectory(directory, 0, 0o7022);
   },
+  namespace = false,
 ) {
   const checkedParents = new Set<string>();
   const seenTargets = new Set<string>();
@@ -580,7 +591,9 @@ export function linuxEmployeeIndustryVolumeMounts(
         !mount.nodev ||
         !flagsValid ||
         mount.format !== 'ext4' ||
-        !SEALED_VIRTIO_DISK_SOURCE.test(mount.source) ||
+        !(namespace ? SEALED_LOOP_DISK_SOURCE : SEALED_VIRTIO_DISK_SOURCE).test(
+          mount.source,
+        ) ||
         reservedDevices.has(mount.device) ||
         seenDevices.has(mount.device)
       )
@@ -598,7 +611,10 @@ export function linuxEmployeeIndustryVolumeMounts(
 
 /** Allow only audited system runtime paths from the Guest image. Refuse
  * recursive binds of unexpected nested mounts, including bind mount aliases. */
-export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
+export function linuxEmployeeRuntimeMounts(
+  mounts: readonly Mount[],
+  namespace = false,
+) {
   const args: string[] = [];
   const bound = new Set<string>();
   for (const systemPath of [
@@ -653,7 +669,7 @@ export function linuxEmployeeRuntimeMounts(mounts: readonly Mount[]) {
   )
     denyLinuxEmployee('untrusted Guest Node interpreter');
   args.push('--ro-bind', node, node);
-  args.push(...linuxEmployeeIndustryVolumeMounts(mounts));
+  args.push(...linuxEmployeeIndustryVolumeMounts(mounts, undefined, namespace));
   return args;
 }
 
@@ -737,7 +753,7 @@ export async function linuxAccountAttachmentView() {
 
 export function checkLinuxEmployeeSources(
   layout: LinuxEmployeeLayout,
-  seal: Readonly<{ runtimeDigest: string; bwrapSha256: string }>,
+  seal: LinuxEmployeeRuntimeSeal,
   peerEmployeeIds: readonly string[] = [],
 ) {
   const { mounts } = requireGuest();
@@ -774,7 +790,9 @@ export function checkLinuxEmployeeSources(
     !sealed[0]!.superRo ||
     sealed[0]!.noexec ||
     sealed[0]!.format !== 'ext4' ||
-    !/^\/dev\/vd[a-z]+$/.test(sealed[0]!.source)
+    !(seal.namespace ? SEALED_LOOP_DISK_SOURCE : /^\/dev\/vd[a-z]+$/).test(
+      sealed[0]!.source,
+    )
   )
     denyLinuxEmployee('unsealed bubblewrap mount');
   return {
@@ -782,7 +800,7 @@ export function checkLinuxEmployeeSources(
     peers,
     identity: workspace.dev + ':' + workspace.ino,
     artifact: root,
-    runtime: linuxEmployeeRuntimeMounts(mounts),
+    runtime: linuxEmployeeRuntimeMounts(mounts, seal.namespace),
   };
 }
 

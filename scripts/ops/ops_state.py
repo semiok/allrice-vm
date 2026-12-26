@@ -153,6 +153,8 @@ class Installation:
         return {
             **env,
             'ALLRICE_DEPLOYMENT_PROFILE': installation['profile'],
+            'ALLRICE_ACCOUNT_GUEST_RUNTIME': installation.get(
+                'accountGuestRuntime', 'hardware-virtualization'),
             'ALLRICE_PORTAL_MODE': portal['mode'],
             'ALLRICE_PUBLIC_URL': portal.get('origin', portal.get('employeeOrigin')),
             'ALLRICE_ADMIN_PUBLIC_URL': portal.get('origin', portal.get('adminOrigin')),

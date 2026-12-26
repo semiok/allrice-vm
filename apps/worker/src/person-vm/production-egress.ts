@@ -533,9 +533,21 @@ export function createProductionEgressInstallation(
         }
         const plan = await createVmMemoryGuestPlan({
           ...memory,
-          ...(launchMemoryMiB && {
-            policy: { ...memory.policy, physicalBytes: platformPhysicalBytes },
-          }),
+          ...(loaded.configuration.native.namespaceAgentd
+            ? {
+                namespaceMemory: true,
+                policy: {
+                  ...memory.policy,
+                  physicalBytes: platformPhysicalBytes,
+                  dshOomScoreAdj: Math.max(0, memory.policy.dshOomScoreAdj),
+                },
+              }
+            : launchMemoryMiB && {
+                policy: {
+                  ...memory.policy,
+                  physicalBytes: platformPhysicalBytes,
+                },
+              }),
           platformPhysicalBytes,
           dshCommandMemory:
             loaded.configuration.native.readonlyCommandMemoryDirectory,

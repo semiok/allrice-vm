@@ -43,7 +43,12 @@ import {
   type PublicImageCacheSeed,
   type PublicImageCacheVerifyFallbackReason,
 } from './image-cache.ts';
-import { hostEnvironment, runCommand, type CommandRunner } from './process.ts';
+import {
+  hostEnvironment,
+  runCommand,
+  type CommandRunner,
+  type CommandWorkDisk,
+} from './process.ts';
 import {
   bootstrapMicrosandbox,
   microsandboxPreparedLauncher,
@@ -78,6 +83,7 @@ import {
   type ReadonlyVolumeTiming,
   readonlyArtifactReference,
   READONLY_GUEST_MOUNT_PROBE,
+  readNamespaceGuestMounts,
   selectedReadonlyRuntimeDisk,
   verifyReadonlyCommandMemoryDirectory,
   verifyReadonlyDshDirectory,
@@ -211,6 +217,7 @@ export type RetainedMicrosandboxConfiguration = Readonly<{
   agentd: string;
   socketRoot: string;
   rootDiskGiB: number;
+  namespace?: true;
 }>;
 
 export function retainedMicrosandboxConfigurationBytes(
@@ -219,6 +226,14 @@ export function retainedMicrosandboxConfigurationBytes(
   target: string,
   memoryMiB: number,
 ) {
+  if (options.namespace)
+    return JSON.stringify({
+      version: 2,
+      carrier: 'account-namespace',
+      home,
+      target,
+      sandbox_defaults: { memory_mib: memoryMiB },
+    });
   return JSON.stringify({
     version: 1,
     home,
@@ -625,6 +640,7 @@ type MicrosandboxPersonVmOptions = {
   }>;
   employeePortSlots?: number;
   runner?: CommandRunner;
+  namespace?: true;
   jobCleanupTimeoutMs?: number;
   onStartupTiming?: PersonVmStartupTimingObserver;
 };
@@ -770,6 +786,12 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       }),
     });
   }
+  private nativeVersion(version: string) {
+    return this.options.namespace
+      ? version.trim() === 'allrice-account-namespace-v1'
+      : /\b0\.7\.16\b/.test(version);
+  }
+
   private legacyName(binding: PersonVmBinding) {
     return personVmSandboxName(binding.vmId);
   }
@@ -792,13 +814,14 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     signal: AbortSignal,
     onDispatch?: () => void,
     authorize?: PersonVmIdleStopDispatch,
+    workDisk?: CommandWorkDisk,
   ) {
     const paths = this.homes.get(binding.vmId);
     if (!paths) throw new PersonVmError('PROVIDER_FAILED');
     const launch = async (active: AbortSignal) => {
       active.throwIfAborted();
       onDispatch?.();
-      await this.runWithPaths(paths, args, active);
+      await this.runWithPaths(paths, args, active, false, workDisk);
     };
     if (authorize) await authorize(signal, launch);
     else await launch(signal);
@@ -808,6 +831,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     args: string[],
     signal: AbortSignal,
     readNonzeroExit = false,
+    workDisk?: CommandWorkDisk,
   ) {
     if (args[0] === 'exec') {
       const separator = args.indexOf('--', 2);
@@ -825,6 +849,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       args,
       signal,
       readNonzeroExit,
+      ...(this.options.namespace && workDisk && { workDisk }),
       env: {
         ...hostEnvironment(paths.userHome),
         MSB_HOME: paths.home,
@@ -1140,7 +1165,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       if (account?.stage === 'host-start' && !guestHasA2PrivateMount(report))
         throw new PersonVmAccountAttestationFailed();
       assertArtifactFact(account, () =>
-        assertReadonlyGuestMounts(report, mounts),
+        assertReadonlyGuestMounts(report, mounts, this.options.namespace),
       );
     };
     if (account?.stage === 'host-start' && verified.launch?.workDisk) {
@@ -1170,7 +1195,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         if (!guestHasA2PrivateMount(report))
           throw new PersonVmAccountAttestationFailed();
         assertArtifactFact(account, () =>
-          assertReadonlyGuestMounts(report, mounts),
+          assertReadonlyGuestMounts(report, mounts, this.options.namespace),
         );
       }
     } else {
@@ -1381,11 +1406,17 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         command: (args, active, nonzero) =>
           this.runWithPaths(paths, args, active, nonzero),
       },
-      {
-        executable: READONLY_GUEST_MOUNT_PROBE,
-        args: targets,
-        workdir: dirname(READONLY_GUEST_MOUNT_PROBE),
-      },
+      this.options.namespace
+        ? {
+            executable: '/usr/local/bin/node',
+            args: ['-e', readNamespaceGuestMounts, ...targets],
+            workdir: '/',
+          }
+        : {
+            executable: READONLY_GUEST_MOUNT_PROBE,
+            args: targets,
+            workdir: dirname(READONLY_GUEST_MOUNT_PROBE),
+          },
     );
     const exit = await job.wait(signal).catch(async (error) => {
       try {
@@ -1399,7 +1430,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     });
     if (exit.exitCode !== 0 || exit.timedOut)
       throw new PersonVmError('PROVIDER_FAILED');
-    return job.stdout(signal);
+    const report = await job.stdout(signal);
+    if (this.options.namespace)
+      await this.runWithPaths(paths, ['verify-mounts', name], signal);
+    return report;
   }
   private async inspectJson(
     binding: PersonVmBinding,
@@ -1468,7 +1502,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       upgrade: await readWebUpgrade(home, binding),
     });
     const version = await this.command(binding, ['--version'], signal);
-    if (!/\b0\.7\.16\b/.test(version))
+    if (!this.nativeVersion(version))
       throw new PersonVmError('PROVIDER_FAILED');
   }
   private async readAttachedPaths(
@@ -1556,7 +1590,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (paths.upgrade === 'pending')
       throw new PersonVmError('WEB_ENDPOINTS_PREPARING');
     const name = this.name(binding, paths);
-    if (!/\b0\.7\.16\b/.test(await command(['--version'], signal)))
+    if (!this.nativeVersion(await command(['--version'], signal)))
       throw new PersonVmError('PROVIDER_FAILED');
     const inspect = JSON.parse(
       await command(['inspect', name, '--format', 'json'], signal),
@@ -1680,9 +1714,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     if (this.options.restartMemory) this.restartMemoryPolicy(binding);
     const paths = await this.readAttachedPaths(binding, mount, true);
     if (
-      !/\b0\.7\.16\b/.test(
-        await this.runWithPaths(paths, ['--version'], signal),
-      )
+      !this.nativeVersion(await this.runWithPaths(paths, ['--version'], signal))
     )
       throw new PersonVmError('PROVIDER_FAILED');
     const state = await this.namedStatus(
@@ -1904,7 +1936,13 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     await measurePersonVmStartupTiming(
       () =>
         this.withWorkDisk(binding, artifact, active, (custody) =>
-          this.command(binding, args, custody),
+          this.runWithPaths(
+            paths,
+            args,
+            custody,
+            false,
+            artifact?.launch?.workDisk,
+          ),
         ),
       (durationMs) => ({ phase: 'msbCreate', durationMs }),
       timing,
@@ -2172,6 +2210,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
               active,
               onDispatch,
               authorize,
+              artifact?.launch?.workDisk,
             ),
           ),
         (durationMs) => ({ phase: 'msbStart', durationMs }),
@@ -2284,6 +2323,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
             custody,
             onDispatch,
             authorize,
+            stopped.artifact?.launch?.workDisk,
           ),
         ),
       (durationMs) => ({ phase: 'msbStart', durationMs }),
@@ -2675,7 +2715,9 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
     const stop = async (active: AbortSignal) => {
       // The native runner starts synchronously. Dispatch authority can return
       // the transaction as soon as this hands back the command's join promise.
-      await stopNamed(name, active);
+      if (this.options.namespace)
+        await this.runWithPaths(paths, ['stop', name, '--owned'], active);
+      else await stopNamed(name, active);
       commandJoined = true;
     };
     if (dispatch) {
@@ -2796,6 +2838,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
         return {
           runtimeDigest,
           bwrapSha256: artifact.sandboxSha256,
+          ...(this.options.namespace && { namespace: true as const }),
           cliSha256: artifact.cliSha256,
           ...(artifact.dshVersion && { dshVersion: artifact.dshVersion }),
         };
@@ -2840,7 +2883,10 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
       this.readRetainedAccountControl.bind(this);
     return {
       receipt,
-      ...microsandboxWebProbes(options),
+      ...microsandboxWebProbes({
+        ...options,
+        namespace: this.options.namespace,
+      }),
       async readRetainedControl(active: AbortSignal): Promise<unknown> {
         await scope.assertCurrent();
         const value = await readRetainedAccountControl(
@@ -3108,6 +3154,7 @@ export class MicrosandboxPersonVm implements PersonVmNativePort {
           dshSandbox: {
             guestDirectory: readonly.guestDirectory,
             sha256: artifact.sandboxSha256,
+            ...(this.options.namespace && { namespace: true as const }),
             cliSha256: artifact.cliSha256,
           },
         }),

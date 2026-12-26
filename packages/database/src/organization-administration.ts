@@ -14,6 +14,11 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import {
+  assertSingleCompanyCreationAllowed,
+  isSingleCompanyLimitViolation,
+  SingleCompanyLimitError,
+} from './single-company.ts';
+import {
   requireDEntryA2RevocationDrain,
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
@@ -120,17 +125,24 @@ export async function createManagedOrganization(
   input: unknown,
 ) {
   const value = OrganizationInputSchema.parse(input);
-  return getDatabase().begin(async (tx) => {
-    await requireTenantAdministrationAuthority(context, tx);
-    const id = randomUUID(),
-      workspaceId = randomUUID();
-    await tx`insert into allrice_organizations(id,slug,name,business_context,managed_employee_roster)
+  return getDatabase()
+    .begin(async (tx) => {
+      await requireTenantAdministrationAuthority(context, tx);
+      await assertSingleCompanyCreationAllowed(tx);
+      const id = randomUUID(),
+        workspaceId = randomUUID();
+      await tx`insert into allrice_organizations(id,slug,name,business_context,managed_employee_roster)
       values(${id},${`company-${id}`},${value.name},${value.businessContext},true)`;
-    await tx`insert into allrice_workspaces(id,organization_id,slug,name) values(${workspaceId},${id},'default','默认工作区')`;
-    await tx`update allrice_organizations set default_workspace_id=${workspaceId} where id=${id}`;
-    await audit(tx, context, id, 'organization.created', id);
-    return { organizationId: id, defaultWorkspaceId: workspaceId };
-  });
+      await tx`insert into allrice_workspaces(id,organization_id,slug,name) values(${workspaceId},${id},'default','默认工作区')`;
+      await tx`update allrice_organizations set default_workspace_id=${workspaceId} where id=${id}`;
+      await audit(tx, context, id, 'organization.created', id);
+      return { organizationId: id, defaultWorkspaceId: workspaceId };
+    })
+    .catch((error: unknown) => {
+      if (isSingleCompanyLimitViolation(error))
+        throw new SingleCompanyLimitError();
+      throw error;
+    });
 }
 
 export async function getManagedOrganization(

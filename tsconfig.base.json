@@ -15,6 +15,9 @@
     "paths": {
       "@allrice/browser-control": ["packages/browser-control/src/index.ts"],
       "@allrice/contracts": ["packages/contracts/src/index.ts"],
+      "@allrice/contracts/account-guest-runtime": [
+        "packages/contracts/src/account-guest-runtime.ts"
+      ],
       "@allrice/contracts/deployment": ["packages/contracts/src/deployment.ts"],
       "@allrice/contracts/mcp-services": [
         "packages/contracts/src/mcp-services.ts"
@@ -37,6 +40,12 @@
         "packages/contracts/src/employee-application-plugin.ts"
       ],
       "@allrice/database": ["packages/database/src/index.ts"],
+      "@allrice/person-vm/namespace-runtime": [
+        "packages/person-vm/src/namespace-runtime.ts"
+      ],
+      "@allrice/database/single-company": [
+        "packages/database/src/single-company.ts"
+      ],
       "@allrice/database/mcp-services": [
         "packages/database/src/mcp-services/index.ts"
       ],

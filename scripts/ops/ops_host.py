@@ -18,6 +18,7 @@ from urllib.parse import urlsplit
 
 SERVICE_ROLES = ('worker', 'web')
 TOOLS = '/usr/sbin:/usr/bin:/sbin:/bin:/opt/homebrew/bin'
+SINGLE_COMPANY_NAMESPACES = 'single-company-namespaces'
 
 
 class OpsError(Exception):
@@ -191,13 +192,23 @@ class Host:
         if self.kind == 'systemd':
             self.invoke('/usr/bin/systemctl', 'daemon-reload', limit=30)
 
-    def preflight(self, bundle, release, environment):
+    def check_single_company_database(self, bundle, environment):
+        self.invoke(bundle / 'native/node/bin/node',
+                    bundle / 'packages/database/dist/production-ops-db.js',
+                    'single-company-check', env=environment, limit=15)
+
+    def preflight(self, bundle, release, environment, *, database_exists=True):
         worker = pwd.getpwnam(self.site['workerUser'])
         web = pwd.getpwnam(self.site['webUser'])
         require(worker.pw_uid == self.site['workerUid'] and worker.pw_uid > 0
                 and web.pw_uid > 0, 'OPS_SERVICE_USER_INVALID')
         run_worker = ['/usr/bin/sudo', '-n', '-u', worker.pw_name, '--']
         self.invoke(*run_worker, bundle / 'native/node/bin/node', '--version', limit=10)
+        single_company = release['installation'].get('accountGuestRuntime') == SINGLE_COMPANY_NAMESPACES
+        if single_company:
+            require(self.kind == 'systemd', 'OPS_SINGLE_COMPANY_LINUX_REQUIRED')
+            if database_exists:
+                self.check_single_company_database(bundle, environment)
         if self.kind == 'systemd':
             helper = Path('/usr/local/libexec/allrice-storage-linux')
             policy = Path('/etc/allrice/storage.json')
@@ -213,8 +224,11 @@ class Host:
                     and configured['workerGid'] == self.site['runtimeGid']
                     and configured['capacityGiB'] >= release['capacityGiB'],
                     'OPS_STORAGE_PLATFORM_POLICY_INVALID')
-            self.invoke(*run_worker, '/usr/bin/test', '-r', '/dev/kvm', limit=5)
-            self.invoke(*run_worker, '/usr/bin/test', '-w', '/dev/kvm', limit=5)
+            if single_company:
+                self.check_account_namespace(bundle, run_worker)
+            else:
+                self.invoke(*run_worker, '/usr/bin/test', '-r', '/dev/kvm', limit=5)
+                self.invoke(*run_worker, '/usr/bin/test', '-w', '/dev/kvm', limit=5)
             for program in ('losetup', 'cryptsetup', 'mkfs.xfs', 'xfs_info', 'xfs_repair', 'debugfs', 'e2fsck'):
                 self.invoke('/bin/sh', '-c', 'command -v "$1"', 'allrice', program, limit=5)
             self.invoke('/usr/bin/sudo', '-n', '-l', '-U', worker.pw_name, '--', helper, 'inventory', limit=5)
@@ -223,6 +237,19 @@ class Host:
                         bundle / 'native/node/bin/node', bundle / 'scripts/ops/check-browser.mjs',
                         stdin=json.dumps({'HOME': worker.pw_dir, 'PATH': TOOLS, **environment}).encode(),
                         limit=65)
+
+    def check_account_namespace(self, bundle, run_worker):
+        helper = Path('/usr/local/libexec/allrice-account-namespace')
+        profile = Path('/etc/apparmor.d/allrice-account-namespace')
+        files = ((helper, 'allrice-account-namespace'), (profile, 'allrice-account-namespace.apparmor'))
+        for installed, filename in files:
+            info = installed.lstat()
+            require(installed.is_file() and not installed.is_symlink() and info.st_uid == 0
+                    and not info.st_mode & 0o022
+                    and file_sha256(installed) == file_sha256(bundle / 'scripts/ops' / filename),
+                    'OPS_ACCOUNT_NAMESPACE_HELPER_RELEASE_MISMATCH')
+        proof = json.loads(self.invoke(*run_worker, '/usr/bin/sudo', '-n', '--', helper, 'preflight', limit=10))
+        require(proof == {'protocol': 'allrice-account-namespace-v1'}, 'OPS_ACCOUNT_NAMESPACE_PROOF_FAILED')
 
     def start(self, role):
         if self.kind == 'systemd':
@@ -264,6 +291,11 @@ class Host:
                         'OPS_PREVIOUS_WRITER_OR_VM_LIVE')
 
     def verify_storage_offline(self, release):
+        if release['installation'].get('accountGuestRuntime') == SINGLE_COMPANY_NAMESPACES:
+            guests = json.loads(self.invoke('/usr/bin/sudo', '-n', '-u', self.site['workerUser'], '--',
+                                            '/usr/bin/sudo', '-n', '--', '/usr/local/libexec/allrice-account-namespace',
+                                            'inventory', limit=15))
+            require(guests == [], 'OPS_PREVIOUS_ACCOUNT_NAMESPACE_LIVE')
         disk_root = Path(release['diskRoot'])
         if self.kind == 'systemd':
             rows = json.loads(self.invoke('/usr/bin/sudo', '-n', '-u', self.site['workerUser'], '--',

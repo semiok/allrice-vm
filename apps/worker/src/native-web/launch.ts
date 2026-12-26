@@ -76,7 +76,11 @@ export type NativeWebConfiguration = Readonly<{
           host: DEntryAccountHostKey;
           profiles: readonly NativePrincipalProfile[];
           presets: readonly DEntryEmployeePresetSnapshot[];
-          seal: { runtimeDigest: string; bwrapSha256: string };
+          seal: {
+            runtimeDigest: string;
+            bwrapSha256: string;
+            namespace?: true;
+          };
           secret: string;
           goalEnabled?: true;
           mcpServices?: true;
@@ -750,7 +754,7 @@ export function nativeWebLaunchOnGuest(
   { commandWithoutHost, ...launch }: NativeWebLaunchPlan,
   guestAddress: PersonVmNativeWebGuestAddress,
 ): NativeWebLaunch {
-  if (!isMicrosandboxGuestIpv4(guestAddress))
+  if (guestAddress !== '127.0.0.1' && !isMicrosandboxGuestIpv4(guestAddress))
     throw new PersonVmError('PROVIDER_FAILED');
   return Object.freeze({
     ...launch,

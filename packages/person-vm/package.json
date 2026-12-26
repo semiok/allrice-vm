@@ -4,6 +4,10 @@
   "private": true,
   "type": "module",
   "exports": {
+    "./namespace-runtime": {
+      "types": "./dist/namespace-runtime.d.ts",
+      "default": "./dist/namespace-runtime.js"
+    },
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
@@ -23,6 +27,8 @@
   },
   "dependencies": {
     "@allrice/contracts": "workspace:*",
-    "postgres": "3.4.9"
+    "@microsandbox/agent-client": "0.7.16",
+    "postgres": "3.4.9",
+    "zod": "4.4.3"
   }
 }

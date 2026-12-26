@@ -1,10 +1,11 @@
 // Synthetic records for isolated PostgreSQL/UI tests; never invokes a provider.
-import { randomUUID } from 'node:crypto';
+import { randomUUID, type UUID } from 'node:crypto';
 import { expect } from 'vitest';
-import type {
-  EmployeeAccentColor,
-  PlatformEmployeeDefinition,
-  SkillBundle,
+import {
+  UuidSchema,
+  type EmployeeAccentColor,
+  type PlatformEmployeeDefinition,
+  type SkillBundle,
 } from '@allrice/contracts';
 import {
   queuePlatformEmployeeTestRun,
@@ -16,23 +17,38 @@ import { approveSyntheticCurrentEmployeeExecution } from './current-execution.fi
 import type { getDatabase } from './core/client.ts';
 export async function createEmployeeAdministrationFixture(
   db: ReturnType<typeof getDatabase>,
-  options: { name?: string; accentColor?: EmployeeAccentColor } = {},
+  options: {
+    name?: string;
+    accentColor?: EmployeeAccentColor;
+    previewScope?: {
+      organizationId: string;
+      workspaceId: string;
+      ownerId: string;
+    };
+  } = {},
 ) {
   // Synthetic database-only approval, not a measured executable artifact.
   // Real native acceptance supplies its own independently measured exact ID.
   approveSyntheticCurrentEmployeeExecution();
-  const organizationId = randomUUID(),
-    workspaceId = randomUUID(),
-    ownerId = randomUUID();
+  const scope = options.previewScope;
+  const organizationId = scope
+    ? (UuidSchema.parse(scope.organizationId) as UUID)
+    : randomUUID();
+  const workspaceId = scope
+    ? (UuidSchema.parse(scope.workspaceId) as UUID)
+    : randomUUID();
+  const ownerId = scope ? (UuidSchema.parse(scope.ownerId) as UUID) : randomUUID();
   const employeeId = randomUUID(),
     skillId = randomUUID(),
     revisionId = randomUUID();
   const key = `p18-${employeeId}`,
     skillName = `p18-${skillId}`;
-  await db`insert into allrice_users(id,email,display_name,password_hash) values(${ownerId},${`${ownerId}@example.test`},'Synthetic publication','not-a-login')`;
-  await db`insert into allrice_organizations(id,slug,name) values(${organizationId},${key},'Synthetic publication')`;
-  await db`insert into allrice_workspaces(id,organization_id,slug,name) values(${workspaceId},${organizationId},'default','Synthetic publication')`;
-  await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role) values(${organizationId},${workspaceId},${ownerId},'admin')`;
+  if (!scope) {
+    await db`insert into allrice_users(id,email,display_name,password_hash) values(${ownerId},${`${ownerId}@example.test`},'Synthetic publication','not-a-login')`;
+    await db`insert into allrice_organizations(id,slug,name) values(${organizationId},${key},'Synthetic publication')`;
+    await db`insert into allrice_workspaces(id,organization_id,slug,name) values(${workspaceId},${organizationId},'default','Synthetic publication')`;
+    await db`insert into allrice_memberships(organization_id,workspace_id,user_id,role) values(${organizationId},${workspaceId},${ownerId},'admin')`;
+  }
   const definition: PlatformEmployeeDefinition = {
     schemaVersion: 1,
     key,

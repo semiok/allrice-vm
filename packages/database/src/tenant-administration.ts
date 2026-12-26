@@ -1,4 +1,5 @@
 import type postgres from 'postgres';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
 import {
   TenantMemberChangeSchema,
   UuidSchema,
@@ -17,7 +18,10 @@ import {
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { DataAccessError } from './data.ts';
-import { isPlatformAdmin } from './providers/model-pool.ts';
+import {
+  isPlatformAdmin,
+  requireCurrentPlatformAdmin,
+} from './platform-authority.ts';
 
 type Sql = ReturnType<typeof getDatabase> | postgres.TransactionSql;
 export class TenantAdministrationError extends Error {
@@ -35,6 +39,7 @@ export async function requireTenantAdministrationAuthority(
     throw new DataAccessError('authentication_required');
   if (!(await isPlatformAdmin(context, sql)))
     throw new DataAccessError('authorization_denied');
+  const singleCompany = singleCompanyAccountGuest();
   const [current] = await sql`
     select s.id from allrice_sessions s
     join allrice_users u on u.id=s.user_id and u.status='active'
@@ -43,9 +48,14 @@ export async function requireTenantAdministrationAuthority(
       and s.revoked_at is null and s.expires_at>now()
       and (${context.workspaceId}::uuid is null or exists(select 1 from allrice_workspaces w
         where w.id=${context.workspaceId} and w.organization_id=o.id and w.archived_at is null))
-      and exists(select 1 from allrice_memberships m where m.user_id=u.id
-        and m.organization_id=o.id and m.active
-        and (${context.workspaceId}::uuid is null or m.workspace_id is null or m.workspace_id=${context.workspaceId}))
+      ${
+        singleCompany
+          ? sql`and o.default_workspace_id=${context.workspaceId}
+          and not exists (select 1 from allrice_organizations other where other.id<>o.id)`
+          : sql`and exists(select 1 from allrice_memberships m where m.user_id=u.id
+          and m.organization_id=o.id and m.active
+          and (${context.workspaceId}::uuid is null or m.workspace_id is null or m.workspace_id=${context.workspaceId}))`
+      }
     limit 1`;
   if (!current) throw new DataAccessError('authorization_denied');
 }
@@ -147,7 +157,23 @@ export async function updateAdminTenantMember(
     membershipId = UuidSchema.parse(memberInput);
   const change = TenantMemberChangeSchema.parse(input);
   const mutate = async (tx: postgres.TransactionSql) => {
+    const singleCompany = singleCompanyAccountGuest();
+    if (singleCompany) await tx`set local lock_timeout='500ms'`;
     await requireAdministrator(context, tx);
+    if (singleCompany) {
+      // The target's email and status stay fixed through publication.
+      // Employee assignment inserts must still take KEY SHARE on this user.
+      const [person] = await tx<{ id: string }[]>`
+        select u.id from allrice_users u
+        join allrice_memberships m on m.user_id=u.id
+        where m.id=${membershipId} and m.organization_id=${organizationId}
+        for share of u
+      `;
+      if (!person) throw new DataAccessError('not_found');
+      if (await isPlatformAdmin({ actor: { type: 'user', id: person.id } }, tx))
+        throw new DataAccessError('authorization_denied');
+      await requireCurrentPlatformAdmin(context, tx);
+    }
     // Serialize account changes with tenant employee access synchronization.
     const [organization] =
       await tx`select id from allrice_organizations where id=${organizationId} and archived_at is null for no key update`;

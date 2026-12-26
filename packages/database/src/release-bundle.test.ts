@@ -425,6 +425,40 @@ it('accepts an ordinary backup only with independent signed source fencing and e
     await expect(
       authorizeBackupRestore(root, publicKeyFile, wrong, recoveryPublic),
     ).rejects.toThrow('DISASTER_RESTORE_AUTHORITY_MISMATCH');
+
+    const singleBackup = join(dirname(root), 'namespace-backup');
+    const singleAuthorization = join(dirname(root), 'namespace-authorization');
+    await mkdir(singleBackup);
+    await mkdir(singleAuthorization);
+    await writeFile(
+      join(singleBackup, 'snapshot.json'),
+      JSON.stringify({
+        ...snapshot,
+        host: 'linux-arm64',
+        accountGuestRuntime: 'single-company-namespaces',
+      }),
+    );
+    await writeFile(join(singleBackup, 'data.age'), 'data');
+    await writeFile(join(singleBackup, 'keys.age'), 'keys');
+    await sealBackupReceipt(singleBackup, privateKeyFile);
+    await writeFile(
+      join(singleAuthorization, 'authorization.json'),
+      JSON.stringify({
+        ...grant,
+        backupDigest: releaseDigest(
+          await readFile(join(singleBackup, 'backup.json')),
+        ),
+      }),
+    );
+    await sealDisasterRestoreGrant(singleAuthorization, recoveryPrivate);
+    await expect(
+      authorizeBackupRestore(
+        singleBackup,
+        publicKeyFile,
+        singleAuthorization,
+        recoveryPublic,
+      ),
+    ).rejects.toThrow('OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE');
   });
 });
 

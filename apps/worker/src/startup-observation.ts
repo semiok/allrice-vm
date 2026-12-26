@@ -2,6 +2,7 @@ import { randomUUID } from 'node:crypto';
 
 export type StartupPhase =
   | 'service_identity'
+  | 'single_company'
   | 'native_primary'
   | 'native_launch_policy'
   | 'native_journal_contract'

@@ -108,7 +108,8 @@ readVerified(target, true);
 export const verifyDshRuntimeDisk = String.raw`
 const fs = require('node:fs');
 const crypto = require('node:crypto');
-const [source, bwrapSha256, cliSha256] = process.argv.slice(1);
+const [source, bwrapSha256, cliSha256, carrier] = process.argv.slice(1);
+const blockDevice = carrier === 'namespace' ? /^\/dev\/loop[0-9]+$/ : /^\/dev\/vd[a-z]+$/;
 if (!/^\/opt\/allrice\/dsh\/[a-f0-9]{64}$/.test(source) ||
     ![bwrapSha256, cliSha256].every(hash => /^[a-f0-9]{64}$/.test(hash)))
   throw Error('invalid-dsh-runtime-disk-input');
@@ -122,7 +123,7 @@ const [local, filesystem] = matching[0];
 const options = local[5]?.split(',');
 if (local[4] !== source || local[3] !== '/' || !options?.includes('ro') ||
     options.includes('noexec') || filesystem?.[0] !== 'ext4' ||
-    !/^\/dev\/vd[a-z]+$/.test(filesystem[1]) ||
+    !blockDevice.test(filesystem[1]) ||
     !filesystem[2]?.split(',').includes('ro') ||
     fs.realpathSync(source) !== source)
   throw Error('untrusted-dsh-runtime-disk-mount');

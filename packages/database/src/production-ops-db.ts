@@ -8,6 +8,10 @@ import { z } from 'zod';
 import type { TransactionSql } from 'postgres';
 import { closeDatabase, getDatabase } from './core/client.ts';
 import {
+  enableSingleCompanyDatabase,
+  verifySingleCompanyDatabase,
+} from './single-company.ts';
+import {
   createDEntryCutoverGateStore,
   type DEntryAccountCutoverScope,
 } from './d-entry-account-cutover.ts';
@@ -128,6 +132,12 @@ async function run(command: string, args: string[]) {
     throw Error('OPS_PRODUCTION_PROFILE_REQUIRED');
   const db = getDatabase();
   switch (command) {
+    case 'single-company-enable':
+      await enableSingleCompanyDatabase(db);
+      return { enforced: true };
+    case 'single-company-check':
+      await verifySingleCompanyDatabase(AbortSignal.timeout(5_000), db);
+      return { enforced: true };
     case 'compatible':
       return compatible(db, z.string().min(1).parse(args[0]));
     case 'freeze-initial':

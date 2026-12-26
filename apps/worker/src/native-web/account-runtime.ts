@@ -1482,26 +1482,22 @@ export function createStageAAccountRuntime(input: {
             return unavailable();
           const profile = input.resolveLaunchProfile(binding.organizationId);
           const mount = await attachedMount(scope);
-          if (nativeTracksAttest) {
-            await input.native.attestAccountGuest(scope, profile, {
+          const attest = () =>
+            input.native.attestAccountGuest(scope, profile, {
               attachedMount: mount,
               stage: 'before-layout',
             });
-          } else {
-            await measurePersonVmStartupTiming(
-              () =>
-                input.native.attestAccountGuest(scope, profile, {
-                  attachedMount: mount,
+          const seal = nativeTracksAttest
+            ? await attest()
+            : await measurePersonVmStartupTiming(
+                attest,
+                (durationMs) => ({
+                  phase: 'attest',
+                  durationMs,
                   stage: 'before-layout',
                 }),
-              (durationMs) => ({
-                phase: 'attest',
-                durationMs,
-                stage: 'before-layout',
-              }),
-              input.onStartupTiming,
-            );
-          }
+                input.onStartupTiming,
+              );
           const employeeIds = web.receipt.endpoints.map(
             ({ employeeInstanceId }) => employeeInstanceId,
           );
@@ -1512,6 +1508,7 @@ export function createStageAAccountRuntime(input: {
               '-e',
               provisionStageAAccountGuest,
               JSON.stringify(employeeIds),
+              ...(seal.namespace ? ['namespace'] : []),
             ],
             workdir: '/work',
           });
