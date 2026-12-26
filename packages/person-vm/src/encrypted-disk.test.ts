@@ -257,7 +257,10 @@ it.skipIf(!ext4Tools).each(['.jsonl', '.jsonl.zstd'])(
     const root = await directory();
     const work = join(root, 'work.ext4');
     const files = join(root, 'files');
-    const journalPath = ['thread', 'session' + extension];
+    const filename = 'session' + extension;
+    const journalPath = ['thread', filename];
+    const directoryLeaf = 'directory' + extension;
+    const linkedLeaf = 'link' + extension;
     const target = join(
       files,
       '.allrice-host-private',
@@ -269,6 +272,8 @@ it.skipIf(!ext4Tools).each(['.jsonl', '.jsonl.zstd'])(
     const bytes = extension === '.jsonl.zstd' ? zstdCompressSync(plain) : plain;
     await mkdir(dirname(target), { recursive: true });
     await writeFile(target, bytes);
+    await mkdir(join(dirname(target), directoryLeaf));
+    await symlink(filename, join(dirname(target), linkedLeaf));
     execFileSync(
       join(ext4Tools!, 'mke2fs'),
       ['-q', '-F', '-t', 'ext4', '-d', files, work, '4096'],
@@ -307,11 +312,20 @@ it.skipIf(!ext4Tools).each(['.jsonl', '.jsonl.zstd'])(
     ).rejects.toMatchObject({ code: 'NOT_FOUND' });
     await expect(
       f.disk.inspectWorkDiskObject(f.ref, {
-        journalPath: ['missing', 'session' + extension],
+        journalPath: ['missing', filename],
         assertStopped,
         signal: signal(),
       }),
     ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    for (const leaf of [directoryLeaf, linkedLeaf]) {
+      await expect(
+        f.disk.inspectWorkDiskObject(f.ref, {
+          journalPath: ['thread', leaf],
+          assertStopped,
+          signal: signal(),
+        }),
+      ).rejects.toMatchObject({ code: 'CLEANUP_INCOMPLETE' });
+    }
     expect(hash(await readFile(work))).toBe(before);
     await expect(lstat(f.lastAttach()!.at(-1)!)).rejects.toMatchObject({
       code: 'ENOENT',

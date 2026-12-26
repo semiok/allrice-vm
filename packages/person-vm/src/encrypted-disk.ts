@@ -909,6 +909,7 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
         if (report[1]) {
           // Only a missing final file permits the caller to try the other
           // native journal format. Missing parents and disk errors fail closed.
+          // r1-exempt(external-text): Match the fixed e2fsprogs debugfs com_err text under LANG=C.UTF-8.
           if (
             finalPath !== undefined &&
             stdout.length === 0 &&

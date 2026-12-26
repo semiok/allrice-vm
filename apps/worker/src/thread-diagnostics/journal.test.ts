@@ -6,7 +6,11 @@ import { Context } from '@deepseek-ai/cordis';
 import * as Jsonl from '@deepseek-ai/dsh-session-persistence-jsonl';
 import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import type { SessionEvent } from '@deepseek-ai/dsh-session';
-import type { PostgresPersonVmStore } from '@allrice/person-vm';
+import {
+  PersonVmError,
+  type PersonVmDiskMaintenancePort,
+  type PostgresPersonVmStore,
+} from '@allrice/person-vm';
 import { mkdir, mkdtemp, readdir, rm } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -310,11 +314,8 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
     diagnostic: { id: 'd'.repeat(64), at: '2026-12-25T00:00:00.000Z' },
   } as ThreadDiagnosticTarget;
   const readHot = vi.fn(async () => null);
-  const inspect = vi.fn(
-    async (
-      _disk,
-      { assertStopped }: { assertStopped: () => Promise<void> },
-    ) => {
+  const inspect = vi.fn<PersonVmDiskMaintenancePort['inspectWorkDiskObject']>(
+    async (_disk, { assertStopped }) => {
       await assertStopped();
       return Buffer.alloc(0);
     },
@@ -358,25 +359,23 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
       },
     ) as Lease,
   };
-  const source = createThreadTrajectorySource(
-    readHot,
-    createStoppedThreadJournalReader(
-      store,
-      { inspectWorkDiskObject: inspect },
-      lookup,
-    ),
+  const readStopped = createStoppedThreadJournalReader(
+    store,
+    { inspectWorkDiskObject: inspect },
     lookup,
   );
+  const source = createThreadTrajectorySource(readHot, readStopped, lookup);
+  const journalDirectory = [
+    '--work-employees-84ac6304-46d7-45f1-ad72-10846db1e745--',
+    pin.nativeSessionId,
+  ];
+  const compressedPath = [...journalDirectory, 'session.v4.jsonl.zstd'];
   await expect(source.read(target, signal)).resolves.toBeNull();
   expect(inspect).toHaveBeenCalledOnce();
   expect(inspect).toHaveBeenCalledWith(
     { vmId: pin.vmId, tier: 'cold' },
     {
-      journalPath: [
-        '--work-employees-84ac6304-46d7-45f1-ad72-10846db1e745--',
-        pin.nativeSessionId,
-        'session.v4.jsonl.zstd',
-      ],
+      journalPath: compressedPath,
       assertStopped: expect.any(Function),
       signal: expect.any(AbortSignal),
     },
@@ -388,4 +387,27 @@ it('uses the cold maintenance signature only for the same stopped retained VM', 
     .mockResolvedValueOnce({ ...pin, phase: 'starting', leased: true });
   await expect(source.read(target, signal)).rejects.toThrow('LEASE_LOST');
   expect(inspect).toHaveBeenCalledOnce();
+
+  inspect.mockClear();
+  const bytes = Buffer.from('retained journal fixture');
+  inspect
+    .mockRejectedValueOnce(new PersonVmError('NOT_FOUND'))
+    .mockResolvedValueOnce(bytes);
+  await expect(
+    readStopped(target.diagnostic.id, pin, journalDirectory, signal),
+  ).resolves.toEqual({ bytes, compressed: false });
+  expect(inspect.mock.calls.map(([, input]) => input.journalPath)).toEqual([
+    compressedPath,
+    [...journalDirectory, 'session.v4.jsonl'],
+  ]);
+
+  inspect.mockClear();
+  const incomplete = new PersonVmError('CLEANUP_INCOMPLETE');
+  inspect.mockRejectedValueOnce(incomplete);
+  await expect(
+    readStopped(target.diagnostic.id, pin, journalDirectory, signal),
+  ).rejects.toBe(incomplete);
+  expect(inspect.mock.calls.map(([, input]) => input.journalPath)).toEqual([
+    compressedPath,
+  ]);
 });
