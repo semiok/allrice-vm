@@ -167,6 +167,7 @@ export function SidebarBrowserPanel({
   const [controlPending, setControlPending] = useState(false);
   const [ready, setReady] = useState(false);
   const [painted, setPainted] = useState(false);
+  const [inputAvailable, setInputAvailable] = useState(false);
   const [zoomAvailable, setZoomAvailable] = useState(false);
   const [address, setAddress] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
@@ -207,6 +208,7 @@ export function SidebarBrowserPanel({
   const id = view?.id;
   const fence = view?.fence;
   const human = mode === 'human';
+  const canOperate = human && inputAvailable && !controlPending;
   const replaced = Boolean(id && replacedId === id);
   const pending = availability === 'pending';
   const loginOrigin = loginSiteOrigin(address);
@@ -239,6 +241,8 @@ export function SidebarBrowserPanel({
       if (focus.current) focus.current.value = '';
       setPainted(false);
       setReady(false);
+      setInputAvailable(false);
+      setZoomAvailable(false);
       setControlPending(false);
       source.setViewerConnected(false);
       setAddress(null);
@@ -266,6 +270,7 @@ export function SidebarBrowserPanel({
               );
           },
           viewport: (current) => setZoom(current.zoom),
+          inputAvailable: setInputAvailable,
           zoomAvailable: setZoomAvailable,
           painted: (current) => {
             setPainted(current);
@@ -375,13 +380,14 @@ export function SidebarBrowserPanel({
     if (!surface || !human || controlPending) return;
     const wheel = (event: WheelEvent) => {
       event.preventDefault();
+      const connection = transport.current;
       const point = sidebarBrowserPoint(
-        transport.current?.paintedRect() ?? null,
+        connection?.paintedRect() ?? null,
         event.clientX,
         event.clientY,
       );
       if (!point) return;
-      transport.current?.input({
+      connection?.input({
         type: 'wheel',
         ...point,
         dx: Math.min(2000, Math.max(-2000, event.deltaX)),
@@ -455,7 +461,7 @@ export function SidebarBrowserPanel({
     }
   }
   function sendInput(event: SidebarBrowserInput) {
-    if (!human || !ready || controlPending) return false;
+    if (!canOperate) return false;
     return transport.current?.input(event) ?? false;
   }
   async function submitOpen(url: string, dismissUnknownRequestId?: string) {
@@ -523,7 +529,7 @@ export function SidebarBrowserPanel({
           size="sm"
           variant="ghost"
           aria-label="刷新网页"
-          disabled={!human || !ready || controlPending}
+          disabled={!canOperate}
           onClick={() => sendInput({ type: 'refresh' })}
         >
           <IconRefreshOutlineRegular size={16} />
@@ -576,7 +582,7 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="缩小"
-                  disabled={!zoomAvailable || controlPending || zoom <= 1}
+                  disabled={!canOperate || !zoomAvailable || zoom <= 1}
                   onClick={() =>
                     sendInput({ type: 'zoom', scale: Math.max(1, zoom - 0.25) })
                   }
@@ -588,7 +594,7 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="放大"
-                  disabled={!zoomAvailable || controlPending || zoom >= 1.5}
+                  disabled={!canOperate || !zoomAvailable || zoom >= 1.5}
                   onClick={() =>
                     sendInput({
                       type: 'zoom',
@@ -663,7 +669,8 @@ export function SidebarBrowserPanel({
             className={css.canvas}
             aria-label="实时网页画面"
             onPointerMove={(event) => {
-              if (!human || performance.now() - lastMove.current < 50) return;
+              if (!canOperate || performance.now() - lastMove.current < 50)
+                return;
               lastMove.current = performance.now();
               const point = sidebarBrowserPoint(
                 transport.current?.paintedRect() ?? null,
@@ -682,7 +689,7 @@ export function SidebarBrowserPanel({
                 }
                 return;
               }
-              if (!ready || controlPending) return;
+              if (!canOperate) return;
               const point = sidebarBrowserPoint(
                 transport.current?.paintedRect() ?? null,
                 event.clientX,
@@ -706,6 +713,8 @@ export function SidebarBrowserPanel({
               ref={focus}
               className={css.inputSink}
               aria-label="网页键盘输入"
+              aria-disabled={!canOperate}
+              tabIndex={canOperate ? undefined : -1}
               autoComplete="off"
               spellCheck={false}
               onBlur={() => {
@@ -713,18 +722,20 @@ export function SidebarBrowserPanel({
                 sendInput({ type: 'blur' });
               }}
               onCompositionStart={() => {
-                composition.current = true;
+                composition.current = canOperate;
                 committed.current = null;
               }}
-              onCompositionUpdate={(event) =>
-                sendInput({ type: 'composition', text: event.data })
-              }
+              onCompositionUpdate={(event) => {
+                if (composition.current)
+                  sendInput({ type: 'composition', text: event.data });
+              }}
               onCompositionEnd={(event) => {
-                if (!composition.current) return;
+                const shouldCommit = composition.current;
                 composition.current = false;
                 const candidate = { text: event.data };
                 committed.current = candidate;
-                sendInput({ type: 'commit', text: event.data });
+                if (shouldCommit)
+                  sendInput({ type: 'commit', text: event.data });
                 const sink = event.currentTarget;
                 setTimeout(() => {
                   if (committed.current === candidate) committed.current = null;
@@ -774,6 +785,7 @@ export function SidebarBrowserPanel({
                   event.currentTarget.blur();
                   return;
                 }
+                if (!canOperate) return;
                 event.preventDefault();
                 sendInput({ type: 'key', key: key as RemoteKey });
               }}

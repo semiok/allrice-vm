@@ -207,6 +207,7 @@ export function connectSidebarBrowser(
     ready(view: SidebarBrowserView): void;
     viewport(current: SidebarBrowserViewport): void;
     painted(current: boolean): void;
+    inputAvailable(current: boolean): void;
     zoomAvailable(current: boolean): void;
     point(x: number, y: number): void;
     notice(text: string): void;
@@ -232,6 +233,7 @@ export function connectSidebarBrowser(
   let viewportRetry: ReturnType<typeof setTimeout> | undefined;
   let viewportFailures = 0;
   let paintedRevision = 0;
+  let inputAvailable = false;
   let zoomAvailable = false;
   let composing = false;
   let latest: { data: Blob; revision: number } | undefined;
@@ -257,11 +259,22 @@ export function connectSidebarBrowser(
     hasCurrentPaint();
   const canZoom = () => !awaiting && !input.length && !composing && canInput();
 
-  function updateZoomAvailability() {
-    const next = canZoom();
-    if (next === zoomAvailable) return;
-    zoomAvailable = next;
-    events.zoomAvailable(next);
+  function updateInputAvailability() {
+    const nextInput = canInput();
+    const nextZoom = canZoom();
+    if (nextInput !== inputAvailable) {
+      inputAvailable = nextInput;
+      events.inputAvailable(nextInput);
+    }
+    if (nextZoom !== zoomAvailable) {
+      zoomAvailable = nextZoom;
+      events.zoomAvailable(nextZoom);
+    }
+  }
+
+  function closeSocket() {
+    ws.close();
+    updateInputAvailability();
   }
 
   function retryViewport() {
@@ -283,7 +296,7 @@ export function connectSidebarBrowser(
       controlInFlight ||
       ws.readyState !== WebSocket.OPEN
     ) {
-      updateZoomAvailability();
+      updateInputAvailability();
       return;
     }
     const pending = input.shift();
@@ -316,7 +329,7 @@ export function connectSidebarBrowser(
       // Keep the last frame on screen until a new revision is confirmed.
       ws.send(JSON.stringify({ kind: 'viewport', ...resizing }));
     }
-    updateZoomAvailability();
+    updateInputAvailability();
   }
 
   function reset() {
@@ -338,7 +351,7 @@ export function connectSidebarBrowser(
     latest = undefined;
     canvas.width = 0;
     canvas.height = 0;
-    updateZoomAvailability();
+    updateInputAvailability();
   }
 
   function applyViewport(next: SidebarBrowserViewport) {
@@ -349,7 +362,7 @@ export function connectSidebarBrowser(
           next.height !== viewport.height ||
           next.zoom !== viewport.zoom)
       )
-        ws.close();
+        closeSocket();
       return;
     }
     viewport = next;
@@ -399,7 +412,7 @@ export function connectSidebarBrowser(
         context.drawImage(image, 0, 0);
         paintedRevision = frame.revision;
         events.painted(true);
-        updateZoomAvailability();
+        updateInputAvailability();
       } finally {
         image.close();
       }
@@ -498,7 +511,7 @@ export function connectSidebarBrowser(
         transmit();
       }
     } catch {
-      ws.close();
+      closeSocket();
     }
   };
   ws.onclose = ({ code, reason }) => {
@@ -551,7 +564,7 @@ export function connectSidebarBrowser(
       else {
         // Require the user to verify the page after losing queued input.
         // Closing also prevents handing the page back with an unnoticed gap.
-        ws.close();
+        closeSocket();
         events.notice('连接较慢，请核对页面后继续输入。');
         return false;
       }

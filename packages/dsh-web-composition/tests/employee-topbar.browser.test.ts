@@ -39,6 +39,7 @@ import {
   type SidebarBrowserInput,
   type SidebarBrowserView,
   type SidebarBrowserViewport,
+  type SidebarBrowserViewportSize,
 } from '@allrice/contracts';
 
 declare global {
@@ -81,7 +82,8 @@ suite('installed employee topbar and native Start', () => {
   let sidebarJpeg: Buffer | undefined;
   let sidebarSocket: WebSocketRoute | undefined;
   let sidebarZoom = 1;
-  let viewportAckGate: (() => Promise<void>) | undefined;
+  let viewportAckGate:
+    ((size: SidebarBrowserViewportSize) => Promise<void>) | undefined;
   let failNextZoom = false;
   let dropNextReturn = false;
   let returnGate: Promise<void> | undefined;
@@ -324,7 +326,7 @@ suite('installed employee topbar and native Start', () => {
               );
               sendFrame(sidebarJpeg);
             } else if (message.kind === 'viewport') {
-              if (viewportAckGate) await viewportAckGate();
+              if (viewportAckGate) await viewportAckGate(message.size);
               viewport = {
                 ...message.size,
                 viewportRevision: viewport.viewportRevision + 1,
@@ -342,20 +344,21 @@ suite('installed employee topbar and native Start', () => {
               sendFrame(image);
             } else if (message.kind === 'input') {
               expect(message.viewportRevision).toBe(viewport.viewportRevision);
-              browserInput.push(message.input);
-              if (message.input.type === 'zoom') {
-                if (failNextZoom) {
-                  failNextZoom = false;
-                  socket.send(
-                    JSON.stringify({
-                      kind: 'ack',
-                      seq: message.seq,
-                      failed: true,
-                    }),
-                  );
-                  return;
-                }
-                sidebarZoom = message.input.scale;
+              const input: SidebarBrowserInput = message.input;
+              browserInput.push(input);
+              if (input.type === 'zoom' && failNextZoom) {
+                failNextZoom = false;
+                socket.send(
+                  JSON.stringify({
+                    kind: 'ack',
+                    seq: message.seq,
+                    failed: true,
+                  }),
+                );
+                return;
+              }
+              if (input.type === 'zoom' || input.type === 'refresh') {
+                if (input.type === 'zoom') sidebarZoom = input.scale;
                 viewport = {
                   ...viewport,
                   zoom: sidebarZoom,
@@ -369,7 +372,7 @@ suite('installed employee topbar and native Start', () => {
                 sendFrame(image);
                 return;
               }
-              if (message.input.type === 'wheel') {
+              if (input.type === 'wheel') {
                 const gate = wheelAckGate;
                 if (wheelAckDelay)
                   await new Promise<void>((resolve) =>
@@ -714,6 +717,11 @@ suite('installed employee topbar and native Start', () => {
         exact: true,
       });
       const canvas = panel.locator('canvas');
+      const bitmapSize = () =>
+        canvas.evaluate((node) => {
+          const { width, height } = node as HTMLCanvasElement;
+          return { width, height };
+        });
       const currentSizePainted = () =>
         canvas.evaluate((node) => {
           const paint = node as HTMLCanvasElement;
@@ -727,28 +735,69 @@ suite('installed employee topbar and native Start', () => {
         });
       const menu = panel.getByRole('button', { name: '浏览器更多操作' });
       const enlarge = page.getByRole('button', { name: '放大', exact: true });
+      const refresh = panel.getByRole('button', {
+        name: '刷新网页',
+        exact: true,
+      });
+      const inputSink = panel.getByRole('textbox', { name: '网页键盘输入' });
       await expect.poll(currentSizePainted).toBe(true);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
+      const originalBitmap = await bitmapSize();
+      await canvas.click();
+      expect(
+        await inputSink.evaluate((node) => node === document.activeElement),
+      ).toBe(true);
       const releaseViewportAck = Promise.withResolvers<void>();
-      let resizing = false;
-      viewportAckGate = () => {
-        resizing = true;
+      let expandedBitmap: SidebarBrowserViewportSize | undefined;
+      viewportAckGate = (size) => {
+        expandedBitmap = fitSidebarBrowserScreencast(size);
         return releaseViewportAck.promise;
       };
       try {
         await page.setViewportSize({ width: 1440, height: 980 });
-        await expect.poll(() => resizing).toBe(true);
+        await expect.poll(() => expandedBitmap).toBeDefined();
+        expect(expandedBitmap).not.toEqual(originalBitmap);
+        await expect.poll(() => refresh.isDisabled()).toBe(true);
+        const keyboard = await context.newCDPSession(page);
+        try {
+          await keyboard.send('Input.imeSetComposition', {
+            text: 'weifa',
+            selectionStart: 5,
+            selectionEnd: 5,
+          });
+          expect(await inputSink.inputValue()).toBe('weifa');
+          await keyboard.send('Input.insertText', { text: '未发' });
+          await expect.poll(() => inputSink.inputValue()).toBe('');
+          expect(
+            browserInput.filter(
+              ({ type }) =>
+                type === 'composition' || type === 'commit' || type === 'text',
+            ),
+          ).toEqual([]);
+        } finally {
+          await keyboard.detach();
+        }
         await menu.click();
         await expect.poll(() => enlarge.isDisabled()).toBe(true);
-        expect(
-          await canvas.evaluate((node) => (node as HTMLCanvasElement).width),
-        ).toBeGreaterThan(0);
-        await page.keyboard.press('Escape');
+        expect(await bitmapSize()).toEqual(originalBitmap);
       } finally {
         viewportAckGate = undefined;
         releaseViewportAck.resolve();
       }
-      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect.poll(bitmapSize).toEqual(expandedBitmap);
       await expect.poll(currentSizePainted).toBe(true);
+      await expect.poll(() => enlarge.isEnabled()).toBe(true);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
+      await page.keyboard.press('Escape');
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect.poll(bitmapSize).toEqual(originalBitmap);
+      await expect.poll(currentSizePainted).toBe(true);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
+      await refresh.click();
+      await expect
+        .poll(() => browserInput.filter(({ type }) => type === 'refresh'))
+        .toEqual([{ type: 'refresh' }]);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
       await menu.click();
       failNextZoom = true;
       await enlarge.click();
@@ -768,7 +817,6 @@ suite('installed employee topbar and native Start', () => {
       await menu.click();
       await page.getByText('125%', { exact: true }).waitFor();
       await page.keyboard.press('Escape');
-      const inputSink = panel.getByRole('textbox', { name: '网页键盘输入' });
       await expect
         .poll(() => giveBack.isEnabled(), { timeout: 7000 })
         .toBe(true);
@@ -789,6 +837,7 @@ suite('installed employee topbar and native Start', () => {
         }
       });
       await expect.poll(currentSizePainted).toBe(true);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
       await panel.locator('canvas[aria-label="实时网页画面"]').click();
       const keyboard = await context.newCDPSession(page);
       try {
@@ -837,10 +886,14 @@ suite('installed employee topbar and native Start', () => {
         await keyboard.detach();
       }
       await inputSink.blur();
+      await expect
+        .poll(() => browserInput.some(({ type }) => type === 'blur'))
+        .toBe(true);
       await sidebarSocket!.close({ code: sidebarBrowserViewerReplaced });
       await panel.getByRole('button', { name: '重新接管查看' }).click();
       await expect.poll(() => giveBack.isEnabled()).toBe(true);
       await expect.poll(currentSizePainted).toBe(true);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
       const previousWheels = browserInput.filter(
         ({ type }) => type === 'wheel',
       ).length;
@@ -919,6 +972,8 @@ suite('installed employee topbar and native Start', () => {
         wheelAckGate = undefined;
       }
 
+      await expect.poll(currentSizePainted).toBe(true);
+      await expect.poll(() => refresh.isEnabled()).toBe(true);
       dropNextReturn = true;
       const lastAck = Promise.withResolvers<void>();
       const inputsBeforeReturn = browserInput.length;
@@ -926,8 +981,8 @@ suite('installed employee topbar and native Start', () => {
       try {
         await scroll([120]);
         await expect
-          .poll(() => browserInput.length)
-          .toBe(inputsBeforeReturn + 1);
+          .poll(() => browserInput.slice(inputsBeforeReturn))
+          .toEqual([expect.objectContaining({ type: 'wheel', dy: 120 })]);
         await giveBack.click();
         expect(await giveBack.isDisabled()).toBe(true);
         await settle(page);

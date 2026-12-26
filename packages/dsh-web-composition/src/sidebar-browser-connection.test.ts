@@ -68,8 +68,10 @@ function stubSidebarSocket() {
   class FakeSocket {
     static OPEN = 1;
     static CLOSING = 2;
-    readonly readyState = 1;
-    close() {}
+    readyState = FakeSocket.OPEN;
+    close() {
+      this.readyState = FakeSocket.CLOSING;
+    }
     send(message: string) {
       sent.push(JSON.parse(message));
     }
@@ -118,6 +120,7 @@ function sidebarEvents() {
     ready: vi.fn(),
     viewport: vi.fn(),
     painted: vi.fn(),
+    inputAvailable: vi.fn(),
     zoomAvailable: vi.fn(),
     point: vi.fn(),
     notice: vi.fn(),
@@ -181,6 +184,7 @@ it('discards an older decode and refuses input until the new viewport is painted
     } as unknown as ImageBitmap;
     fresh.resolve(image);
     await expect.poll(() => drawImage.mock.calls.length).toBe(1);
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
     const rect = renderer.paintedRect();
     expect(rect).toEqual({ left: 100, top: 0, width: 200, height: 400 });
     expect(sidebarBrowserPoint(rect, 50, 200)).toBeNull();
@@ -233,6 +237,7 @@ it('discards an older decode and refuses input until the new viewport is painted
     json({ kind: 'ack', seq: 5 });
     expect(renderer.input({ type: 'move', x: 0.5, y: 0.5 })).toBe(true);
     expect(renderer.input({ type: 'refresh' })).toBe(true);
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(false);
     expect(renderer.paintedRect()).toBeNull();
     expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(false);
     json({ kind: 'ack', seq: 6 });
@@ -248,77 +253,100 @@ it('discards an older decode and refuses input until the new viewport is painted
       viewport: { width: 390, height: 780, viewportRevision: 4, zoom: 1 },
     });
     expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(false);
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(false);
     expect(sent.at(-1)).toMatchObject({ seq: 7 });
     decode.mockResolvedValueOnce(image);
     frame(4);
     await expect.poll(() => drawImage.mock.calls.length).toBe(3);
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
     expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(true);
     expect(sent.at(-1)).toMatchObject({ seq: 8, viewportRevision: 4 });
+    json({ kind: 'ack', seq: 8 });
+
+    socket.onmessage?.({ data: '{' });
+    expect(socket.readyState).toBe(WebSocket.CLOSING);
+    expect(events.disconnected).not.toHaveBeenCalled();
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(false);
+    expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
+    expect(renderer.input({ type: 'refresh' })).toBe(false);
   } finally {
     renderer.close();
   }
 });
 
-it('retries a busy viewport after composition and coalesces a newer target while waiting', async () => {
-  vi.useFakeTimers();
-  const { sent, socket, json } = stubSidebarSocket();
-  vi.stubGlobal(
-    'createImageBitmap',
-    vi.fn(async () => ({ width: 640, height: 360, close() {} })),
-  );
-  const canvas = {
-    width: 0,
-    height: 0,
-    getContext: () => ({ drawImage() {} }),
-  } as unknown as HTMLCanvasElement;
-  const events = sidebarEvents();
-  const renderer = connectSidebarBrowser(selection, view, canvas, events);
-  const portrait = { width: 390, height: 780 };
-  const larger = { width: 520, height: 950 };
-  try {
-    json({
-      kind: 'state',
-      view,
-      viewport: { width: 1280, height: 720, viewportRevision: 1 },
-    });
-    deliverFrame(socket, 1);
-    await vi.advanceTimersByTimeAsync(0);
-    expect(renderer.input({ type: 'composition', text: 'ni' })).toBe(true);
-    json({ kind: 'ack', seq: 1 });
-    renderer.resize(portrait);
-    expect(sent).toHaveLength(1);
-    expect(renderer.input({ type: 'commit', text: '你' })).toBe(true);
-    json({ kind: 'ack', seq: 2 });
-    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 3, size: portrait });
-    json({ kind: 'viewport', seq: 3, failed: true });
-    await vi.advanceTimersByTimeAsync(99);
-    expect(sent).toHaveLength(3);
-    await vi.advanceTimersByTimeAsync(1);
-    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 4, size: portrait });
-    renderer.resize(larger);
-    json({ kind: 'viewport', seq: 4, failed: true });
-    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 5, size: larger });
-    json({
-      kind: 'viewport',
-      seq: 5,
-      viewport: { ...larger, viewportRevision: 2 },
-    });
-    expect(events.viewport).toHaveBeenLastCalledWith({
-      ...larger,
-      viewportRevision: 2,
-      zoom: 1,
-    });
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(sent).toHaveLength(5);
-    renderer.resize(portrait);
-    json({ kind: 'viewport', seq: 6, failed: true });
-    renderer.close();
-    await vi.advanceTimersByTimeAsync(5000);
-    expect(sent).toHaveLength(6);
-  } finally {
-    renderer.close();
-  }
-});
+it.each([{ type: 'commit', text: '你' }, { type: 'blur' }] as const)(
+  'retries a busy viewport after composition ends with $type and coalesces a newer target while waiting',
+  async (endComposition) => {
+    vi.useFakeTimers();
+    const { sent, socket, json } = stubSidebarSocket();
+    vi.stubGlobal(
+      'createImageBitmap',
+      vi.fn(async () => ({ width: 640, height: 360, close() {} })),
+    );
+    const canvas = {
+      width: 0,
+      height: 0,
+      getContext: () => ({ drawImage() {} }),
+    } as unknown as HTMLCanvasElement;
+    const events = sidebarEvents();
+    const renderer = connectSidebarBrowser(selection, view, canvas, events);
+    const portrait = { width: 390, height: 780 };
+    const larger = { width: 520, height: 950 };
+    try {
+      json({
+        kind: 'state',
+        view,
+        viewport: { width: 1280, height: 720, viewportRevision: 1 },
+      });
+      deliverFrame(socket, 1);
+      await vi.advanceTimersByTimeAsync(0);
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
+      expect(renderer.input({ type: 'composition', text: 'ni' })).toBe(true);
+      json({ kind: 'ack', seq: 1 });
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
+      renderer.resize(portrait);
+      expect(sent).toHaveLength(1);
+      expect(renderer.input(endComposition)).toBe(true);
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
+      json({ kind: 'ack', seq: 2 });
+      expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 3, size: portrait });
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(false);
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
+      json({ kind: 'viewport', seq: 3, failed: true });
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
+      await vi.advanceTimersByTimeAsync(99);
+      expect(sent).toHaveLength(3);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 4, size: portrait });
+      renderer.resize(larger);
+      json({ kind: 'viewport', seq: 4, failed: true });
+      expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 5, size: larger });
+      json({
+        kind: 'viewport',
+        seq: 5,
+        viewport: { ...larger, viewportRevision: 2 },
+      });
+      expect(events.viewport).toHaveBeenLastCalledWith({
+        ...larger,
+        viewportRevision: 2,
+        zoom: 1,
+      });
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(sent).toHaveLength(5);
+      renderer.resize(portrait);
+      json({ kind: 'viewport', seq: 6, failed: true });
+      renderer.close();
+      await vi.advanceTimersByTimeAsync(5000);
+      expect(sent).toHaveLength(6);
+    } finally {
+      renderer.close();
+    }
+  },
+);
 
 it('caps retries for an unchanged target and keeps the last frame visible', async () => {
   vi.useFakeTimers();
@@ -342,10 +370,14 @@ it('caps retries for an unchanged target and keeps the last frame visible', asyn
       view,
       viewport: { width: 1280, height: 720, viewportRevision: 1 },
     });
+    expect(events.inputAvailable).not.toHaveBeenCalledWith(true);
+    expect(renderer.input({ type: 'refresh' })).toBe(false);
+    expect(sent).toHaveLength(0);
     deliverFrame(socket, 1);
     await vi.advanceTimersByTimeAsync(0);
     const painted = renderer.paintedRect();
     expect(painted).not.toBeNull();
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
     expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
     events.painted.mockClear();
 
@@ -353,9 +385,12 @@ it('caps retries for an unchanged target and keeps the last frame visible', asyn
     for (const [index, delay] of [100, 200, 400, 800, 1600].entries()) {
       const seq = index + 1;
       expect(sent.at(-1)).toEqual({ kind: 'viewport', seq, size: portrait });
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(false);
       expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
+      expect(renderer.input({ type: 'refresh' })).toBe(false);
       expect(renderer.input({ type: 'zoom', scale: 1.25 })).toBe(false);
       json({ kind: 'viewport', seq, failed: true });
+      expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
       expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
       await vi.advanceTimersByTimeAsync(delay - 1);
       expect(sent).toHaveLength(seq);
@@ -367,6 +402,7 @@ it('caps retries for an unchanged target and keeps the last frame visible', asyn
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sent).toHaveLength(6);
     expect(events.painted).not.toHaveBeenCalledWith(false);
+    expect(events.inputAvailable).toHaveBeenLastCalledWith(true);
     expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
     expect(renderer.paintedRect()).toEqual(painted);
 
