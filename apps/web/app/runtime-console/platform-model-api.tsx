@@ -488,6 +488,7 @@ export function PlatformModelApiPanel(
   const [authOpen, setAuthOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
+  const [removeError, setRemoveError] = useState('');
   const [loadError, setLoadError] = useState('');
   const request = useRef<AbortController | null>(null);
   const authButton = useRef<HTMLSpanElement>(null);
@@ -632,6 +633,7 @@ export function PlatformModelApiPanel(
                 disabled={locked || Boolean(loadError)}
                 onClick={() => {
                   setNotice('');
+                  setRemoveError('');
                   if (state)
                     setRemove({ record: row, revision: state.revision });
                 }}
@@ -714,10 +716,7 @@ export function PlatformModelApiPanel(
         <AdminDialog
           title="删除提供商"
           busy={busy}
-          onClose={() => {
-            setRemove(null);
-            setNotice('');
-          }}
+          onClose={() => setRemove(null)}
         >
           <p>
             删除 {providerName(remove.record.id)} 后，该提供商的 API
@@ -725,31 +724,29 @@ export function PlatformModelApiPanel(
             {state?.defaultModel?.provider === remove.record.id &&
               '平台默认工作模型也会清空。'}
           </p>
-          {notice && (
+          {removeError && (
             <p role="alert" className={css.error}>
-              {notice}
+              {removeError}
             </p>
           )}
           <div className={css.actions}>
             <AdminButton
               data-autofocus
               disabled={busy}
-              onClick={() => {
-                setRemove(null);
-                setNotice('');
-              }}
+              onClick={() => setRemove(null)}
             >
               取消
             </AdminButton>
             <AdminButton
               variant="danger"
               disabled={busy}
-              onClick={() =>
+              onClick={() => {
+                setRemoveError('');
                 void save(
                   { action: 'delete', provider: remove.record.id },
                   remove.revision,
-                ).catch((error) => setNotice(errorText(error)))
-              }
+                ).catch((error) => setRemoveError(errorText(error)));
+              }}
             >
               确认删除
             </AdminButton>

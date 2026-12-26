@@ -2523,6 +2523,15 @@ describe('sealed account Goal RPC', () => {
 describe('account command catalog, office preview, and publication terminal mux', () => {
   afterEach(() => vi.restoreAllMocks());
 
+  const platformModelAdapter = {
+    origin: 'http://localhost',
+    capability: 'test',
+    provider: 'openai-codex',
+    model: 'gpt-6.2-sol',
+    modelInfo: { id: 'gpt-6.2-sol', provider: 'openai-codex', name: 'Sol' },
+    accountModelSelection: { connectionId: 'codex', platformApi: true },
+  } satisfies NativeWebModelAdapter;
+
   async function setupCarrier(
     options: { goalEnabled?: boolean; adapter?: NativeWebModelAdapter } = {},
   ) {
@@ -2909,16 +2918,7 @@ describe('account command catalog, office preview, and publication terminal mux'
         };
       }),
     );
-    const f = await setupCarrier({
-      adapter: {
-        origin: 'http://localhost',
-        capability: 'test',
-        provider: 'openai-codex',
-        model: 'gpt-6.2-sol',
-        modelInfo: { id: 'gpt-6.2-sol', provider: 'openai-codex', name: 'Sol' },
-        accountModelSelection: { connectionId: 'codex', platformApi: true },
-      },
-    });
+    const f = await setupCarrier({ adapter: platformModelAdapter });
     f.invokePage.mockResolvedValueOnce({
       value: {
         default: { provider: 'deepseek', model: 'deepseek-v4-pro' },
@@ -2957,6 +2957,126 @@ describe('account command catalog, office preview, and publication terminal mux'
       await f.carrier.close();
     }
   });
+
+  it.each([
+    {
+      provider: 'openai',
+      model: 'gpt-4.1',
+      hasEfforts: false,
+      nativeDefault: undefined,
+    },
+    {
+      provider: 'openai',
+      model: 'gpt-5-pro',
+      hasEfforts: true,
+      nativeDefault: undefined,
+    },
+    {
+      provider: 'anthropic',
+      model: 'claude-sonnet-4-6',
+      hasEfforts: true,
+      nativeDefault: 'off',
+    },
+  ] as const)(
+    'publishes $provider/$model with native default reasoning and the durable proof',
+    async ({ provider, model, hasEfforts, nativeDefault }) => {
+      const reasoning = (await readPlatformModelCatalog()).models
+        .get(provider)
+        ?.find(({ id }) => id === model)?.reasoning;
+      const levels = reasoning?.efforts.map(({ id }) => id) ?? [];
+      expect(levels.length > 0).toBe(hasEfforts);
+      expect(reasoning?.defaultEffort).toBe(nativeDefault);
+
+      const connectionId = randomUUID();
+      const reasoningEffort = nativeDefault ?? PLATFORM_MODEL_DEFAULT_EFFORT;
+      const proof = {
+        connectionId,
+        credentialRevision: 2,
+        provider,
+        model,
+        efforts: [reasoningEffort],
+      };
+      vi.spyOn(database, 'readDEntryAccountModelSelection').mockResolvedValue({
+        connectionId,
+        revision: 3,
+        selected: { provider, model, reasoningEffort },
+      });
+      vi.spyOn(database, 'readDEntryAccountModelPool').mockResolvedValue([
+        {
+          ...proof,
+          efforts: [...new Set([...levels, reasoningEffort])],
+          defaultEffort: reasoningEffort,
+          explicitPolicy: false,
+        },
+      ]);
+      const f = await setupCarrier({ adapter: platformModelAdapter });
+      const target = f.carrierRoot;
+      f.carrier.didPublishDirectory?.({
+        revision: 1,
+        roots: [target],
+      } as DEntryAccountDirectory);
+      const stop = deferred<void>();
+      const projected = vi.fn();
+      const mux = f.carrier
+        .mux({
+          signal: f.life.signal,
+          current: async () => f.context,
+          publication: true,
+          publish: vi.fn(),
+          async send(raw, _assertObserved, _caller, _publish, sources) {
+            const { value } = JSON.parse(raw);
+            const selection = value?.changes?.find(
+              ({ key }: { key: string }) => key === 'modelSelection',
+            );
+            if (selection) projected(selection.val, sources);
+          },
+          incoming: (async function* () {
+            yield {
+              type: 'open' as const,
+              streamId: 'model-control',
+              endpoint: 'session/control',
+              payload: { args: {} },
+            };
+            await stop.promise;
+          })(),
+        })
+        .catch((error: unknown) => {
+          if (!f.life.signal.aborted) throw error;
+        });
+      try {
+        await vi.waitFor(() =>
+          expect(f.terminalStreamControllers).toHaveLength(1),
+        );
+        f.terminalStreamControllers[0]!.push({
+          type: 'baseline',
+          value: { projections: {} },
+        });
+        await vi.waitFor(() => expect(projected).toHaveBeenCalledOnce());
+        expect(projected).toHaveBeenCalledWith(
+          {
+            next: {
+              provider,
+              model,
+              ...(nativeDefault && { reasoningEffort: nativeDefault }),
+            },
+            lastUsed: null,
+          },
+          [
+            expect.objectContaining({
+              nativeSessionId: target.nativeSessionId,
+              modelSelectionRevision: 3,
+              modelRoutes: [proof],
+            }),
+          ],
+        );
+      } finally {
+        stop.resolve();
+        f.life.abort();
+        await mux;
+        await f.carrier.close();
+      }
+    },
+  );
 
   it('publishes final timing and usage together under the direct child pin', async () => {
     const f = await setupCarrier();

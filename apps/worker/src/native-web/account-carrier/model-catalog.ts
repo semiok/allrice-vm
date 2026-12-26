@@ -159,7 +159,7 @@ export function createAccountModelCatalog(
         : undefined;
     captureDEntryAccountPublicationSource(() => ({
       ...rootSource(target),
-      modelRoutes: allowedDefault ? [...choices, allowedDefault] : choices,
+      modelRoutes: choices,
     }));
     const reasoningEffort = nativeAccountEffort(defaultReasoningEffort);
     return codec.parse({

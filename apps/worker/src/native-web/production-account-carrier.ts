@@ -122,6 +122,7 @@ import {
   isAccountPreviewEndpoint,
 } from './account-workspace-preview.js';
 import { accountResponseGuard } from './account-response-guard.js';
+import { nativeAccountModel } from './account-capabilities/model-wire.js';
 import { accountDraftSkillRevision } from './account-capabilities/skill-history.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
@@ -3498,7 +3499,9 @@ export function createProductionAccountCarrier(
                                 streamId,
                                 value: modelProjection(
                                   sessionId,
-                                  chosen?.selected ?? null,
+                                  chosen
+                                    ? nativeAccountModel(chosen.selected)
+                                    : null,
                                 ),
                               },
                               undefined,
