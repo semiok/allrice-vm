@@ -8,6 +8,7 @@ import {
   loginLandingSessionParam,
   type RequestContext,
 } from '@allrice/contracts';
+import { PLATFORM_MODEL_DEFAULT_EFFORT } from '@allrice/contracts/platform-model-api';
 import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
@@ -6552,6 +6553,112 @@ it.each([false, true])(
       });
       expect(invalid.status).toBe(403);
       expect(rpc).toHaveBeenCalledTimes(5);
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
+it.each(['gpt-5-pro', 'gpt-4.1'] as const)(
+  'uses the latest no-effort %s selection when admitting the first prompt',
+  async (model) => {
+    const f = fixture();
+    f.bootstrap.directory.workspace.sessions[0]!.awaitingFirstPrompt = true;
+    f.publishMux(f.socket(), f.connectionId, {
+      ...f.bootstrap.directory,
+      revision: 2,
+    });
+    const root = f.workbench.getDirectory()!.roots[0]!;
+    const requestId = crypto.randomUUID();
+    const taskId = crypto.randomUUID();
+    const firstSelection = {
+      provider: 'openai',
+      model: 'gpt-5-pro',
+      reasoningEffort: 'high',
+    };
+    const nativeSelection = { provider: 'openai', model };
+    const saved = {
+      ...nativeSelection,
+      revision: 2,
+      reasoningEffort: PLATFORM_MODEL_DEFAULT_EFFORT,
+    };
+    const original = fetch;
+    const admitted = vi.fn();
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (body.endpoint === 'session/selectModel') {
+        const { rpcId } = JSON.parse(body.envelope);
+        const first = rpcId === 'initial-high';
+        return Response.json(
+          {
+            type: 'server-response',
+            rpcId,
+            result: {
+              ok: true,
+              value: { selected: first ? firstSelection : nativeSelection },
+            },
+          },
+          {
+            headers: {
+              [accountModelSelectionRevisionHeader]: first ? '1' : '2',
+            },
+          },
+        );
+      }
+      if (body.endpoint === 'session/prompt') {
+        if (body.promptReceipt)
+          return Response.json({
+            type: 'server-response',
+            rpcId: 'selected-first-prompt',
+            result: { ok: true, value: { accepted: true } },
+          });
+        admitted(body.draftModel);
+        const draft = body.draftModel;
+        if (
+          draft?.revision !== saved.revision ||
+          draft?.provider !== saved.provider ||
+          draft?.model !== saved.model ||
+          draft?.reasoningEffort !== saved.reasoningEffort
+        )
+          return Response.json(
+            { error: { code: 'ENTRY_PROMPT_NOT_ACCEPTED' } },
+            { status: 409 },
+          );
+        return Response.json({ taskId, requestId }, { status: 202 });
+      }
+      return original(url, init);
+    });
+    const select = (rpcId: string, selection: typeof nativeSelection) =>
+      f.transport.fetch('api/session/selectModel', {
+        method: 'POST',
+        body: rpcEnvelope('session/selectModel', rpcId, {
+          request: { sessionId: f.first.nativeSessionId, ...selection },
+        }),
+      });
+    try {
+      await select('initial-high', firstSelection);
+      const reply = await select('native-default', nativeSelection);
+      expect((await reply.json()).result.value.selected).toEqual(
+        nativeSelection,
+      );
+      expect(f.workbench.firstPrompt!.begin(root, requestId, '首条消息')).toBe(
+        true,
+      );
+      f.workbench.captureDraftSelection!(root)(requestId);
+      const response = await f.transport.fetch('api/session/prompt', {
+        method: 'POST',
+        body: rpcEnvelope('session/prompt', 'selected-first-prompt', {
+          request: {
+            sessionId: f.first.nativeSessionId,
+            requestId,
+            content: [{ type: 'text', text: '首条消息' }],
+          },
+        }),
+      });
+      expect(admitted).toHaveBeenCalledExactlyOnceWith(saved);
+      expect(await response.json()).toMatchObject({
+        result: { ok: true, value: { accepted: true } },
+      });
     } finally {
       f.cancel();
     }

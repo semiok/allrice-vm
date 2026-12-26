@@ -47,6 +47,10 @@ import {
   type EmployeeInstance,
   type DEntrySelectionInput,
 } from '@allrice/contracts';
+import {
+  isPlatformModelApiProvider,
+  PLATFORM_MODEL_DEFAULT_EFFORT,
+} from '@allrice/contracts/platform-model-api';
 import type {
   AccountNativeDraftView,
   AdoptDraftView,
@@ -7588,8 +7592,14 @@ export function createAccountWorkbenchBrowser(
                   .clone()
                   .json()
                   .catch(() => undefined);
+                const selected = frame?.result?.value?.selected;
                 const model = DEntryDraftModelSchema.safeParse({
-                  ...frame?.result?.value?.selected,
+                  ...selected,
+                  ...(typeof selected?.provider === 'string' &&
+                    isPlatformModelApiProvider(selected.provider) &&
+                    selected.reasoningEffort === undefined && {
+                      reasoningEffort: PLATFORM_MODEL_DEFAULT_EFFORT,
+                    }),
                   revision,
                 });
                 if (
