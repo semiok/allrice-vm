@@ -118,6 +118,7 @@ export async function startBrowserControlDriver(
         password: proxy.password,
       },
       args: [
+        '--lang=zh-CN',
         '--disable-quic',
         '--disable-features=DnsOverHttps',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -141,6 +142,7 @@ export async function startBrowserControlDriver(
       }
     }
     context = await browser.newContext({
+      locale: 'zh-CN',
       acceptDownloads: options.profile.allowDownloads,
       serviceWorkers: 'block',
       viewport: { width: 1280, height: 720 },
@@ -200,6 +202,7 @@ export async function startBrowserControlDriver(
       observeText: (fence) => run(() => renderer.observeText(fence)),
       perform: (...args) => run(() => renderer.perform(...args)),
       input: (event) => run(() => renderer.input(event)),
+      resizeViewport: (size) => run(() => renderer.resizeViewport(size)),
       close,
     };
   } catch (error) {

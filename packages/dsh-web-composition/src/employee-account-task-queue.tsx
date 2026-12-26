@@ -4,12 +4,13 @@ import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account
 import type {
   SessionEventSource,
   SessionEventWindow,
+  SessionFace,
 } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
   PropsRenderFactories,
   PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots';
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import {
   useCallback,
   useEffect,
@@ -107,6 +108,27 @@ type ConversationSendServiceLike = {
   resolveDraftAttachments?(ids: readonly string[]): readonly unknown[];
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
 };
+
+const independentSends = new WeakSet<AbortSignal>();
+
+/** A request confirmed outside the Composer still uses the native Host
+ * submission and its receipt. Its signal identifies a separate draft. */
+export async function submitEmployeeSessionRequest(
+  conversation: Context['conversation'],
+  session: SessionFace,
+  text: string,
+  authority: AbortSignal,
+) {
+  const sender = conversation as typeof conversation &
+    Pick<ConversationController, 'sendSession'>;
+  const signal = AbortSignal.any([authority]);
+  independentSends.add(signal);
+  try {
+    return await sender.sendSession(session, text, [], 'queue', signal);
+  } finally {
+    independentSends.delete(signal);
+  }
+}
 
 export type SessionTaskQueueRefreshHandle = Readonly<{
   refreshNow(): void;
@@ -403,8 +425,11 @@ export function bindCancelledQueuedPromptConvergence(
         !first?.tracker.wasAccepted(root)
           ? first?.tracker
           : undefined;
+      const independent = signal && independentSends.has(signal);
       const capture =
-        track && root ? first?.captureDraftSelection?.(root) : undefined;
+        track && root && !independent
+          ? first?.captureDraftSelection?.(root)
+          : undefined;
       let verifiedSkills: readonly DEntryDraftSkill[] | undefined;
       if (root && view && first) {
         const authority = first.tracker.readAuthority(root);
@@ -421,7 +446,9 @@ export function bindCancelledQueuedPromptConvergence(
           return { kind: 'error', text: '当前会话的发送权限已变化。' };
         if (!ready)
           return { kind: 'error', text: '暂时无法读取任务队列，请重试。' };
-        const verification = first.verifyDraft?.(view, signal);
+        const verification = independent
+          ? undefined
+          : first.verifyDraft?.(view, signal);
         const verified =
           typeof verification === 'object' ? await verification : verification;
         if (
@@ -542,6 +569,8 @@ export function bindCancelledQueuedPromptConvergence(
                 return await dispatched;
               } catch (error) {
                 if (error instanceof CancelledQueuedPromptError) {
+                  if (independent)
+                    return { kind: 'error', text: '打开浏览器的请求已取消。' };
                   submissionHandle?.abandon();
                 }
                 throw error;

@@ -1,4 +1,4 @@
-import type { ReactNode } from 'react';
+import { useCallback, type ReactNode } from 'react';
 import css from './employee-panels.module.css';
 
 export function EmployeePanelSurface({
@@ -14,5 +14,21 @@ export function EmployeePanelSurface({
     <div className={`${css.surface} ${css[part]}`} hidden={hidden}>
       {children}
     </div>
+  );
+}
+
+/** DockKit owns the tab element. The marker scopes its desktop layout to the
+ * browser title contributed through the native title seat. */
+export function EmployeeBrowserTabTitle({ children }: { children: ReactNode }) {
+  const markTab = useCallback((title: HTMLSpanElement | null) => {
+    const tab = title?.closest('[data-dockkit-tab]');
+    if (!tab) return;
+    tab.classList.add(css.browserTabChrome);
+    return () => tab.classList.remove(css.browserTabChrome);
+  }, []);
+  return (
+    <span ref={markTab} data-allrice-browser-tab-title>
+      {children}
+    </span>
   );
 }

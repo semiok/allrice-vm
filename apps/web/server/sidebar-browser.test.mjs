@@ -257,7 +257,18 @@ describe('sidebar browser Web host transport', () => {
             );
             return;
           }
-          const bytes = Buffer.from([0, 0, 0, fixture.fence, 0xff, 0xd8]);
+          const bytes = Buffer.from([
+            0,
+            0,
+            0,
+            fixture.fence,
+            0,
+            0,
+            0,
+            1,
+            0xff,
+            0xd8,
+          ]);
           peer.send(bytes);
           if (message.kind === 'both')
             peer.send(JSON.stringify({ kind: 'state', view: 'protected' }));
@@ -305,6 +316,7 @@ describe('sidebar browser Web host transport', () => {
         const [frame, binary] = await once(socket, 'message');
         expect(binary).toBe(true);
         expect(frame.readUInt32BE()).toBe(fixture.fence);
+        expect(frame.readUInt32BE(4)).toBe(1);
         const pendingScreen = Promise.withResolvers();
         const releaseScreen = Promise.withResolvers();
         fixture.observe = async () => {

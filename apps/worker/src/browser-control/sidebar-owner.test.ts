@@ -41,7 +41,7 @@ describe('sidebar browser viewer lifetime', () => {
     const first = viewer();
     const connection = await owner.attach(1, first);
     const pending = expect(
-      connection.input({ type: 'composition', text: 'ni' }),
+      connection.input({ type: 'composition', text: 'ni' }, 1),
     ).rejects.toThrow('input ended');
     const finished = vi.fn();
     const replacement = owner.attach(1, viewer());
@@ -61,9 +61,9 @@ describe('sidebar browser viewer lifetime', () => {
     const current = await replacement;
     expect(driver.startScreencast).toHaveBeenCalledTimes(2);
     await expect(
-      connection.input({ type: 'text', text: 'late' }),
+      connection.input({ type: 'text', text: 'late' }, 1),
     ).rejects.toThrow('BROWSER_HUMAN_REQUIRED');
-    await current.input({ type: 'text', text: 'fresh' });
+    await current.input({ type: 'text', text: 'fresh' }, 1);
     expect(driver.input).toHaveBeenCalledTimes(2);
     expect(failure).not.toHaveBeenCalled();
     await current.detach();
@@ -115,7 +115,7 @@ describe('sidebar browser viewer lifetime', () => {
     expect(owner.fence).toBe(1);
     expect(current.stop).not.toHaveBeenCalled();
     expect(abort).not.toHaveBeenCalled();
-    await connection.input({ type: 'text', text: 'continued' });
+    await connection.input({ type: 'text', text: 'continued' }, 1);
     expect(driver.input).toHaveBeenCalledOnce();
     await connection.detach();
   });

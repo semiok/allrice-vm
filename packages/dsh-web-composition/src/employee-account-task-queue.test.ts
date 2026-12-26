@@ -9,6 +9,7 @@ import { describe, expect, it, vi } from 'vitest';
 import {
   bindCancelledQueuedPromptConvergence,
   readNativeFirstPrompt,
+  submitEmployeeSessionRequest,
 } from './employee-account-task-queue';
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
@@ -412,6 +413,77 @@ describe('bindCancelledQueuedPromptConvergence', () => {
       expect(waitForQueue).toHaveBeenCalledOnce();
       expect(begin).not.toHaveBeenCalled();
     } finally {
+      await scope.dispose();
+    }
+  });
+
+  it('submits a browser request through the native queue without reading or releasing the composer draft', async () => {
+    const receipt = Promise.withResolvers<unknown>();
+    const request = vi.fn(() => receipt.promise);
+    const harness = createHarness(request);
+    Object.assign(harness.session, { getSnapshot: () => ({ blank: true }) });
+    const signal = new AbortController().signal;
+    const tracker = {
+      read: () => undefined,
+      readAuthority: () => signal,
+      wasAccepted: () => false,
+      begin: vi.fn(() => true),
+      finish: vi.fn(),
+    } as unknown as AccountFirstPromptTracker;
+    const view = {
+      root: { target: { nativeSessionId: harness.session.sessionId } },
+      signal,
+    } as ReturnType<EmployeeAccountSelection['getSnapshot']>;
+    const verifyDraft = vi.fn(
+      () => 'The existing composer draft needs attention',
+    );
+    const captureDraftSelection = vi.fn();
+    const scope = harness.root.plugin((ctx) =>
+      bindCancelledQueuedPromptConvergence(ctx, undefined, {
+        tracker,
+        selection: { getSnapshot: () => view } as EmployeeAccountSelection,
+        verifyDraft,
+        captureDraftSelection,
+      }),
+    );
+    await scope;
+    const text =
+      '请在云端浏览器中打开 https://example.com/，保持页面打开，交由我操作。';
+    try {
+      let settled = false;
+      const submission = submitEmployeeSessionRequest(
+        harness.conversation as unknown as Parameters<
+          typeof submitEmployeeSessionRequest
+        >[0],
+        harness.session as unknown as Parameters<
+          typeof submitEmployeeSessionRequest
+        >[1],
+        text,
+        signal,
+      ).finally(() => {
+        settled = true;
+      });
+      await vi.waitFor(() => expect(request).toHaveBeenCalledOnce());
+      expect(request).toHaveBeenCalledWith(
+        {
+          requestId: 'req-1',
+          mode: 'queue',
+          content: [{ type: 'text', text }],
+        },
+        expect.any(AbortSignal),
+      );
+      expect(tracker.begin).toHaveBeenCalledWith(view?.root, 'req-1', text);
+      expect(settled).toBe(false);
+      receipt.resolve({ ok: true, value: { accepted: true } });
+      await expect(submission).resolves.toEqual({ kind: 'success' });
+      expect(verifyDraft).not.toHaveBeenCalled();
+      expect(captureDraftSelection).not.toHaveBeenCalled();
+      expect(harness.released).toEqual([]);
+      expect(
+        harness.conversation.resolveDraftAttachments(['att-1', 'att-2']),
+      ).toHaveLength(2);
+    } finally {
+      receipt.resolve({ ok: true });
       await scope.dispose();
     }
   });

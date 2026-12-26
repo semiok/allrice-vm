@@ -64,3 +64,23 @@
   min-height: 0;
   position: relative;
 }
+
+@media (width >= 768px) {
+  .browserTabChrome:has([data-allrice-browser-tab-title]) {
+    gap: var(--ar-space-1);
+    padding-inline-end: var(--ar-space-1);
+  }
+
+  .browserTabChrome
+    :global([data-dockkit-tab-title]):has([data-allrice-browser-tab-title]) {
+    display: block;
+    mask-image: none;
+    text-overflow: ellipsis;
+  }
+
+  .browserTabChrome:has([data-allrice-browser-tab-title])
+    > :global([data-dockkit-tab-close]) {
+    position: static;
+    flex: none;
+  }
+}

@@ -5,12 +5,18 @@ import {
   accountEntrySessionHeader,
   sessionRevocationReasonHeader,
   UuidSchema,
+  fitSidebarBrowserViewport,
+  sidebarBrowserFrameHeaderBytes,
+  sidebarBrowserFrameBytes,
   sidebarBrowserSocketPath,
   sidebarBrowserView,
   sidebarBrowserViewerReplaced,
+  sidebarBrowserViewport,
   type SidebarBrowserControl,
   type SidebarBrowserInput,
   type SidebarBrowserView,
+  type SidebarBrowserViewport,
+  type SidebarBrowserViewportSize,
 } from '@allrice/contracts';
 
 export type SidebarSelection = {
@@ -158,6 +164,34 @@ export function sidebarBrowserStatus(
   };
 }
 
+type PaintedRect = { left: number; top: number; width: number; height: number };
+
+export function sidebarBrowserPoint(
+  rect: PaintedRect | null,
+  clientX: number,
+  clientY: number,
+) {
+  if (!rect || rect.width <= 0 || rect.height <= 0) return null;
+  const x = (clientX - rect.left) / rect.width;
+  const y = (clientY - rect.top) / rect.height;
+  return x >= 0 && x <= 1 && y >= 0 && y <= 1 ? { x, y } : null;
+}
+
+function paintedRect(canvas: HTMLCanvasElement): PaintedRect | null {
+  const bounds = canvas.getBoundingClientRect();
+  if (!bounds.width || !bounds.height || !canvas.width || !canvas.height)
+    return null;
+  const aspect = canvas.width / canvas.height;
+  const width = Math.min(bounds.width, bounds.height * aspect);
+  const height = Math.min(bounds.height, bounds.width / aspect);
+  return {
+    left: bounds.left + (bounds.width - width) / 2,
+    top: bounds.top + (bounds.height - height) / 2,
+    width,
+    height,
+  };
+}
+
 /** The renderer holds one in-flight decode and one recent replacement. Input
  * belongs to this socket only and is cleared on every fence change or close. */
 export function connectSidebarBrowser(
@@ -166,7 +200,7 @@ export function connectSidebarBrowser(
   canvas: HTMLCanvasElement,
   events: {
     ready(view: SidebarBrowserView): void;
-    painted(): void;
+    painted(current: boolean): void;
     point(x: number, y: number): void;
     notice(text: string): void;
     disconnected(replaced: boolean): void;
@@ -183,16 +217,29 @@ export function connectSidebarBrowser(
   let ready = false;
   let seq = 0;
   let awaiting = 0;
-  let latest: Blob | undefined;
+  let resizing = 0;
+  let viewport: SidebarBrowserViewport | undefined;
+  let requestedViewport: SidebarBrowserViewportSize | undefined;
+  let paintedRevision = 0;
+  let composing = false;
+  let latest: { data: Blob; revision: number } | undefined;
   let decoding = false;
   const input: SidebarBrowserInput[] = [];
   let control: SidebarBrowserControl | undefined;
   let controlInFlight = false;
+
+  const hasCurrentPaint = () =>
+    Boolean(
+      viewport && paintedRevision === viewport.viewportRevision && !resizing,
+    );
+
   function transmit() {
     if (
       disposed ||
       !ready ||
+      !viewport ||
       awaiting ||
+      resizing ||
       controlInFlight ||
       ws.readyState !== WebSocket.OPEN
     )
@@ -200,16 +247,37 @@ export function connectSidebarBrowser(
     const next = input.shift();
     if (next) {
       awaiting = ++seq;
-      ws.send(JSON.stringify({ kind: 'input', seq, input: next }));
+      ws.send(
+        JSON.stringify({
+          kind: 'input',
+          seq,
+          input: next,
+          viewportRevision: viewport.viewportRevision,
+        }),
+      );
     } else if (control) {
       controlInFlight = true;
       ws.send(JSON.stringify({ kind: 'control', control }));
       control = undefined;
+    } else if (requestedViewport && !composing) {
+      const size = requestedViewport;
+      requestedViewport = undefined;
+      if (viewport.width === size.width && viewport.height === size.height)
+        return;
+      resizing = ++seq;
+      events.painted(false);
+      ws.send(JSON.stringify({ kind: 'viewport', seq, size }));
     }
   }
+
   function reset() {
     ready = false;
     awaiting = 0;
+    resizing = 0;
+    viewport = undefined;
+    requestedViewport = undefined;
+    paintedRevision = 0;
+    composing = false;
     controlInFlight = false;
     input.length = 0;
     control = undefined;
@@ -217,21 +285,66 @@ export function connectSidebarBrowser(
     canvas.width = 0;
     canvas.height = 0;
   }
+
+  function applyViewport(next: SidebarBrowserViewport) {
+    if (viewport && next.viewportRevision <= viewport.viewportRevision) {
+      if (
+        next.viewportRevision === viewport.viewportRevision &&
+        (next.width !== viewport.width || next.height !== viewport.height)
+      )
+        ws.close();
+      return;
+    }
+    viewport = next;
+    if (latest && latest.revision < next.viewportRevision) latest = undefined;
+    paintedRevision = 0;
+    canvas.width = 0;
+    canvas.height = 0;
+    events.painted(false);
+  }
+
   async function paint() {
     const frame = latest;
-    if (!frame || decoding || disposed) return;
+    if (
+      !frame ||
+      decoding ||
+      disposed ||
+      !ready ||
+      resizing ||
+      frame.revision !== viewport?.viewportRevision
+    )
+      return;
     latest = undefined;
     decoding = true;
     try {
-      const image = await createImageBitmap(frame);
+      const image = await createImageBitmap(frame.data);
       try {
-        if (disposed || !ready) return;
+        if (
+          disposed ||
+          !ready ||
+          resizing ||
+          frame.revision !== viewport?.viewportRevision
+        )
+          return;
+        if (
+          image.width > 960 ||
+          image.height > 960 ||
+          image.width * image.height > 960 * 540 ||
+          Math.abs(
+            image.width * viewport.height - image.height * viewport.width,
+          ) >
+            2 * Math.max(viewport.width, viewport.height)
+        )
+          return;
         if (canvas.width !== image.width || canvas.height !== image.height) {
           canvas.width = image.width;
           canvas.height = image.height;
         }
-        canvas.getContext('2d', { alpha: false })?.drawImage(image, 0, 0);
-        events.painted();
+        const context = canvas.getContext('2d', { alpha: false });
+        if (!context) return;
+        context.drawImage(image, 0, 0);
+        paintedRevision = frame.revision;
+        events.painted(true);
       } finally {
         image.close();
       }
@@ -246,10 +359,28 @@ export function connectSidebarBrowser(
   ws.onmessage = ({ data }: MessageEvent<ArrayBuffer | string>) => {
     if (disposed) return;
     if (data instanceof ArrayBuffer) {
-      if (data.byteLength < 6 || new DataView(data).getUint32(0) !== view.fence)
+      if (
+        data.byteLength < sidebarBrowserFrameHeaderBytes + 2 ||
+        data.byteLength >
+          sidebarBrowserFrameHeaderBytes + sidebarBrowserFrameBytes
+      )
         return;
-      latest = new Blob([data.slice(4)], { type: 'image/jpeg' });
-      if (ready) void paint();
+      const header = new DataView(data);
+      const revision = header.getUint32(4);
+      if (
+        header.getUint32(0) !== view.fence ||
+        !revision ||
+        (viewport && revision < viewport.viewportRevision) ||
+        (latest && revision < latest.revision)
+      )
+        return;
+      latest = {
+        data: new Blob([data.slice(sidebarBrowserFrameHeaderBytes)], {
+          type: 'image/jpeg',
+        }),
+        revision,
+      };
+      void paint();
       return;
     }
     try {
@@ -258,10 +389,23 @@ export function connectSidebarBrowser(
         const state = sidebarBrowserView.parse(message.view);
         if (state.id !== view.id || state.fence !== view.fence) return;
         if (!ready) {
+          applyViewport(sidebarBrowserViewport.parse(message.viewport));
           ready = true;
-          events.ready(state);
-          void paint();
-        } else events.ready(state);
+        }
+        events.ready(state);
+        void paint();
+        transmit();
+      } else if (
+        message.kind === 'viewport' &&
+        resizing &&
+        resizing === message.seq
+      ) {
+        resizing = 0;
+        if (!message.failed)
+          applyViewport(sidebarBrowserViewport.parse(message.viewport));
+        if (hasCurrentPaint()) events.painted(true);
+        void paint();
+        transmit();
       } else if (message.kind === 'ack' && awaiting === message.seq) {
         awaiting = 0;
         if (message.failed) {
@@ -269,7 +413,11 @@ export function connectSidebarBrowser(
           events.notice('此次输入未确认，请核对页面。');
         }
         transmit();
-      } else if (message.kind === 'point' && ready) {
+      } else if (
+        message.kind === 'point' &&
+        hasCurrentPaint() &&
+        message.viewportRevision === viewport?.viewportRevision
+      ) {
         events.point(message.x, message.y);
       } else if (message.kind === 'notice') {
         controlInFlight = false;
@@ -298,15 +446,29 @@ export function connectSidebarBrowser(
     events.disconnected(code === sidebarBrowserViewerReplaced);
   };
   return {
+    resize(size: SidebarBrowserViewportSize) {
+      if (disposed || !size.width || !size.height) return;
+      requestedViewport = fitSidebarBrowserViewport(size);
+      transmit();
+    },
+    paintedRect: () => (hasCurrentPaint() ? paintedRect(canvas) : null),
     input(event: SidebarBrowserInput) {
       if (
         !ready ||
+        !hasCurrentPaint() ||
         disposed ||
         control ||
         controlInFlight ||
         ws.readyState !== WebSocket.OPEN
       )
         return;
+      if (event.type === 'composition') composing = Boolean(event.text);
+      if (
+        event.type === 'commit' ||
+        event.type === 'blur' ||
+        event.type === 'click'
+      )
+        composing = false;
       const recent = input.at(-1);
       if (
         (event.type === 'move' || event.type === 'composition') &&

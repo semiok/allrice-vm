@@ -149,10 +149,9 @@
   display: grid;
   place-items: center;
   flex: none;
-  border-radius: 13px;
 }
-.tile.files {
-  background: light-dark(#fff0cb, #b688272b);
+.browser {
+  color: var(--dsw-alias-state-business-primary);
 }
 .chevron {
   display: flex;

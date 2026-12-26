@@ -936,6 +936,7 @@ async function openManagedBrowserPage(input: {
         password: proxy.password,
       },
       args: [
+        '--lang=zh-CN',
         '--disable-quic',
         '--disable-features=DnsOverHttps',
         '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
@@ -965,6 +966,7 @@ async function openManagedBrowserPage(input: {
   }
   const context = await browser
     .newContext({
+      locale: 'zh-CN',
       acceptDownloads: false,
       javaScriptEnabled: true,
       serviceWorkers: 'block',

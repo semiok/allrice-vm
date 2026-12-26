@@ -17,6 +17,8 @@ import type {
 import {
   BrowserObservationSchema,
   browserObservationLifetimeMs,
+  fitSidebarBrowserScreencast,
+  sidebarBrowserViewport,
   reservedLocalPreviewUrl,
   runtimeContractEqual,
   StaticBrowserDocumentSchema,
@@ -27,6 +29,7 @@ import {
   type BrowserObservation,
   type BrowserProfile,
   type SidebarBrowserInput,
+  type SidebarBrowserViewportSize,
 } from '@allrice/contracts';
 const hash = (value: string | Buffer) =>
   `sha256:${createHash('sha256').update(value).digest('hex')}`;
@@ -127,6 +130,8 @@ export type LiveBrowserDriver = BrowserDriver & {
     onFrame: (frame: BrowserScreencastFrame) => void,
   ) => Promise<void>;
   stopScreencast: () => Promise<void>;
+  viewportSize: () => SidebarBrowserViewportSize;
+  resizeViewport: (size: SidebarBrowserViewportSize) => Promise<void>;
   needsLogin: () => Promise<boolean>;
   input: (event: SidebarBrowserInput) => Promise<void>;
   clearInput: () => Promise<void>;
@@ -541,6 +546,13 @@ export async function createControlledBrowserRenderer(
   async function disposeHandles(handles: Iterable<ControlHandle>) {
     await Promise.allSettled(Array.from(handles, (handle) => handle.dispose()));
   }
+  async function clearObservation() {
+    currentObservation = null;
+    observedDomDigest = '';
+    const previous = [...elements.values()];
+    elements.clear();
+    await disposeHandles(previous);
+  }
   async function observeOnce<T>(fence: number, capture: () => Promise<T>) {
     await options.assertCurrent();
     assertRequestBudget();
@@ -550,9 +562,7 @@ export async function createControlledBrowserRenderer(
     if (!beforeDom) throw Error('BROWSER_OBSERVATION_CHANGED');
     if (beforeDom.length > 1000) throw Error('BROWSER_PAGE_TOO_COMPLEX');
     const beforeDigest = hash(JSON.stringify(beforeDom));
-    const previous = [...elements.values()];
-    elements.clear();
-    await disposeHandles(previous);
+    await clearObservation();
 
     // Unlike nth().elementHandle(), this never waits for an index that has
     // disappeared during a SPA redraw.
@@ -796,8 +806,8 @@ export async function createControlledBrowserRenderer(
       const rect = await h.boundingBox();
       if (viewport && rect) {
         options.onAgentPoint({
-          x: (rect.x + rect.width / 2) / viewport.width,
-          y: (rect.y + rect.height / 2) / viewport.height,
+          x: (rect.x + rect.width / 2) / Math.max(1, viewport.width - 1),
+          y: (rect.y + rect.height / 2) / Math.max(1, viewport.height - 1),
         });
       }
     }
@@ -1138,6 +1148,20 @@ export async function createControlledBrowserRenderer(
       });
     return streamTransition;
   }
+  function viewportSize() {
+    const size = page.viewportSize();
+    if (!size) throw Error('BROWSER_VIEWPORT_UNAVAILABLE');
+    return size;
+  }
+  async function resizeViewport(size: SidebarBrowserViewportSize) {
+    if (closed || staticDocument) throw Error('BROWSER_VIEWPORT_UNAVAILABLE');
+    sidebarBrowserViewport.parse({ ...size, viewportRevision: 1 });
+    await options.assertCurrent();
+    await stopScreencast();
+    await clearInput();
+    await clearObservation();
+    await page.setViewportSize(size);
+  }
   async function closeOwnedResources() {
     let confirmed = true;
     // A Playwright browser shutdown also disposes its contexts and streams.
@@ -1196,11 +1220,18 @@ export async function createControlledBrowserRenderer(
         .catch(() => undefined)
         .then(async () => {
           if (stream !== token || closed) return;
+          const viewport = viewportSize();
           await page.screencast.start({
-            size: { width: 960, height: 540 },
+            size: fitSidebarBrowserScreencast(viewport),
             quality: 76,
             onFrame: (frame) => {
-              if (stream === token && !closed) onFrame(frame);
+              if (
+                stream === token &&
+                !closed &&
+                frame.viewportWidth === viewport.width &&
+                frame.viewportHeight === viewport.height
+              )
+                onFrame(frame);
             },
           });
         })
@@ -1211,6 +1242,8 @@ export async function createControlledBrowserRenderer(
       return streamTransition;
     },
     stopScreencast,
+    viewportSize,
+    resizeViewport,
     needsLogin,
     input: (event) =>
       event.type === 'move' || event.type === 'blur'

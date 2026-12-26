@@ -17,6 +17,7 @@ import {
   parseSidebarBrowserTarget,
   sidebarBrowserEnabled,
   sidebarBrowserFrameBytes,
+  sidebarBrowserFrameHeaderBytes,
   sidebarBrowserHeartbeatMs,
   sidebarBrowserViewerReplaced,
   sidebarBrowserPayloadBytes,
@@ -466,9 +467,13 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             if (signal.aborted || client.readyState !== WebSocket.OPEN) return;
             if (binary) {
               if (
-                frame.length < 6 ||
+                frame.length < sidebarBrowserFrameHeaderBytes + 2 ||
                 frame.readUInt32BE() !== fence ||
-                frame.length > sidebarBrowserFrameBytes + 4
+                frame.readUInt32BE(4) === 0 ||
+                frame[sidebarBrowserFrameHeaderBytes] !== 0xff ||
+                frame[sidebarBrowserFrameHeaderBytes + 1] !== 0xd8 ||
+                frame.length >
+                  sidebarBrowserFrameBytes + sidebarBrowserFrameHeaderBytes
               )
                 return;
               latestFrame = frame;

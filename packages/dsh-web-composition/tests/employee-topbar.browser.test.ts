@@ -33,9 +33,12 @@ import {
   subagentPanel,
 } from './child-pane.browser-cases';
 import {
+  fitSidebarBrowserScreencast,
+  sidebarBrowserFrameHeaderBytes,
   sidebarBrowserViewerReplaced,
   type SidebarBrowserInput,
   type SidebarBrowserView,
+  type SidebarBrowserViewport,
 } from '@allrice/contracts';
 
 declare global {
@@ -194,6 +197,25 @@ suite('installed employee topbar and native Start', () => {
     });
   };
 
+  const sidebarImage = async (width: number, height: number) => {
+    const jpeg = await page.evaluate(
+      ({ width, height }) => {
+        const canvas = document.createElement('canvas');
+        canvas.width = width;
+        canvas.height = height;
+        const context = canvas.getContext('2d')!;
+        context.fillStyle = '#fff';
+        context.fillRect(0, 0, width, height);
+        context.fillStyle = '#151517';
+        context.font = 'bold 16px sans-serif';
+        context.fillText('Climate archive · Studies', 16, 30);
+        return canvas.toDataURL('image/jpeg').split(',')[1]!;
+      },
+      { width, height },
+    );
+    return Buffer.from(jpeg, 'base64');
+  };
+
   beforeAll(async () => {
     const parent = resolve(
       process.env.ALLRICE_COMPOSITION_TEST_ARTIFACT_DIR ??
@@ -272,16 +294,45 @@ suite('installed employee topbar and native Start', () => {
         (socket) => {
           sidebarSocket = socket;
           wireTrace.push('fixture attached');
+          let viewport: SidebarBrowserViewport = {
+            width: 1280,
+            height: 720,
+            viewportRevision: 1,
+          };
+          function sendFrame(jpeg: Buffer) {
+            const packet = Buffer.alloc(
+              sidebarBrowserFrameHeaderBytes + jpeg.length,
+            );
+            packet.writeUInt32BE(browserView!.fence);
+            packet.writeUInt32BE(viewport.viewportRevision, 4);
+            packet.set(jpeg, sidebarBrowserFrameHeaderBytes);
+            socket.send(packet);
+          }
           socket.onMessage(async (raw) => {
             const message = JSON.parse(raw.toString());
             wireTrace.push(message.kind);
             if (message.kind === 'ready' && sidebarJpeg) {
-              socket.send(JSON.stringify({ kind: 'state', view: browserView }));
-              const packet = Buffer.alloc(4 + sidebarJpeg.length);
-              packet.writeUInt32BE(browserView!.fence);
-              packet.set(sidebarJpeg, 4);
-              socket.send(packet);
+              socket.send(
+                JSON.stringify({ kind: 'state', view: browserView, viewport }),
+              );
+              sendFrame(sidebarJpeg);
+            } else if (message.kind === 'viewport') {
+              viewport = {
+                ...message.size,
+                viewportRevision: viewport.viewportRevision + 1,
+              };
+              const size = fitSidebarBrowserScreencast(viewport);
+              const image = await sidebarImage(size.width, size.height);
+              socket.send(
+                JSON.stringify({
+                  kind: 'viewport',
+                  seq: message.seq,
+                  viewport,
+                }),
+              );
+              sendFrame(image);
             } else if (message.kind === 'input') {
+              expect(message.viewportRevision).toBe(viewport.viewportRevision);
               browserInput.push(message.input);
               if (message.input.type === 'wheel') {
                 const gate = wheelAckGate;
@@ -411,95 +462,121 @@ suite('installed employee topbar and native Start', () => {
           socket.on('socketerror', (error) => wireTrace.push(error));
         }
       });
-      const jpeg = await page.evaluate(() => {
-        const canvas = document.createElement('canvas');
-        canvas.width = 320;
-        canvas.height = 180;
-        const context = canvas.getContext('2d')!;
-        context.fillStyle = '#fff';
-        context.fillRect(0, 0, 320, 180);
-        context.fillStyle = '#151517';
-        context.font = 'bold 16px sans-serif';
-        context.fillText('Climate archive · Studies', 16, 30);
-        context.font = '12px sans-serif';
-        context.fillText('Public research index', 16, 58);
-        return canvas.toDataURL('image/jpeg').split(',')[1];
-      });
-      sidebarJpeg = Buffer.from(jpeg!, 'base64');
+      sidebarJpeg = await sidebarImage(320, 180);
       await reachable(catalog(), '原生子智能体目录');
       await openSessionPanel(page);
       await subagentPanel(page).waitFor();
       await catalog().click();
       await subagentPanel(page).waitFor({ state: 'hidden' });
-      const globe = entries().getByRole('button', {
-        name: '云端浏览器',
-        exact: true,
-      });
-      await globe.waitFor();
+      const statusCard = page.locator('[data-allrice-sidebar-browser-card]');
       await page.setViewportSize({ width: 390, height: 844 });
       await command('renameSession', shortTitle);
       await settle(page);
       await nativeHeader(shortTitle, 390);
-      expect(await globe.getAttribute('type')).toBe('button');
-      await reachable(globe, '云端浏览器');
+      expect(
+        await entries()
+          .getByRole('button', { name: '云端浏览器', exact: true })
+          .count(),
+      ).toBe(0);
       const group = (await entries().boundingBox())!;
       const titleBox = (await title(shortTitle).boundingBox())!;
       const toggleBox = (await corner().boundingBox())!;
-      const globeBox = (await globe.boundingBox())!;
-      const filesBox = (await entries()
-        .getByRole('button', { name: /^交付成果(?:，|$)/ })
-        .boundingBox())!;
-      expect(globeBox.width).toBe(26);
-      expect(globeBox.width).toBe(filesBox.width);
-      expect(globeBox.height).toBe(filesBox.height);
       expect(titleBox.x + titleBox.width).toBeLessThanOrEqual(group.x);
       expect(group.x + group.width).toBeLessThanOrEqual(toggleBox.x);
+      const status = (await statusCard.boundingBox())!;
+      const composer = (await page
+        .locator('[data-composer-card]')
+        .boundingBox())!;
+      expect(status.x).toBeCloseTo(composer.x, 1);
+      expect(status.width).toBeCloseTo(composer.width, 1);
+      await reachable(
+        statusCard.getByRole('button', { name: '查看浏览器' }),
+        '查看浏览器',
+      );
       expect(
         await page.evaluate(() => document.documentElement.scrollWidth),
       ).toBe(390);
       await shot('sidebar-browser-390-light-collapsed');
+
       await page.setViewportSize({ width: 1440, height: 900 });
-      await globe.click();
-      await tab('云端浏览器').waitFor();
-      await reachable(catalog(), '原生子智能体目录');
-      await page.setViewportSize({ width: 390, height: 844 });
-      const browserTab = tab('云端浏览器');
+      await openStart();
       for (const theme of ['light', 'dark'] as const) {
         await command('setTheme', theme);
-        await expect
-          .poll(() =>
-            browserTab.evaluate((chip) => {
-              const title = chip.querySelector('[data-dockkit-tab-title]')!;
-              const close = chip.querySelector('[data-dockkit-tab-close]')!;
-              const bounds = title.getBoundingClientRect();
-              const closeBox = close.getBoundingClientRect();
-              const text = document.createRange();
-              text.selectNodeContents(title);
-              const ink = text.getBoundingClientRect();
-              return {
-                text: title.textContent,
-                fullyVisible:
-                  ink.left >= bounds.left - 0.5 &&
-                  ink.right <= bounds.right + 0.5,
-                separateClose: bounds.right <= closeBox.left,
-                mask: getComputedStyle(title).maskImage,
-                closeHit: close.contains(
-                  document.elementFromPoint(
-                    closeBox.left + closeBox.width / 2,
-                    closeBox.top + closeBox.height / 2,
-                  ),
+        const icons = await Promise.all(
+          ['交付成果', '企业资料', '云端浏览器'].map((name) =>
+            card(name)
+              .locator('svg')
+              .first()
+              .evaluate((icon) => ({
+                width: icon.getAttribute('width'),
+                height: icon.getAttribute('height'),
+                background: getComputedStyle(icon.parentElement!)
+                  .backgroundColor,
+                color: getComputedStyle(icon).color,
+                stroke: getComputedStyle(icon.firstElementChild!).strokeWidth,
+                symbolStroke: icon.style.getPropertyValue(
+                  '--workbench-icon-stroke-width',
                 ),
-              };
-            }),
-          )
-          .toEqual({
-            text: '云端浏览器',
-            fullyVisible: true,
-            separateClose: true,
-            mask: 'none',
-            closeHit: true,
-          });
-        await shot('sidebar-browser-390-tab-' + theme);
+              })),
+          ),
+        );
+        for (const icon of icons) {
+          expect([icon.width, icon.height, icon.background]).toEqual([
+            '27',
+            '27',
+            'rgba(0, 0, 0, 0)',
+          ]);
+          expect(icon.symbolStroke || icon.stroke).toBe('1.75px');
+        }
+        expect(new Set(icons.map(({ color }) => color)).size).toBe(3);
+        await shot('sidebar-browser-start-' + theme);
+      }
+      await card('云端浏览器').click();
+      await tab('云端浏览器').waitFor();
+      await reachable(catalog(), '原生子智能体目录');
+      const browserTab = tab('云端浏览器');
+      for (const width of [390, 1440]) {
+        await page.setViewportSize({
+          width,
+          height: width === 390 ? 844 : 900,
+        });
+        for (const theme of ['light', 'dark'] as const) {
+          await command('setTheme', theme);
+          await expect
+            .poll(() =>
+              browserTab.evaluate((chip) => {
+                const title = chip.querySelector('[data-dockkit-tab-title]')!;
+                const close = chip.querySelector('[data-dockkit-tab-close]')!;
+                const bounds = title.getBoundingClientRect();
+                const closeBox = close.getBoundingClientRect();
+                const text = document.createRange();
+                text.selectNodeContents(title);
+                const ink = text.getBoundingClientRect();
+                return {
+                  text: title.textContent,
+                  fullyVisible:
+                    ink.left >= bounds.left - 0.5 &&
+                    ink.right <= bounds.right + 0.5,
+                  separateClose: bounds.right <= closeBox.left,
+                  mask: getComputedStyle(title).maskImage,
+                  closeHit: close.contains(
+                    document.elementFromPoint(
+                      closeBox.left + closeBox.width / 2,
+                      closeBox.top + closeBox.height / 2,
+                    ),
+                  ),
+                };
+              }),
+            )
+            .toEqual({
+              text: '云端浏览器',
+              fullyVisible: true,
+              separateClose: true,
+              mask: 'none',
+              closeHit: true,
+            });
+          await shot('sidebar-browser-' + width + '-tab-' + theme);
+        }
       }
       await command('setTheme', 'light');
       await page.setViewportSize({ width: 1440, height: 900 });
@@ -523,7 +600,7 @@ suite('installed employee topbar and native Start', () => {
               document.querySelector(
                 'canvas[aria-label="实时网页画面"]',
               ) as HTMLCanvasElement
-            )?.width === 320,
+            )?.width > 0,
           undefined,
           { timeout: 5000 },
         )
@@ -601,6 +678,18 @@ suite('installed employee topbar and native Start', () => {
         name: '交还给 AI',
         exact: true,
       });
+      const canvas = panel.locator('canvas');
+      const currentSizePainted = () =>
+        canvas.evaluate((node) => {
+          const paint = node as HTMLCanvasElement;
+          return (
+            paint.width > 0 &&
+            Math.abs(
+              paint.width * node.clientHeight - paint.height * node.clientWidth,
+            ) <=
+              2 * Math.max(node.clientWidth, node.clientHeight)
+          );
+        });
       const inputSink = panel.getByRole('textbox', { name: '网页键盘输入' });
       await expect
         .poll(() => giveBack.isEnabled(), { timeout: 7000 })
@@ -621,6 +710,7 @@ suite('installed employee topbar and native Start', () => {
           });
         }
       });
+      await expect.poll(currentSizePainted).toBe(true);
       await panel.locator('canvas[aria-label="实时网页画面"]').click();
       const keyboard = await context.newCDPSession(page);
       try {
@@ -672,6 +762,7 @@ suite('installed employee topbar and native Start', () => {
       await sidebarSocket!.close({ code: sidebarBrowserViewerReplaced });
       await panel.getByRole('button', { name: '重新接管查看' }).click();
       await expect.poll(() => giveBack.isEnabled()).toBe(true);
+      await expect.poll(currentSizePainted).toBe(true);
       const previousWheels = browserInput.filter(
         ({ type }) => type === 'wheel',
       ).length;
@@ -679,16 +770,16 @@ suite('installed employee topbar and native Start', () => {
       const expectedWheels = Array.from({ length: 72 }, (_, index) =>
         index < 36 ? -120 : 120,
       );
-      const canvas = panel.locator('canvas');
       const scroll = (deltas: number[], interval = 0) =>
         canvas.evaluate(
           async (node, { deltas, interval }) => {
+            const bounds = node.getBoundingClientRect();
             for (const deltaY of deltas) {
               node.dispatchEvent(
                 new WheelEvent('wheel', {
                   deltaY,
-                  clientX: 150,
-                  clientY: 150,
+                  clientX: bounds.left + bounds.width / 2,
+                  clientY: bounds.top + bounds.height / 2,
                   cancelable: true,
                 }),
               );
@@ -717,6 +808,14 @@ suite('installed employee topbar and native Start', () => {
       await shot('sidebar-browser-1280-light-human');
       await page.setViewportSize({ width: 390, height: 844 });
       await command('setTheme', 'dark');
+      await expect
+        .poll(() =>
+          canvas.evaluate((node) => {
+            const surface = node as HTMLCanvasElement;
+            return surface.width > 0 && surface.height > surface.width;
+          }),
+        )
+        .toBe(true);
       await shot('sidebar-browser-390-dark-human');
       const saveLogin = panel.getByRole('checkbox', {
         name: '保存此站点的登录状态',
@@ -803,7 +902,7 @@ suite('installed employee topbar and native Start', () => {
       await sidebarSocket!.close({ code: 1000 });
       await panel.getByText('等待浏览器任务启动', { exact: true }).waitFor();
       expect(await panel.getByText('结束后自动为你接力').count()).toBe(0);
-      const sessionCard = page.locator('[data-allrice-sidebar-browser-card]');
+      const sessionCard = statusCard;
       await sessionCard
         .getByText('云端浏览器 · 等待启动', { exact: true })
         .click();
@@ -825,6 +924,29 @@ suite('installed employee topbar and native Start', () => {
       browserView = { ...browserView, mode: 'closed' };
       await panel.getByText('云端实例已释放', { exact: true }).waitFor();
       await shot('sidebar-browser-1440-light-closed');
+      await page.setViewportSize({ width: 390, height: 844 });
+      const editor = page
+        .locator('[data-composer-input]')
+        .filter({ visible: true });
+      await editor.fill('这段草稿继续保留');
+      const beforeOpen = await command('input');
+      await panel
+        .getByRole('button', { name: '手动打开浏览器', exact: true })
+        .click();
+      const openSite = page.getByRole('dialog', { name: '打开云端浏览器' });
+      const siteInput = openSite.getByRole('textbox', { name: '网站地址' });
+      await siteInput.fill('http://example.com');
+      await openSite.getByRole('button', { name: '由当前员工打开' }).click();
+      await openSite.getByRole('alert').waitFor();
+      expect(await siteInput.inputValue()).toBe('http://example.com');
+      expect(await command('input')).toEqual(beforeOpen);
+      await siteInput.fill('xiaohongshu.com');
+      expect(await siteInput.getAttribute('inputmode')).toBe('url');
+      await shot('sidebar-browser-390-open-site');
+      await openSite.getByRole('button', { name: '取消', exact: true }).click();
+      await openSite.waitFor({ state: 'hidden' });
+      expect(await command('input')).toEqual(beforeOpen);
+      await page.setViewportSize({ width: 1440, height: 900 });
       await panel.getByRole('button', { name: '浏览器更多操作' }).click();
       await page.getByRole('button', { name: '已保存的登录状态' }).click();
       const dialog = page.getByRole('dialog', { name: '已保存的登录状态' });
