@@ -349,18 +349,9 @@ function WorkDefault({
   busy: boolean;
   save(action: Action, revision: number): Promise<void>;
 }) {
-  const [draft, setDraft] = useState<{
-    model: PlatformModelRoute;
-    revision: number;
-  } | null>(null);
-  function choose(model: PlatformModelRoute) {
-    setDraft((current) => ({
-      model,
-      revision: current?.revision ?? state.revision,
-    }));
-  }
+  const [draft, setDraft] = useState<PlatformModelRoute | null>(null);
   const saved = state.defaultModel;
-  const pending = draft?.model ?? saved;
+  const pending = draft ?? saved;
   const options = state.catalogs.flatMap((group) =>
     group.models.map((model) => ({
       provider: group.provider,
@@ -396,7 +387,7 @@ function WorkDefault({
                 (row) => routeKey(row) === event.target.value,
               );
               if (entry)
-                choose({ provider: entry.provider, model: entry.model });
+                setDraft({ provider: entry.provider, model: entry.model });
               setNotice('');
             }}
           >
@@ -429,7 +420,7 @@ function WorkDefault({
               value={valid ? currentEffort : ''}
               disabled={busy}
               onChange={(event) =>
-                choose({
+                setDraft({
                   provider: selected.provider,
                   model: selected.model,
                   reasoningEffort: event.target.value || undefined,
@@ -463,7 +454,7 @@ function WorkDefault({
             setNotice('');
             void save(
               { action: 'default', selection: pending },
-              draft?.revision ?? state.revision,
+              state.revision,
             ).then(
               () => setDraft(null),
               (error) => setNotice(errorText(error)),
@@ -680,6 +671,7 @@ export function PlatformModelApiPanel(
         )}
         {state && (
           <WorkDefault
+            key={state.revision}
             state={state}
             busy={busy || Boolean(loadError)}
             save={save}

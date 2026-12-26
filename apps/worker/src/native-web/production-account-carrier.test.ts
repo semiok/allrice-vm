@@ -5,12 +5,15 @@ import type {
   RequestContext,
 } from '@allrice/contracts';
 import * as database from '@allrice/database';
+import { PLATFORM_MODEL_DEFAULT_EFFORT } from '@allrice/contracts/platform-model-api';
+import { readPlatformModelCatalog } from '@allrice/model-gateway/platform-model-catalog';
 import { deferred } from '../../../../packages/d-entry-principal/test/host-fixture.js';
 import * as profile from '../d-entry/released-profile.js';
 import type { BusinessTransaction } from '../person-vm/production-dentry-business.js';
 import { createAccountStreamPublication } from './account-carrier/stream-publication.js';
 import { accountResponseGuard } from './account-response-guard.js';
 import { accountPreviewPath } from './account-workspace-preview.js';
+import type { NativeWebModelAdapter } from './launch.js';
 import {
   createProductionAccountCarrier,
   projectAccountCatalog,
@@ -2520,7 +2523,9 @@ describe('sealed account Goal RPC', () => {
 describe('account command catalog, office preview, and publication terminal mux', () => {
   afterEach(() => vi.restoreAllMocks());
 
-  async function setupCarrier(options: { goalEnabled?: boolean } = {}) {
+  async function setupCarrier(
+    options: { goalEnabled?: boolean; adapter?: NativeWebModelAdapter } = {},
+  ) {
     const life = new AbortController();
     const host = {
       organizationId: root.organizationId,
@@ -2808,6 +2813,7 @@ describe('account command catalog, office preview, and publication terminal mux'
       ),
       revoked: life.signal,
       owner: { acquirePrincipal },
+      adapter: options.adapter,
       ...(options.goalEnabled && {
         goal: {
           get: vi.fn(),
@@ -2881,6 +2887,72 @@ describe('account command catalog, office preview, and publication terminal mux'
       carrierRoot,
     };
   }
+
+  it('encodes the full platform model catalog with absent native reasoning defaults', async () => {
+    const directory = (await readPlatformModelCatalog()).models;
+    const models = directory.get('openai')!;
+    vi.spyOn(database, 'readDEntryAccountModelPool').mockResolvedValue(
+      models.map(({ id, reasoning }) => {
+        const levels = reasoning?.efforts.map(({ id }) => id) ?? [];
+        const defaultEffort =
+          reasoning?.defaultEffort ?? PLATFORM_MODEL_DEFAULT_EFFORT;
+        return {
+          provider: 'openai',
+          connectionId: 'configured-openai',
+          credentialRevision: 1,
+          model: id,
+          defaultEffort,
+          efforts: [...new Set([defaultEffort, ...levels])],
+          explicitPolicy: false,
+          platformDefault: id === 'gpt-4.1',
+          platformDefaultConfigured: true,
+        };
+      }),
+    );
+    const f = await setupCarrier({
+      adapter: {
+        origin: 'http://localhost',
+        capability: 'test',
+        provider: 'openai-codex',
+        model: 'gpt-6.2-sol',
+        modelInfo: { id: 'gpt-6.2-sol', provider: 'openai-codex', name: 'Sol' },
+        accountModelSelection: { connectionId: 'codex', platformApi: true },
+      },
+    });
+    f.invokePage.mockResolvedValueOnce({
+      value: {
+        default: { provider: 'deepseek', model: 'deepseek-v4-pro' },
+        groups: [
+          { id: 'deepseek', name: 'DeepSeek', models: directory.get('deepseek') },
+        ],
+        routableProviders: ['deepseek'],
+        failures: [],
+      },
+      attachments: [],
+    });
+    try {
+      const result = await f.rpc('models/catalog', {});
+      expect(result).toMatchObject({
+        ok: true,
+        value: { routableProviders: ['openai'] },
+      });
+      expect(result.value.default).toEqual({
+        provider: 'openai',
+        model: 'gpt-4.1',
+      });
+      expect(result.value.groups).toHaveLength(1);
+      const wireModels = result.value.groups[0].models;
+      expect(wireModels).toHaveLength(models.length);
+      const reasoning = wireModels.find(
+        ({ id }: { id: string }) => id === 'gpt-5-pro',
+      )?.reasoning;
+      expect(reasoning).toEqual({
+        efforts: [expect.objectContaining({ id: 'high' })],
+      });
+    } finally {
+      await f.carrier.close();
+    }
+  });
 
   it('publishes final timing and usage together under the direct child pin', async () => {
     const f = await setupCarrier();

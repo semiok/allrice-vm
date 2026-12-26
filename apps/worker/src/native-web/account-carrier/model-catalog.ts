@@ -123,7 +123,10 @@ export function createAccountModelCatalog(
         const efforts = reasoning?.efforts.filter(({ id }) =>
           entry.efforts.includes(id),
         );
-        const defaultEffort = nativeAccountEffort(entry.defaultEffort);
+        const nativeDefault = nativeAccountEffort(entry.defaultEffort);
+        const defaultEffort = efforts?.find(
+          ({ id }) => id === nativeDefault,
+        )?.id;
         return [
           {
             ...metadata,
@@ -137,8 +140,7 @@ export function createAccountModelCatalog(
             ...(efforts?.length && {
               reasoning: {
                 efforts,
-                defaultEffort: efforts.find(({ id }) => id === defaultEffort)
-                  ?.id,
+                ...(defaultEffort && { defaultEffort }),
               },
             }),
           },
@@ -159,13 +161,14 @@ export function createAccountModelCatalog(
       ...rootSource(target),
       modelRoutes: allowedDefault ? [...choices, allowedDefault] : choices,
     }));
+    const reasoningEffort = nativeAccountEffort(defaultReasoningEffort);
     return codec.parse({
       ...catalog,
       default: allowedDefault
         ? {
             provider: allowedDefault.provider,
             model: allowedDefault.model,
-            reasoningEffort: nativeAccountEffort(defaultReasoningEffort),
+            ...(reasoningEffort && { reasoningEffort }),
           }
         : { provider: '', model: '' },
       groups,
