@@ -33,13 +33,17 @@ import {
   requireCurrentWorkspaceWriteAuthority,
 } from '../identity.ts';
 import { assertRuntimeFixtureDatabase } from '../runtime-fixture-database.ts';
+import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
+import { recordThreadDiagnostic } from '../thread-diagnostics/collector.ts';
 import * as readerCustody from './account-pg-reader-custody.ts';
 import {
   accountPgReaderBudget,
   closeDatabase,
+  closeDiagnosticsDatabase,
   closeInjectedDatabaseShortReads,
   createDedicatedDatabase,
   getDatabase,
+  getDiagnosticsDatabase,
   initializeAccountPgReaders,
   databaseShortReadCapacity,
   openDatabaseNotifications,
@@ -170,6 +174,7 @@ async function pauseStatement(
 ) {
   const first = deferred<string>();
   const released = deferred();
+  const firstClientClosed = deferred();
   const resume = deferred();
   const observerStarted = deferred();
   const observersReleased = deferred();
@@ -194,7 +199,10 @@ async function pauseStatement(
       host: url.hostname,
       port: Number(url.port),
     });
-    firstUpstream ??= upstream;
+    if (!firstUpstream) {
+      firstUpstream = upstream;
+      client.once('close', () => firstClientClosed.resolve());
+    }
     for (const socket of [client, upstream]) {
       sockets.add(socket);
       socket.once('close', () => sockets.delete(socket));
@@ -365,6 +373,7 @@ async function pauseStatement(
     },
     statement: first.promise,
     released: released.promise,
+    firstClientClosed: firstClientClosed.promise,
     forwardHeldStatement: () => resume.resolve(),
     retireFirstUpstream() {
       (selectedUpstream ?? firstUpstream)?.destroy();
@@ -446,6 +455,132 @@ async function tlsPostgresProxy(
     },
   };
 }
+
+suite('diagnostics pool shutdown on PostgreSQL', () => {
+  it('releases the stalled cold diagnostic connection on database close', async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownDatabase: true });
+    let proxy: Awaited<ReturnType<typeof pauseStatement>> | undefined;
+    try {
+      if (!fixture.databaseUrl) throw Error('Isolated database required');
+      proxy = await pauseStatement(
+        new URL(fixture.databaseUrl),
+        (sql) => sql.includes('insert into allrice_thread_diagnostics'),
+        { forwardStatement: true },
+      );
+      vi.stubEnv('DATABASE_URL', proxy.endpoint.toString());
+      recordThreadDiagnostic({
+        key: randomUUID(),
+        scope: { organizationId: null },
+        source: 'entry',
+        status: 'failed',
+        code: 'AUTHENTICATION_REQUIRED',
+      });
+      await expect(
+        Promise.race([proxy.statement, delay(5_000, '', { ref: false })]),
+      ).resolves.toContain('insert into allrice_thread_diagnostics');
+      const shuttingDown = Promise.all([closeDatabase(), proxy.released]);
+      await expect(
+        Promise.race([
+          shuttingDown.then(() => true),
+          delay(6_000, false, { ref: false }),
+        ]),
+      ).resolves.toBe(true);
+      expect(proxy.accepted).toHaveBeenCalledOnce();
+    } finally {
+      try {
+        await proxy?.close();
+        await closeDatabase();
+      } finally {
+        vi.unstubAllEnvs();
+        expect(await fixture.close()).toMatchObject({
+          isolatedDatabaseRemoved: true,
+        });
+      }
+    }
+  }, 30_000);
+
+  it('retires a stalled diagnostic INSERT and a dispatched read', async () => {
+    const fixture = await createRuntimeFixtureDatabase({ ownDatabase: true });
+    let proxy: Awaited<ReturnType<typeof pauseStatement>> | undefined;
+    try {
+      if (!fixture.databaseUrl) throw Error('Isolated database required');
+      proxy = await pauseStatement(new URL(fixture.databaseUrl), () => false);
+      vi.stubEnv('DATABASE_URL', proxy.endpoint.toString());
+      const point = {
+        key: randomUUID(),
+        scope: { organizationId: null },
+        source: 'entry',
+        status: 'failed',
+        code: 'AUTHENTICATION_REQUIRED',
+      } as const;
+      const verifyInsert = (code: string) =>
+        vi.waitFor(
+          async () => {
+            const [row] = await fixture.db`
+              select count(*)::int as count from allrice_thread_diagnostics
+              where code = ${code}
+            `;
+            expect(row?.count).toBe(1);
+          },
+          { timeout: 5_000 },
+        );
+      recordThreadDiagnostic(point);
+      await verifyInsert(point.code);
+      await getDiagnosticsDatabase()`select 1`;
+      proxy.muteReplies();
+      recordThreadDiagnostic({ ...point, code: 'ENTRY_FAILED' });
+      await verifyInsert('ENTRY_FAILED');
+
+      const signal = new AbortController();
+      const statement =
+        'select pg_sleep(5) as thread_diagnostics_shutdown_probe';
+      const request = withQueuedDatabaseRead(signal.signal, () =>
+        getDiagnosticsDatabase().unsafe(statement).simple(),
+      ).then(
+        () => 'fulfilled',
+        () => 'rejected',
+      );
+      await vi.waitFor(
+        async () => {
+          const [row] = await fixture.db`
+            select exists (
+              select 1 from pg_stat_activity
+              where datname = current_database()
+                and application_name = 'allrice-diagnostics' and query = ${statement}
+            ) as dispatched
+          `;
+          expect(row?.dispatched).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      signal.abort();
+      await expect(Promise.race([request, delay(50, 'pending')])).resolves.toBe(
+        'pending',
+      );
+      await expect(
+        Promise.race([
+          Promise.all([
+            closeDiagnosticsDatabase(),
+            proxy.firstClientClosed,
+          ]).then(() => true),
+          delay(6_000, false, { ref: false }),
+        ]),
+      ).resolves.toBe(true);
+      await expect(request).resolves.toBe('rejected');
+      expect(proxy.accepted).toHaveBeenCalledOnce();
+    } finally {
+      try {
+        await proxy?.close();
+        await closeDatabase();
+      } finally {
+        vi.unstubAllEnvs();
+        expect(await fixture.close()).toMatchObject({
+          isolatedDatabaseRemoved: true,
+        });
+      }
+    }
+  }, 30_000);
+});
 
 suite('cancellable admission to the ordinary PostgreSQL pool', () => {
   afterEach(async () => {

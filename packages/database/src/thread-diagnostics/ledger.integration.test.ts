@@ -10,6 +10,7 @@ import { createRuntimeFixtureDatabase } from '../runtime.fixture.ts';
 import {
   createThreadDiagnosticCollector,
   insertThreadDiagnostics,
+  recordThreadDiagnostic,
 } from './collector.ts';
 import {
   listThreadDiagnostics,
@@ -318,4 +319,61 @@ suite('thread diagnostics on isolated PostgreSQL', () => {
       plan,
     );
   });
+});
+
+suite('process diagnostics on disposable PostgreSQL databases', () => {
+  it('releases the isolated database and can record in the next fixture', async () => {
+    const point = {
+      key: randomUUID(),
+      scope: { organizationId: null },
+      source: 'entry',
+      status: 'failed',
+      code: 'AUTHENTICATION_REQUIRED',
+    } as const;
+    const pending = await createRuntimeFixtureDatabase({ ownDatabase: true });
+    try {
+      if (!pending.databaseUrl) throw Error('Isolated database required');
+      vi.stubEnv('DATABASE_URL', pending.databaseUrl);
+      recordThreadDiagnostic({ ...point, code: 'ENTRY_FAILED' });
+    } finally {
+      vi.unstubAllEnvs();
+      expect(await pending.close()).toMatchObject({
+        isolatedDatabaseRemoved: true,
+      });
+    }
+    for (let fixtureIndex = 0; fixtureIndex < 2; fixtureIndex++) {
+      const fixture = await createRuntimeFixtureDatabase({ ownDatabase: true });
+      try {
+        if (!fixture.databaseUrl) throw Error('Isolated database required');
+        vi.stubEnv('DATABASE_URL', fixture.databaseUrl);
+        recordThreadDiagnostic(point);
+        await vi.waitFor(
+          async () => {
+            const [row] = await fixture.db`
+              select array_agg(code order by code) as codes
+              from allrice_thread_diagnostics
+            `;
+            expect(row?.codes).toEqual(['AUTHENTICATION_REQUIRED']);
+          },
+          { timeout: 5_000 },
+        );
+      } finally {
+        try {
+          // The second fixture restores the binding before cleanup.
+          if (fixtureIndex === 1) vi.unstubAllEnvs();
+          expect(await fixture.close()).toMatchObject({
+            isolatedDatabaseRemoved: true,
+          });
+          if (fixtureIndex === 0) {
+            recordThreadDiagnostic({ ...point, code: 'ENTRY_FAILED' });
+            expect(() => database.getDiagnosticsDatabase()).toThrow(
+              'DATABASE_DIAGNOSTICS_CLOSED',
+            );
+          }
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      }
+    }
+  }, 120_000);
 });

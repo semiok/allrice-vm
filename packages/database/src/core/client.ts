@@ -186,7 +186,23 @@ let shortReads:
       custody?: ReturnType<typeof createAccountPgReaderCustody>;
     }
   | undefined;
-let diagnostics: ReturnType<typeof postgres> | undefined;
+type DiagnosticsDatabaseOwner = {
+  url: string;
+  sql: ReturnType<typeof postgres>;
+  closing?: Promise<void>;
+};
+let diagnostics: DiagnosticsDatabaseOwner | undefined;
+let diagnosticsWriter:
+  | {
+      drain<T>(
+        run: () => Promise<T>,
+        retirePool: () => Promise<void>,
+      ): Promise<T>;
+      ownsDatabase: (url: string) => boolean;
+    }
+  | undefined;
+const closingFixtureDiagnostics = new Set<string>();
+let retiredFixtureDiagnosticsUrl: string | undefined;
 let closingDatabase: Promise<void> | undefined;
 const closeHooks = new Set<() => Promise<void>>();
 const injectedReaders = new WeakMap<Database, ReaderPool>();
@@ -717,18 +733,112 @@ export async function pingDatabase() {
 /** Bounded diagnostic statements stay off the ordinary business pool. */
 export function getDiagnosticsDatabase() {
   if (closingDatabase) throw Error('DATABASE_DIAGNOSTICS_CLOSED');
-  if (!process.env.DATABASE_URL) throw Error('DATABASE_URL is required');
-  diagnostics ??= postgres(process.env.DATABASE_URL, {
-    max: 1,
-    connect_timeout: 2,
-    idle_timeout: 20,
-    connection: {
-      application_name: 'allrice-diagnostics',
-      statement_timeout: 1500,
-      lock_timeout: 500,
-    },
-  });
-  return withCurrentQueuedReads(diagnostics);
+  const url = process.env.DATABASE_URL;
+  if (!url) throw Error('DATABASE_URL is required');
+  if (!threadDiagnosticDatabaseBinding() || diagnostics?.closing)
+    throw Error('DATABASE_DIAGNOSTICS_CLOSED');
+  if (diagnostics && diagnostics.url !== url)
+    throw Error('DATABASE_DIAGNOSTICS_BINDING_CHANGED');
+  diagnostics ??= {
+    url,
+    sql: postgres(url, {
+      max: 1,
+      connect_timeout: 2,
+      idle_timeout: 20,
+      connection: {
+        application_name: 'allrice-diagnostics',
+        statement_timeout: 1500,
+        lock_timeout: 500,
+      },
+    }),
+  };
+  return withCurrentQueuedReads(diagnostics.sql);
+}
+
+export function threadDiagnosticDatabaseBinding() {
+  const url = process.env.DATABASE_URL;
+  if (retiredFixtureDiagnosticsUrl && retiredFixtureDiagnosticsUrl !== url)
+    retiredFixtureDiagnosticsUrl = undefined;
+  if (
+    !url ||
+    closingDatabase ||
+    closingFixtureDiagnostics.has(url) ||
+    retiredFixtureDiagnosticsUrl === url
+  )
+    return undefined;
+  return url;
+}
+
+export function registerDiagnosticsWriter(
+  writer: NonNullable<typeof diagnosticsWriter>,
+) {
+  diagnosticsWriter = writer;
+}
+
+async function withDiagnosticsWriterDrained<T>(
+  run: () => Promise<T>,
+  retirePool: () => Promise<void>,
+) {
+  if (diagnosticsWriter) return diagnosticsWriter.drain(run, retirePool);
+  await retirePool();
+  return run();
+}
+
+function closeDiagnosticsPool(owner = diagnostics) {
+  if (!owner) return Promise.resolve();
+  return (owner.closing ??= owner.sql
+    .end({ timeout: 2 })
+    .then(() => {
+      if (diagnostics === owner) diagnostics = undefined;
+    })
+    .finally(() => {
+      owner.closing = undefined;
+    }));
+}
+
+export function closeDiagnosticsDatabase() {
+  return withDiagnosticsWriterDrained(
+    () => Promise.resolve(),
+    closeDiagnosticsPool,
+  );
+}
+
+export function retireThreadDiagnosticPool(url: string) {
+  return diagnostics?.url === url
+    ? closeDiagnosticsPool(diagnostics)
+    : Promise.resolve();
+}
+
+/** Fence the fixture's diagnostics through database and storage disposal. */
+export async function withFixtureDiagnosticsDatabaseClosed<T>(
+  url: string,
+  dispose: (diagnosticsFailure?: unknown) => Promise<T>,
+) {
+  if (
+    diagnostics?.url !== url &&
+    process.env.DATABASE_URL !== url &&
+    !diagnosticsWriter?.ownsDatabase(url)
+  )
+    return dispose();
+  closingFixtureDiagnostics.add(url);
+  try {
+    let diagnosticsFailure: unknown;
+    const retire = async () => {
+      try {
+        await retireThreadDiagnosticPool(url);
+      } catch (error) {
+        diagnosticsFailure = error;
+      }
+    };
+    const cleanup = () => dispose(diagnosticsFailure);
+    if (diagnosticsWriter?.ownsDatabase(url))
+      return await withDiagnosticsWriterDrained(cleanup, retire);
+    await retire();
+    return await cleanup();
+  } finally {
+    if (process.env.DATABASE_URL === url) retiredFixtureDiagnosticsUrl = url;
+    closingFixtureDiagnostics.delete(url);
+  }
 }
 
 let observingVmLock = false;
@@ -756,8 +866,20 @@ export async function observePersonVmAdmissionLock(waitingPid: number) {
 
 export function closeDatabase() {
   if (!closingDatabase) {
+    const errors: unknown[] = [];
     closingDatabase = Promise.resolve()
-      .then(closeDatabaseOwners)
+      .then(() =>
+        withDiagnosticsWriterDrained(
+          () => closeDatabaseOwners(errors),
+          async () => {
+            try {
+              await closeDiagnosticsPool();
+            } catch (error) {
+              errors.push(error);
+            }
+          },
+        ),
+      )
       .finally(() => {
         closingDatabase = undefined;
       });
@@ -770,19 +892,12 @@ export function closeDatabase() {
   return closingDatabase;
 }
 
-async function closeDatabaseOwners() {
+async function closeDatabaseOwners(errors: unknown[]) {
   const database = client;
   const current = shortReads;
   const readers =
     current &&
     Promise.allSettled(readerKinds.map((kind) => current.pools[kind]?.close()));
-  const errors: unknown[] = [];
-  try {
-    await diagnostics?.end({ timeout: 2 });
-    diagnostics = undefined;
-  } catch (error) {
-    errors.push(error);
-  }
   if (database)
     for (const hook of closeHooks) {
       try {

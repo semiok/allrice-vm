@@ -645,10 +645,14 @@ function streamAdmissionSource(source) {
   const issue = 'handles.set(handle, { request, signal, stream, expires });';
   const consume =
     'return { prepare: owned.stream.prepare, wake: owned.stream.wake };';
-  const end = /managed\?\.close\(\);\s+throw error;\s+\}\s+(?=\},\s+\};)/u.exec(
-    source,
-  )?.[0];
-  if (!end) throw Error('BENCH_TRACE_ANCHOR_CHANGED stream-admission-end');
+  const ends = [
+    ...source.matchAll(
+      /managed\?\.close\(\);\s+(?:diagnose\(error\);\s+)?throw error;\s+\}\s+(?=\},\s+\};)/gu,
+    ),
+  ];
+  if (ends.length !== 1)
+    throw Error('BENCH_TRACE_ANCHOR_CHANGED stream-admission-end');
+  const [[end]] = ends;
   for (const [anchor, change, label] of [
     [
       method,

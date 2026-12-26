@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts/thread-diagnostics';
 import {
   authenticatePlatformSession,
+  closeDiagnosticsDatabase,
   DataAccessError,
   getDiagnosticsDatabase,
   readAuthenticatedSession,
@@ -76,6 +77,7 @@ export function createThreadTrajectoryHttp(
 ) {
   const inFlight = new Set<Promise<void>>();
   const closing = new AbortController();
+  let closeTask: Promise<void> | undefined;
   const handle = async (
     req: IncomingMessage,
     res: ServerResponse,
@@ -186,9 +188,12 @@ export function createThreadTrajectoryHttp(
     return true;
   };
   return Object.assign(handle, {
-    async close() {
+    close() {
       closing.abort();
-      await Promise.all(inFlight);
+      // A dispatched diagnostic query can outlive the request's abort signal.
+      return (closeTask ??= closeDiagnosticsDatabase().finally(() =>
+        Promise.all(inFlight),
+      ));
     },
   });
 }

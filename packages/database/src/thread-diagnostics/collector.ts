@@ -6,7 +6,12 @@ import type {
   ThreadDiagnosticRow,
   ThreadDiagnosisStatus,
 } from '@allrice/contracts/thread-diagnostics';
-import { getDiagnosticsDatabase } from '../core/client.ts';
+import {
+  getDiagnosticsDatabase,
+  registerDiagnosticsWriter,
+  retireThreadDiagnosticPool,
+  threadDiagnosticDatabaseBinding,
+} from '../core/client.ts';
 
 const authorizationCodes = new Set([
   'AUTHENTICATION_REQUIRED',
@@ -323,6 +328,10 @@ export async function insertThreadDiagnostics(
 export function createThreadDiagnosticCollector(
   write: (rows: readonly Row[]) => Promise<void>,
   delayMs = 50,
+  databaseBinding?: {
+    url: () => string | undefined;
+    retire?: (url: string) => Promise<void>;
+  },
 ) {
   // The flush inherits neither request cancellation nor any request AsyncLocalStorage.
   const background = new AsyncResource('ThreadDiagnosticCollector', {
@@ -334,6 +343,8 @@ export function createThreadDiagnosticCollector(
   let timer: NodeJS.Timeout | undefined;
   let writing: Promise<void> | undefined;
   let closed = false;
+  let draining = 0;
+  let databaseUrl: string | undefined;
   let lastAnonymousMinute: number | undefined;
   let inFlight = 0;
   let failures = 0;
@@ -342,7 +353,7 @@ export function createThreadDiagnosticCollector(
   let lastReport = 0;
 
   function schedule() {
-    if (closed || timer || inFlight || pending.size === 0) return;
+    if (closed || draining || timer || inFlight || pending.size === 0) return;
     background.runInAsyncScope(() => {
       timer = setTimeout(
         () => {
@@ -356,6 +367,11 @@ export function createThreadDiagnosticCollector(
 
   async function flush() {
     timer = undefined;
+    // A fixture can restore its environment before the first timer fires.
+    if (databaseBinding && databaseBinding.url() !== databaseUrl) {
+      pending.clear();
+      return;
+    }
     const batch: Row[] = [];
     for (const [id, row] of pending) {
       batch.push(row);
@@ -368,7 +384,7 @@ export function createThreadDiagnosticCollector(
       failures = 0;
       backingOff = false;
     } catch {
-      if (closed) return;
+      if (closed || draining) return;
       backingOff = true;
       if (++failures < 3) {
         for (const row of batch)
@@ -393,14 +409,29 @@ export function createThreadDiagnosticCollector(
 
   const record = (input: Observation) => {
     try {
-      if (closed) return;
+      if (closed || draining) return;
       if (pending.size + inFlight >= maxPending) {
         dropped++;
         return;
       }
       const now = new Date();
       const row = toRow(input, now);
-      if (!row || pending.has(row.id)) return;
+      if (!row) return;
+      if (databaseBinding) {
+        const url = databaseBinding.url();
+        if (!url) return;
+        if (databaseUrl && databaseUrl !== url) {
+          if (inFlight) return;
+          pending.clear();
+          clearTimeout(timer);
+          timer = undefined;
+          failures = 0;
+          backingOff = false;
+          lastAnonymousMinute = undefined;
+        }
+        databaseUrl = url;
+      }
+      if (pending.has(row.id)) return;
       if (
         row.organization_id === null &&
         row.code === 'AUTHENTICATION_REQUIRED'
@@ -415,13 +446,51 @@ export function createThreadDiagnosticCollector(
       // The originating operation owns its response and error.
     }
   };
+  function drain(
+    afterDrain?: undefined,
+    retirePool?: () => Promise<void>,
+  ): Promise<void>;
+  function drain<T>(
+    afterDrain: () => Promise<T>,
+    retirePool?: () => Promise<void>,
+  ): Promise<T>;
+  async function drain<T>(
+    afterDrain?: () => Promise<T>,
+    retirePool?: () => Promise<void>,
+  ): Promise<T | undefined> {
+    draining++;
+    clearTimeout(timer);
+    timer = undefined;
+    pending.clear();
+    failures = 0;
+    backingOff = false;
+    dropped = 0;
+    lastAnonymousMinute = undefined;
+    try {
+      // The driver's shutdown timeout must run even when a write has no reply.
+      const results = await Promise.allSettled([
+        writing,
+        retirePool && Promise.resolve().then(retirePool),
+      ]);
+      writing = undefined;
+      for (const result of results)
+        if (result.status === 'rejected') throw result.reason;
+      return await afterDrain?.();
+    } finally {
+      if (--draining === 0) databaseUrl = undefined;
+    }
+  }
   return Object.assign(record, {
-    async close() {
+    drain,
+    ownsDatabase: (url: string) => databaseUrl === url,
+    close() {
       closed = true;
-      clearTimeout(timer);
-      timer = undefined;
-      pending.clear();
-      await writing;
+      const retire = databaseBinding?.retire;
+      const url = databaseUrl;
+      return drain(
+        undefined,
+        inFlight && url && retire ? () => retire(url) : undefined,
+      );
     },
   });
 }
@@ -432,4 +501,8 @@ const host = globalThis as typeof globalThis & {
 };
 // The Web listener closes the same producer used by bundled Next routes.
 export const recordThreadDiagnostic = (host[collectorKey] ??=
-  createThreadDiagnosticCollector(insertThreadDiagnostics));
+  createThreadDiagnosticCollector(insertThreadDiagnostics, 50, {
+    url: threadDiagnosticDatabaseBinding,
+    retire: retireThreadDiagnosticPool,
+  }));
+registerDiagnosticsWriter(recordThreadDiagnostic);
