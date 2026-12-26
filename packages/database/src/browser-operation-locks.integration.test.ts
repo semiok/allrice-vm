@@ -202,6 +202,7 @@ suite(
 
     it('defers a locked browser policy and denies a missing policy immediately', async () => {
       const f = await createLocalBrowserFixture(db, storageRoot);
+      if (!f.browser) throw Error('Missing local browser fixture');
       const operation = await createBrowserOperation(
         f.context,
         f.browser.command,
