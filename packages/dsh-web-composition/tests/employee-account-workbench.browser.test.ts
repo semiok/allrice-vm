@@ -5127,7 +5127,8 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   'content-type': 'application/json',
                   ...(operation === 'rpc' &&
                     'endpoint' in input &&
-                    input.endpoint === 'session/selectModel' && {
+                    (input.endpoint === 'session/selectModel' ||
+                      input.endpoint === 'models/catalog') && {
                       [accountPublicationHeader]: '1',
                     }),
                 },

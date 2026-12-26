@@ -63,9 +63,10 @@ export function createAccountModelCatalog(
       model: adapter.model,
       reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
     };
-    const { choices, defaultModel, defaultReasoningEffort } = pin
+    const { choices, modelRoutes, defaultModel, defaultReasoningEffort } = pin
       ? {
           choices: [],
+          modelRoutes: [],
           defaultModel: undefined,
           defaultReasoningEffort: undefined,
         }
@@ -163,7 +164,7 @@ export function createAccountModelCatalog(
         : undefined;
     captureDEntryAccountPublicationSource(() => ({
       ...rootSource(target),
-      modelRoutes: choices,
+      modelRoutes,
     }));
     const reasoningEffort = nativeAccountEffort(defaultReasoningEffort);
     return codec.parse({
@@ -213,29 +214,34 @@ export function createAccountModelCatalog(
       personId: context.actor.id,
     };
     const codexAvailable = await option.codexAvailable?.(signal);
-    const { choices, defaultModel, defaultReasoningEffort, saved } =
-      await awaitAccountAuthorityRead(signal, (active) =>
-        withDatabaseShortRead(
-          active,
-          async (tx) => {
-            const catalog = await readAccountModelChoices(
-              employee,
-              option,
-              tx,
-              codexAvailable,
-              {
-                provider: adapter.provider,
-                model: adapter.model,
-                reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
-              },
-            );
-            const saved = await readDEntryAccountModelSelection(employee, tx);
-            return { ...catalog, saved };
-          },
-          getDatabase(),
-          { repeatableRead: true },
-        ),
-      );
+    const {
+      choices,
+      modelRoutes,
+      defaultModel,
+      defaultReasoningEffort,
+      saved,
+    } = await awaitAccountAuthorityRead(signal, (active) =>
+      withDatabaseShortRead(
+        active,
+        async (tx) => {
+          const catalog = await readAccountModelChoices(
+            employee,
+            option,
+            tx,
+            codexAvailable,
+            {
+              provider: adapter.provider,
+              model: adapter.model,
+              reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
+            },
+          );
+          const saved = await readDEntryAccountModelSelection(employee, tx);
+          return { ...catalog, saved };
+        },
+        getDatabase(),
+        { repeatableRead: true },
+      ),
+    );
     signal.throwIfAborted();
     const hasApi = choices.some(
       ({ connectionId }) =>
@@ -272,7 +278,7 @@ export function createAccountModelCatalog(
     });
     captureDEntryAccountPublicationSource(() => ({
       ...source,
-      modelRoutes: choices,
+      modelRoutes,
       modelSelectionRevision: saved?.revision ?? null,
     }));
     return accountDraftModelCatalogResult.parse({
