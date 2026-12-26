@@ -292,6 +292,31 @@ suite('controlled real Chromium SPA observation and login', () => {
   it.each([
     ['phone and SMS action', loginHtml, true],
     [
+      'RedNote login method choice',
+      '<div class="login-container"><div class="title">Log in</div><button>Use phone or QR code</button></div>',
+      true,
+    ],
+    [
+      'OAuth login method choice',
+      '<div role="dialog"><h2>Sign in</h2><button>Continue with Google</button><button>Continue with Apple</button></div>',
+      true,
+    ],
+    [
+      'public Explore with a header login link',
+      '<header><button>Log in</button></header><main><h1>Explore</h1><input type="search"><p>Use phone or QR code</p></main>',
+      false,
+    ],
+    [
+      'a hidden login method in a visible dialog',
+      '<div role="dialog"><h2>Log in</h2><div aria-hidden="true"><button>Use phone or QR code</button></div></div>',
+      false,
+    ],
+    [
+      'page title and unrelated sign-in link in separate regions',
+      '<main><h1>Log in</h1></main><div role="dialog"><h2>Get updates</h2><button>Continue with Google</button></div>',
+      false,
+    ],
+    [
       'phone and code without a native form',
       '<div role="dialog" aria-label="验证码登录"><input type="tel"><input placeholder="短信验证码"><button>登录</button></div>',
       true,

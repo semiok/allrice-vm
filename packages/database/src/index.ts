@@ -188,6 +188,7 @@ export {
   createDEntryBrowserRun,
   createDEntryBrowserAction,
   readDEntryBrowserHandoff,
+  readDEntryContinuingBrowserWorkspace,
   finishDEntryBrowserAction,
   listDEntryBrowserProfiles,
   recordDEntryBrowserObservation,

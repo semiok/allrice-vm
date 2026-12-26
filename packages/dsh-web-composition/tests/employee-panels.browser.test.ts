@@ -945,6 +945,11 @@ suite('installed native employee panels with synthetic business owner', () => {
         .getByRole('button', { name: '打开右侧边栏', exact: true })
         .click();
       await page.getByRole('tab', { name: /^开始/ }).waitFor();
+      expect(
+        await page
+          .getByRole('button', { name: /科研评审板.*查看、标注和对比科研图谱/ })
+          .count(),
+      ).toBe(0);
     },
   );
 

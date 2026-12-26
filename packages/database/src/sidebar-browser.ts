@@ -10,6 +10,11 @@ import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
 import {
+  dEntryBrowserContinuations,
+  dEntryBrowserOpeningPolicy,
+  lockDEntryBrowserOpeningPolicies,
+} from './d-entry-browser-continuation.ts';
+import {
   hasVocationalBrowserSkillFromFacts,
   vocationalBrowserSkillFactsQuery,
 } from './employees/development-cloud-grants.ts';
@@ -92,17 +97,18 @@ function sidebarBrowserRowQuery(
   target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
 ) {
   const authority = db`
-    r.state='running' and t.cancel_requested_at is null and w.expires_at>clock_timestamp()
+    t.cancel_requested_at is null and w.expires_at>clock_timestamp()
     and g.owner_id=w.owner_id and g.version=w.grant_version and g.enabled and g.revoked_at is null
     and g.transport='cloud' and g.profile=w.profile
     and g.profile->>'network' is distinct from 'local_sites' and execution.id is not null
     and o.id is not null and o.snapshot->>'cancelRequestId' is null`;
   const live = db`
     (${authority}) and t.status='running'
+    and ((r.state='running' and ${dEntryBrowserOpeningPolicy(db, db`o`)}) or continuing.id is not null)
     and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()
     and coalesce(t.started_at,clock_timestamp())+execution.timeout_seconds*interval '1 second'>clock_timestamp()`;
   const queued = db`
-    (${authority}) and t.status='queued' and w.state='starting'
+    (${authority}) and r.state='running' and t.status='queued' and w.state='starting'
     and (o.snapshot->>'status' in ('ready','waiting_user') or
       (o.snapshot->>'status' in ('dispatched','running') and o.lease_expires_at>clock_timestamp()))`;
   const closing = db`
@@ -167,6 +173,19 @@ function sidebarBrowserRowQuery(
     left join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid
       and o.run_id=w.run_id and o.organization_id=w.organization_id and o.workspace_id=w.workspace_id
       and o.snapshot#>>'{binding,policy,snapshotId}'=e.id::text
+    left join lateral (
+      select proof.id from (
+        ${dEntryBrowserContinuations(
+          db,
+          {
+            organizationId: db`w.organization_id`,
+            workspaceId: db`w.workspace_id`,
+            browserId: db`w.id`,
+          },
+          'live',
+        )}
+      ) proof where r.state='succeeded' limit 1
+    ) continuing on true
     where w.organization_id=${identity.organizationId} and w.workspace_id=${identity.workspaceId}
       and w.owner_id=${identity.personId} and w.session_id=${identity.threadId}
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
@@ -174,6 +193,7 @@ function sidebarBrowserRowQuery(
       and e.payload#>>'{session,employeeInstanceId}'=${identity.employeeInstanceId}
       and e.payload#>>'{session,preset,employeeVersionId}'=${identity.employeeVersionId}
       and e.payload#>>'{session,parentNativeSessionId}' is null
+      and (w.stopped_at is null or (g.enabled and g.revoked_at is null and g.version=w.grant_version))
       ${
         target
           ? db`and w.id=${target.id} and w.control_fence=${target.fence}
@@ -350,7 +370,7 @@ export async function lockDEntrySidebarFrameTargets(
         and g.enabled and g.revoked_at is null and g.transport='cloud'
         and g.profile->>'network' is distinct from 'local_sites'`;
   const visible = (pin: boolean) => tx`
-    select f.position from ${pin ? tx`authorized_frames` : tx`missing`} f
+    select f.position,o.id as operation_id from ${pin ? tx`authorized_frames` : tx`missing`} f
     join ${pin ? tx`grants` : tx`grant_candidates`} g
       on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
       and g.organization_id=f.organization_id and g.workspace_id=f.workspace_id
@@ -366,7 +386,7 @@ export async function lockDEntrySidebarFrameTargets(
     join allrice_managed_browser_tasks task on task.id=w.task_id and task.target_id=t.id
       and task.status='running' and task.cancel_requested_at is null
     join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
-      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id and r.state='running'
+      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id
     join allrice_run_events opening on opening.id=w.a5_call_id and opening.run_id=w.run_id
       and opening.payload->>'loginSessionId'=f.login_id::text
       and opening.payload#>>'{session,employeeInstanceId}'=f.employee_instance_id::text
@@ -390,6 +410,9 @@ export async function lockDEntrySidebarFrameTargets(
       and o.snapshot->>'status'='running' and o.snapshot->>'cancelRequestId' is null
       and o.lease_expires_at>clock_timestamp()
     where w.state in ('agent','human','paused') and w.stopped_at is null
+      and (r.state='running' or exists (
+        select 1 from continuing where id=w.id
+      ))
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
       and w.expires_at>clock_timestamp()
       and coalesce(task.started_at,clock_timestamp())+t.timeout_seconds*interval '1 second'>clock_timestamp()
@@ -402,7 +425,9 @@ export async function lockDEntrySidebarFrameTargets(
     ${pin ? tx`order by w.id,t.id,task.id,r.id,o.id for share of w,t,task,r,o skip locked` : tx``}`;
   // Only pinned rows permit a send. For the remaining positions, a positive
   // snapshot just keeps their connection open for the next observation.
-  const rows = await tx<{ position: number; pinned: boolean }[]>`
+  const rows = await tx<
+    { position: number; pinned: boolean; operation_id: string | null }[]
+  >`
     with frames as materialized (
       select * from jsonb_to_recordset(${tx.json(input)}) as f(
         position int,browser_id uuid,grant_id uuid,target_id uuid,fence int,
@@ -426,6 +451,26 @@ export async function lockDEntrySidebarFrameTargets(
       join allrice_chat_sessions s on s.id=f.thread_id and s.employee_instance_id=i.id
         and s.organization_id=f.organization_id and s.workspace_id=f.workspace_id
         and s.owner_id=f.person_id and s.archived_at is null
+    ), continuing as materialized (
+      select proof.id
+      from (
+        select distinct browser_id,organization_id,workspace_id from candidates
+      ) f
+      join allrice_browser_workspaces w on w.id=f.browser_id
+        and w.workspace_id=f.workspace_id and w.organization_id=f.organization_id
+      join allrice_runs r on r.id=w.run_id and r.state='succeeded'
+      cross join lateral (
+        ${dEntryBrowserContinuations(
+          tx,
+          {
+            organizationId: tx`f.organization_id`,
+            workspaceId: tx`f.workspace_id`,
+            browserId: tx`f.browser_id`,
+          },
+          'live',
+        )}
+        limit 1
+      ) proof
     ), scoped as materialized (
       select f.* from candidates f where f.scope_locked
     ), members as materialized (
@@ -469,10 +514,21 @@ export async function lockDEntrySidebarFrameTargets(
       select f.* from candidates f where not exists(select 1 from pinned p where p.position=f.position)
     ), member_candidates as materialized (${memberRows(false)}),
       grant_candidates as materialized (${grantRows(false)})
-    select position,true pinned from pinned
-    union all select position,false pinned from (${visible(false)}) unresolved`;
-  for (const { position, pinned } of rows)
-    (pinned ? allowed : pending).add(position);
+    select position,true pinned,operation_id from pinned
+    union all select position,false pinned,operation_id from (${visible(false)}) unresolved`;
+  const openingPolicies = await lockDEntryBrowserOpeningPolicies(tx, [
+    ...new Set(
+      rows.flatMap((row) =>
+        row.pinned && row.operation_id ? [row.operation_id] : [],
+      ),
+    ),
+  ]);
+  const byOperation = new Map(openingPolicies.map((row) => [row.id, row]));
+  for (const { position, pinned, operation_id } of rows) {
+    const policy = operation_id ? byOperation.get(operation_id) : undefined;
+    if (!pinned || policy?.busy) pending.add(position);
+    else if (!operation_id || policy?.allowed) allowed.add(position);
+  }
   return { allowed, pending };
 }
 
@@ -485,6 +541,10 @@ export async function lockDEntrySidebarBrowserView(
   target: Pick<SidebarBrowserBinding, 'id' | 'fence'> | undefined,
   tx: TransactionSql,
 ) {
+  const stale = () =>
+    target
+      ? new DataAccessError('not_found')
+      : Error('BROWSER_VIEW_REFRESH_REQUIRED');
   const [grant] = await tx<{ id: string }[]>`
     select g.id from allrice_browser_control_grants g
     join allrice_browser_workspaces w on w.grant_id=g.id
@@ -494,9 +554,10 @@ export async function lockDEntrySidebarBrowserView(
       and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id and g.owner_id=w.owner_id
       and g.version=w.grant_version and g.enabled and g.revoked_at is null
     for share of g nowait`;
-  if (!grant) throw new DataAccessError('not_found');
-  const [current] = await tx`
-    select w.id from allrice_browser_workspaces w
+  if (!grant) throw stale();
+  const [current] = await tx<{ operation_id: string }[]>`
+    select o.id as operation_id
+    from allrice_browser_workspaces w
     join allrice_browser_control_grants g on g.id=w.grant_id
     join allrice_execution_targets t on t.id=g.target_id
     join allrice_managed_browser_tasks task on task.id=w.task_id
@@ -507,7 +568,15 @@ export async function lockDEntrySidebarBrowserView(
       and w.organization_id=${identity.organizationId} and w.session_id=${identity.threadId}
       and t.state<>'revoked'
     for share of w, t, task, r, o nowait`;
-  if (!current) throw new DataAccessError('not_found');
+  if (!current) throw stale();
+  if (view.mode === 'agent' || view.mode === 'human' || view.mode === 'login') {
+    const [policy] = await lockDEntryBrowserOpeningPolicies(
+      tx,
+      [current.operation_id],
+      'retry',
+    );
+    if (!policy?.allowed || policy.busy) throw stale();
+  }
   const latest = await readCurrentSidebarBrowser(
     identity,
     loginSessionId,
@@ -515,7 +584,7 @@ export async function lockDEntrySidebarBrowserView(
     tx,
   );
   if (JSON.stringify(latest?.observed?.view) !== JSON.stringify(view))
-    throw new DataAccessError('not_found');
+    throw stale();
 }
 
 function describeSidebarBrowser(row: Row) {

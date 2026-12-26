@@ -8,6 +8,7 @@ import {
   RuntimePolicyError,
   createDEntryBrowserAction,
   readDEntryBrowserHandoff,
+  readDEntryContinuingBrowserWorkspace,
   withRetryableTransaction,
   createDEntryCloudOperation,
   DEntryCloudOperationUnsettled,
@@ -780,6 +781,21 @@ export async function prepareDEntryVocationalBackend(
         verifyDEntryStaticBrowser(created, storage, signal, db, options.cloud);
     }
     if (args.command === 'open') {
+      const existing = await readDEntryContinuingBrowserWorkspace(input);
+      if (existing) {
+        return async () => {
+          const workspace = await db.begin((transaction) =>
+            readDEntryContinuingBrowserWorkspace({ ...input, transaction }),
+          );
+          if (!workspace) throw Error('BROWSER_CONTROL_CHANGED');
+          return {
+            workspace,
+            executionLocation: 'cloud' as const,
+            message:
+              '当前会话已有云端浏览器。使用该工作区及当前 fence 继续观察或导航。用户接管时请等待交还。',
+          };
+        };
+      }
       const created = await createDEntryBrowserRun(input, db);
       return () =>
         openDEntryBrowserWorkspace(
@@ -805,8 +821,13 @@ export async function prepareDEntryVocationalBackend(
             },
           );
           if (!current) throw Error('BROWSER_CONTROL_CHANGED');
-          assertSidebarBrowserHandoff(current, input.workerId);
-          return current;
+          if (await assertSidebarBrowserHandoff(current, input.workerId))
+            return current;
+          return {
+            ...current,
+            observation: null,
+            message: '浏览器画面尺寸已更新，请使用当前 fence 重新观察页面。',
+          };
         };
       const created = await createDEntryBrowserAction(input, db);
       return () => actDEntryBrowserWorkspace(created, input, storage, db);

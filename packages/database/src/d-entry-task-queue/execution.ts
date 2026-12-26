@@ -247,7 +247,9 @@ export function createExecutionMethods(
             to === 'succeeded' &&
               (previous.source === 'prompt' ||
                 previous.source === 'delegation') &&
-              previous.state === 'running',
+              previous.state === 'running'
+              ? 'success'
+              : 'strict',
           )
         ) {
           deferTerminal?.('a5-or-external-effects-pending');

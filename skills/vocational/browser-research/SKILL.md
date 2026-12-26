@@ -1,6 +1,6 @@
 ---
 name: browser-research
-description: 读取需要 JavaScript 渲染或只读交互的公开网页，或按要求获取页面截图。普通搜索和静态页面读取优先使用网页调研；登录和网页写入操作不属于此技能。
+description: 查看动态网页并按需截图，或用云端浏览器打开网站交给用户本人操作、扫码或登录。
 ---
 
 # Browser Research
@@ -12,15 +12,16 @@ Use the approved `browser_workspace` tool when a public page needs browser rende
 - A public page requires JavaScript before its relevant content appears.
 - The requested evidence is behind a public link, expandable section, delayed element, or additional scrolling.
 - The user asks for a browser-backed capture, screenshot, or reproducible page evidence.
+- The user asks to open a site for them to view, scan a code, sign in, or interact with it themselves.
 
 Prefer available `web_search` and `web_fetch` tools for ordinary public research. Do not launch a browser merely to repeat evidence those tools already returned successfully. If the user explicitly requests a screenshot or the page is already known to require rendering, start with the browser; do not force a preliminary search or fetch.
 
 ## Workflow
 
 1. Start from a public `https://` URL and identify the exact evidence needed.
-2. Open the URL with `browser_workspace` using `command: open`. Omit `location` unless the user explicitly selected local or cloud. Respect the returned execution location, workspace ID, profile ID and fence; all subsequent actions stay on this workspace. An unavailable local account/input is not permission to switch accounts or upload to cloud.
+2. Open the target with `browser_workspace` using `command: open` when the user asks to view or sign in themselves. Respect the authorized execution location and the returned workspace ID, profile ID and fence. If the current conversation already has an authorized workspace, reuse it and observe before clicking. An unavailable local account or input is not permission to switch accounts or upload to cloud.
 3. Read the returned observation first. Use `act` with `action: {type: observe}` for a fresh observation, or a read-only click on a current observed element ID only when necessary. Do not guess element IDs or execute selectors/scripts. Before crossing to a different site, check the task scope and current authorization. Unknown effects require reconciliation, not another attempt.
-4. Reuse the observation's screenshot/evidence when visual state materially supports the answer; do not capture the same page repeatedly. Close the workspace when the requested evidence is collected. Report a pending stop as pending until confirmed.
+4. Keep the cloud browser open if the user asked to view or control the site, or if the site needs the user to sign in or perform a manual step. Point them to the cloud browser bar below the conversation and ask them to choose 「接管操作」, sign in themselves, and select 「交还给 AI」 when finished. They can choose to save eligible site login state encrypted for later use. If takeover is unavailable, report the actual limitation. For background public research, close a workspace once its evidence has been collected and nobody needs to use it. Report a pending stop as pending until confirmed.
 5. For a legacy-only `browser_run`, use the smallest `waitFor`, `followLink` or `scroll` sequence, remain within its starting-domain boundary and request a screenshot only if needed. Do not fill, submit or sign in with either entry.
 6. Base the response on the returned title, final URL, captured text, timestamp and evidence references. Put a Markdown link next to each material current claim. An already-connected API/MCP that provides the requested information is preferred to browser interaction.
 
@@ -34,8 +35,7 @@ Prefer available `web_search` and `web_fetch` tools for ordinary public research
 
 ## Boundaries
 
-- This Skill is read-only. It must not fill or submit forms, sign in, enter credentials, upload files, post content, make purchases, change settings, or trigger any external write.
+- AI browser actions are read-only. Never read, request, or enter passwords, verification codes, or other credentials. Never submit a form, sign in, or perform an external write on the user's behalf.
 - Do not execute arbitrary JavaScript, shell commands, browser extensions, or downloaded files.
 - Do not bypass authentication, paywalls, anti-bot controls, robots restrictions, network policy, domain allowlists, or tenant authorization.
 - Do not navigate to private, loopback, link-local, metadata-service, or other internal network addresses.
-- If the task requires login, write actions, or unsupported interaction, stop and explain which separately governed capability would be required.

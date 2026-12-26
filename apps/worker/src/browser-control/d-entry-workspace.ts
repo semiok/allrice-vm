@@ -365,9 +365,11 @@ export async function actDEntryBrowserWorkspace(
   controller.busy = true;
   let stopRenewal: (() => Promise<void>) | undefined;
   let loginWait = false;
+  let staleObservation = false;
   let answer: BrowserObservation | null = null;
+  let dispatchedLease: string | undefined;
+  let startConfirmed = false;
   try {
-    endAgent = live?.beginAgent(op.command.fence);
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
         op.ledger.policyOptions,
@@ -379,6 +381,8 @@ export async function actDEntryBrowserWorkspace(
     for (;;) {
       signal.throwIfAborted();
       try {
+        // Parked approval attempts never retain driver ownership between polls.
+        endAgent = live?.beginAgent(op.command.fence);
         ({ leaseToken } = await op.ledger.dispatch({
           scope,
           operationId,
@@ -387,6 +391,8 @@ export async function actDEntryBrowserWorkspace(
         }));
         break;
       } catch (error) {
+        endAgent?.();
+        endAgent = undefined;
         if (
           !(error instanceof Error) ||
           !['approval_required', 'approval_invalid_or_stale'].includes(
@@ -405,11 +411,13 @@ export async function actDEntryBrowserWorkspace(
       leaseToken,
       attempt: binding.attempt,
     };
+    dispatchedLease = leaseToken;
     const started = await op.ledger.startOperation({
       ...receipt,
       receiptId: cloudStableId(operationId + ':start'),
     });
     if (!started.mayExecute) throw unavailable();
+    startConfirmed = true;
     const renewLease = inFlightHeartbeat(async () => {
       signal.throwIfAborted();
       await op.ledger.heartbeat({ ...receipt, leaseMs: 15_000 });
@@ -464,10 +472,8 @@ export async function actDEntryBrowserWorkspace(
     } catch (error) {
       observation = null;
       screenshot = undefined;
-      const needsObservation =
-        !live &&
-        error instanceof Error &&
-        error.message === 'BROWSER_OBSERVATION_STALE';
+      staleObservation =
+        error instanceof Error && error.message === 'BROWSER_OBSERVATION_STALE';
       if (
         live &&
         live.canView(op.command.fence) &&
@@ -477,7 +483,7 @@ export async function actDEntryBrowserWorkspace(
         await live.pauseForLogin();
         loginWait = true;
       } else if (
-        !needsObservation &&
+        !staleObservation &&
         (!live || live.canView(op.command.fence))
       ) {
         controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
@@ -504,16 +510,26 @@ export async function actDEntryBrowserWorkspace(
       leaseToken,
       observation,
       db,
-      publish,
+      { publish },
     );
     await stopRenewal();
     stopRenewal = undefined;
     signal.throwIfAborted();
-    if (!latest && !loginWait) throw unavailable();
+    if (!latest && !loginWait)
+      throw live && staleObservation
+        ? Error('BROWSER_OBSERVATION_STALE')
+        : unavailable();
     if (live && latest && live.canView(op.command.fence)) live.latest = latest;
     if (latest && live && !live.canView(op.command.fence)) throw unavailable();
     answer = latest;
   } catch (error) {
+    if (dispatchedLease && !startConfirmed) {
+      // A failed start RPC might have committed. The database, rather than
+      // this catch, determines whether there is a durable start event.
+      await finishDEntryBrowserAction(op, dispatchedLease, null, db, {
+        beforeStart: true,
+      }).catch(() => undefined);
+    }
     await op.ledger.cancelDEntryOperation(
       scope,
       operationId,
@@ -560,19 +576,20 @@ export function currentSidebarBrowserOwner(
   return owner;
 }
 
-export function assertSidebarBrowserHandoff(
+export async function assertSidebarBrowserHandoff(
   view: { workspaceId: string; fence: number; observation: BrowserObservation },
   workerId: string,
 ) {
   const owner = owned.get(view.workspaceId)?.live;
-  if (
-    !owner ||
-    owner.opening.workerId !== workerId ||
-    owner.mode !== 'agent' ||
-    !owner.canView(view.fence) ||
-    owner.latest?.id !== view.observation.id
-  )
-    throw unavailable();
+  const current = () =>
+    owner &&
+    owner.opening.workerId === workerId &&
+    owner.mode === 'agent' &&
+    owner.canView(view.fence);
+  if (!owner || !current()) throw unavailable();
+  await owner.check();
+  if (!current()) throw unavailable();
+  return owner.latest?.id === view.observation.id;
 }
 
 export async function closeDEntryBrowserWorkspace(

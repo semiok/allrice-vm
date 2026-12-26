@@ -34,6 +34,41 @@ function fixture(
 }
 afterEach(() => vi.unstubAllGlobals());
 
+it('dismisses a recovered unknown first prompt with its original ID and server proof', async () => {
+  const blankState = vi.fn();
+  const { tracker, root, grant } = fixture(blankState);
+  const receipt = {
+    requestId: 'original',
+    state: 'failed',
+    nativeAccepted: false,
+  };
+  const fetch = vi
+    .fn()
+    .mockResolvedValueOnce(
+      Response.json({ receipt: { ...receipt, canDismissUnconfirmed: true } }),
+    )
+    .mockResolvedValueOnce(
+      Response.json({ receipt: { ...receipt, dismissedUnconfirmed: true } }),
+    );
+  vi.stubGlobal('fetch', fetch);
+  tracker.restoreIntent(root, 'original');
+  await tracker.reconcile(root, grant.signal);
+  expect(tracker.read(root)).toMatchObject({
+    phase: 'checking',
+    canDismissUnconfirmed: true,
+  });
+  expect(tracker.begin(root, 'new-before-dismissal', '下一条')).toBe(false);
+  expect(fetch).toHaveBeenCalledOnce();
+  await tracker.reconcile(root, grant.signal, 'dismiss-unconfirmed');
+  expect(fetch).toHaveBeenLastCalledWith(
+    '/api/v1/me/native-task-queue?threadId=thread&requestId=original&action=dismiss-unconfirmed',
+    expect.objectContaining({ method: 'POST' }),
+  );
+  expect(tracker.read(root)).toBeUndefined();
+  expect(blankState).toHaveBeenLastCalledWith(root, 'retired', 'original');
+  expect(tracker.begin(root, 'new-after-dismissal', '下一条')).toBe(true);
+});
+
 it.each([401, 403, 404, 410])(
   'distinguishes login expiry from withdrawal while reading a receipt (%s)',
   async (status) => {
@@ -526,7 +561,7 @@ it('treats a retired unrecorded prompt as never accepted and ignores a stale rec
     }),
   );
   vi.stubGlobal('fetch', fetch);
-  await tracker.reconcile(root, grant.signal, true);
+  await tracker.reconcile(root, grant.signal, 'retire-unrecorded');
   expect(fetch).toHaveBeenCalledWith(
     expect.stringContaining('requestId=original&action=retire-unrecorded'),
     expect.objectContaining({ method: 'POST' }),
@@ -620,8 +655,8 @@ it('reports one failed retirement for concurrent clicks without unlocking the or
   });
   const fetch = vi.fn(() => reply);
   vi.stubGlobal('fetch', fetch);
-  const first = tracker.reconcile(root, grant.signal, true);
-  const duplicate = tracker.reconcile(root, grant.signal, true);
+  const first = tracker.reconcile(root, grant.signal, 'retire-unrecorded');
+  const duplicate = tracker.reconcile(root, grant.signal, 'retire-unrecorded');
   expect(first).toBe(duplicate);
   answerRetirement(new Response(null, { status: 503 }));
   await expect(first).rejects.toThrow('prompt_retirement_unavailable');

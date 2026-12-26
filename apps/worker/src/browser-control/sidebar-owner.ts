@@ -5,11 +5,14 @@ import {
   type createDEntryBrowserRun,
   type getDatabase,
 } from '@allrice/database';
-import type {
-  BrowserObservation,
-  SidebarBrowserControl,
-  SidebarBrowserInput,
-  SidebarBrowserView,
+import {
+  fitSidebarBrowserViewport,
+  type BrowserObservation,
+  type SidebarBrowserControl,
+  type SidebarBrowserInput,
+  type SidebarBrowserView,
+  type SidebarBrowserViewport,
+  type SidebarBrowserViewportSize,
 } from '@allrice/contracts';
 import type {
   BrowserScreencastFrame,
@@ -18,13 +21,17 @@ import type {
 
 type Point = { x: number; y: number };
 type Viewer = {
-  frame(frame: BrowserScreencastFrame): void;
-  point(point: Point): void;
+  frame(frame: BrowserScreencastFrame, viewportRevision: number): void;
+  point(point: Point, viewportRevision: number): void;
   stop(replaced?: boolean): void;
 };
 export type SidebarViewerConnection = {
   detach(): Promise<void>;
-  input(event: SidebarBrowserInput): Promise<void>;
+  input(
+    event: SidebarBrowserInput,
+    viewportRevision: number,
+  ): Promise<SidebarBrowserViewport | undefined>;
+  resize(size: SidebarBrowserViewportSize): Promise<SidebarBrowserViewport>;
   control(request: SidebarBrowserControl): Promise<void>;
 };
 
@@ -37,8 +44,11 @@ export class SidebarBrowserOwner {
   private inputViewer?: Viewer;
   private viewing?: Promise<void>;
   private draining?: Promise<void>;
-  private inputInFlight?: Promise<void>;
+  private inputInFlight?: Promise<SidebarBrowserViewport | undefined>;
   private aiInFlight?: Promise<void>;
+  private resizeInFlight?: Promise<SidebarBrowserViewport>;
+  viewportRevision = 1;
+  private composing = false;
   private returned?: (value: BrowserObservation) => void;
   private transition = false;
 
@@ -84,6 +94,7 @@ export class SidebarBrowserOwner {
   }
 
   beginAgent(fence: number) {
+    if (this.resizeInFlight) throw Error('BROWSER_OBSERVATION_STALE');
     if (
       this.mode !== 'agent' ||
       this.fence !== fence ||
@@ -161,10 +172,36 @@ export class SidebarBrowserOwner {
     };
   }
 
+  async viewport(): Promise<SidebarBrowserViewport> {
+    if (!this.driver) throw Error('BROWSER_VIEWPORT_UNAVAILABLE');
+    return {
+      ...this.driver.viewportSize(),
+      viewportRevision: this.viewportRevision,
+      zoom: await this.driver.viewportZoom(),
+    };
+  }
+
+  private startViewerFrames(
+    viewer: Viewer,
+    fence: number,
+    driver: LiveBrowserDriver,
+  ) {
+    const revision = this.viewportRevision;
+    return driver.startScreencast((frame) => {
+      if (
+        this.viewer === viewer &&
+        this.canView(fence) &&
+        this.viewportRevision === revision
+      )
+        viewer.frame(frame, revision);
+    });
+  }
+
   private disconnect(replaced = false) {
     const current = this.viewer;
     this.viewer = undefined;
     this.inputViewer = undefined;
+    this.composing = false;
     const driver = this.driver;
     if (current && driver) {
       this.draining = Promise.all([
@@ -177,7 +214,13 @@ export class SidebarBrowserOwner {
             this.abort(Error('BROWSER_INPUT_STATE_UNKNOWN'));
         });
     }
-    this.viewing = driver?.stopScreencast().catch(() => {
+    const resize = this.resizeInFlight;
+    const stop =
+      driver &&
+      (resize
+        ? resize.catch(() => undefined).then(() => driver.stopScreencast())
+        : driver.stopScreencast());
+    this.viewing = stop?.catch(() => {
       if (!this.signal.aborted)
         this.abort(Error('BROWSER_SCREENCAST_STOP_FAILED'));
     });
@@ -203,9 +246,7 @@ export class SidebarBrowserOwner {
       if (this.viewer !== viewer || !this.canView(fence))
         throw Error('BROWSER_VIEW_UNAVAILABLE');
       signal.throwIfAborted();
-      await driver.startScreencast((frame) => {
-        if (this.viewer === viewer && this.canView(fence)) viewer.frame(frame);
-      });
+      await this.startViewerFrames(viewer, fence, driver);
       signal.throwIfAborted();
       if (this.viewer !== viewer || !this.canView(fence))
         throw Error('BROWSER_VIEW_UNAVAILABLE');
@@ -219,35 +260,119 @@ export class SidebarBrowserOwner {
         if (this.viewer === viewer) this.disconnect();
         await Promise.all([this.viewing, this.draining]);
       },
-      input: (event) => this.input(fence, viewer, event),
+      input: (event, revision) => this.input(fence, viewer, event, revision),
+      resize: (size) => this.resize(fence, viewer, size),
       control: (request) => this.control(viewer, request),
     };
   }
 
   point(point: Point) {
     if (this.canView(this.fence) && this.mode === 'agent')
-      this.viewer?.point(point);
+      this.viewer?.point(point, this.viewportRevision);
+  }
+
+  private async resize(
+    fence: number,
+    viewer: Viewer,
+    request: SidebarBrowserViewportSize,
+  ) {
+    const driver = this.driver;
+    if (!driver || this.viewer !== viewer || !this.canView(fence))
+      throw Error('BROWSER_VIEW_UNAVAILABLE');
+    if (this.composing || this.resizeInFlight)
+      throw Error('BROWSER_VIEWPORT_BUSY');
+    const size = fitSidebarBrowserViewport(request);
+    const current = driver.viewportSize();
+    const revision = this.viewportRevision;
+    if (size.width === current.width && size.height === current.height)
+      return this.viewport();
+    const resize = async () => {
+      await Promise.all([this.aiInFlight, this.inputInFlight, this.draining]);
+      if (this.viewer !== viewer || !this.canView(fence) || this.composing)
+        throw Error('BROWSER_VIEWPORT_BUSY');
+      this.viewportRevision++;
+      this.latest = null;
+      await driver.resizeViewport(size);
+      if (this.viewer !== viewer || !this.canView(fence))
+        throw Error('BROWSER_VIEW_UNAVAILABLE');
+      await this.startViewerFrames(viewer, fence, driver);
+      return this.viewport();
+    };
+    const pending = resize();
+    this.resizeInFlight = pending;
+    try {
+      return await pending;
+    } catch (error) {
+      if (this.viewportRevision !== revision && this.viewer === viewer)
+        this.disconnect();
+      throw error;
+    } finally {
+      this.resizeInFlight = undefined;
+    }
   }
 
   private async input(
     fence: number,
     viewer: Viewer,
     event: SidebarBrowserInput,
+    viewportRevision: number,
   ) {
     this.requireHuman(fence, viewer);
+    if (viewportRevision !== this.viewportRevision || this.resizeInFlight)
+      throw Error('BROWSER_VIEWPORT_CHANGED');
     const driver = this.driver;
     if (!driver || this.inputInFlight) throw Error('BROWSER_INPUT_BUSY');
+    const changesViewport = event.type === 'zoom' || event.type === 'refresh';
+    if (event.type === 'zoom' && this.composing)
+      throw Error('BROWSER_VIEWPORT_BUSY');
     this.inputViewer = viewer;
-    const pending = driver.input(event);
+    const perform = async () => {
+      if (!changesViewport) {
+        await driver.input(event);
+        return;
+      }
+      this.viewportRevision++;
+      this.latest = null;
+      await driver.stopScreencast();
+      this.requireHuman(fence, viewer);
+      await driver.input(event);
+      this.requireHuman(fence, viewer);
+      await this.startViewerFrames(viewer, fence, driver);
+      return this.viewport();
+    };
+    const pending = perform();
     this.inputInFlight = pending;
     try {
-      await pending;
+      const viewport = await pending;
+      if (this.viewer === viewer) {
+        if (event.type === 'composition') this.composing = Boolean(event.text);
+        if (
+          event.type === 'commit' ||
+          event.type === 'blur' ||
+          event.type === 'click' ||
+          event.type === 'refresh'
+        )
+          this.composing = false;
+      }
+      return viewport;
+    } catch (error) {
+      if (
+        this.viewer === viewer &&
+        (changesViewport ||
+          event.type === 'composition' ||
+          event.type === 'commit' ||
+          event.type === 'blur' ||
+          (event.type === 'click' && this.composing))
+      )
+        this.disconnect();
+      throw error;
     } finally {
       if (this.inputInFlight === pending) this.inputInFlight = undefined;
     }
   }
 
   private async control(viewer: Viewer, request: SidebarBrowserControl) {
+    await this.resizeInFlight;
     const driver = this.driver;
     const oldMode = this.mode;
     if (

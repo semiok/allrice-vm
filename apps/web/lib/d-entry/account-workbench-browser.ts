@@ -3944,6 +3944,7 @@ export function createAccountWorkbenchBrowser(
         const phase = outcome.receipt?.nativeAccepted
           ? 'accepted'
           : outcome.receipt?.nativeNotAccepted ||
+              outcome.receipt?.dismissedUnconfirmed ||
               outcome.receipt?.state === 'cancelled'
             ? 'retired'
             : undefined;
@@ -3988,7 +3989,7 @@ export function createAccountWorkbenchBrowser(
                   identity,
                   requestId,
                   checking,
-                  !abandon,
+                  { retireUnrecorded: !abandon },
                 );
                 if (settled.withdrawn) throw Error('首条消息仍在核对。');
                 if (await apply(settled, checking)) return;

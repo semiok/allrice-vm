@@ -1,4 +1,4 @@
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { nativePromptAccepted } from '../d-entry-first-prompt.ts';
 import { dispatchReplayedKey, terminalTurnKey } from './types.ts';
 import { isDeepStrictEqual } from 'node:util';
@@ -93,9 +93,14 @@ type DraftAdmission = {
 };
 
 const jsonValue = z.json();
+const singleTextPrompt = z.tuple([
+  z.strictObject({ type: z.literal('text'), text: z.string() }),
+]);
 const ownerSkipKey = 'ownerSkipRequest';
+const dismissedPromptKey = 'dismissedUnconfirmedPrompt';
 const reservedInputKeys = [
   ownerSkipKey,
+  dismissedPromptKey,
   dEntryTaskModelSelectionKey,
   dEntryDraftModelKey,
   dEntryDraftSkillsKey,
@@ -114,6 +119,18 @@ function purgedPromptRoot(tx: TransactionSql) {
 function unconfirmedDispatch(tx: TransactionSql) {
   return tx`q.state in ('dispatching', 'recovering', 'uncertain', 'failed')
     and q.native_message_id is null and not q.native_prompt_not_accepted`;
+}
+
+function closedUnconfirmedPrompt(tx: TransactionSql) {
+  return tx`q.state='failed' and q.native_operation='dispatch'
+    and q.native_attempt_id is not null and q.native_message_id is null
+    and q.native_receipt_id is null and q.native_cursor is null
+    and q.no_acceptance_retryable is null and not q.native_prompt_not_accepted
+    and q.input->>${dismissedPromptKey} is distinct from 'true'
+    and exists (select 1 from allrice_d_entry_account_execution_fences f
+      where f.execution_id=q.id and f.person_id=q.person_id and f.organization_id=q.organization_id
+        and f.vm_id=q.vm_id and f.native_session_id=q.native_session_id and f.generation=q.native_generation
+        and f.stage='finished' and f.message_id is null and f.superseded_by is null)`;
 }
 
 function currentQueueRoot(tx: TransactionSql, allowPurgedReceipt = false) {
@@ -138,6 +155,7 @@ function currentQueueRoot(tx: TransactionSql, allowPurgedReceipt = false) {
 
 function promptPosition(tx: TransactionSql) {
   return tx`q.source='prompt' and not (q.input ? 'brandMediaAi')
+    and q.input->>${dismissedPromptKey} is distinct from 'true'
     and q.input->'request'->>'requestId'=q.request_id
     and jsonb_typeof(q.input->'request'->'content')='array'
     and q.input->'request'->'content'<>'[]'::jsonb
@@ -159,6 +177,7 @@ type FirstPromptProjection = {
   state: DEntryTaskQueueState;
   nativeAccepted: boolean;
   nativeNotAccepted: true | null;
+  canDismissUnconfirmed: true | null;
   text: string;
 };
 
@@ -174,6 +193,7 @@ function firstPromptSql(
         select first.request_id as "requestId", first.state,
           first.native_accepted as "nativeAccepted",
           nullif(first.native_prompt_not_accepted, false) as "nativeNotAccepted",
+          nullif(first.can_dismiss, false) as "canDismissUnconfirmed",
           left(coalesce((select string_agg(part->>'text', E'\\n' order by ord)
             from jsonb_array_elements(case
               when jsonb_typeof(first.content)='array' then first.content
@@ -182,7 +202,8 @@ function firstPromptSql(
         from (
           select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
             q.vm_id, q.native_session_id,
-            q.input->'request'->'content' as content, q.native_prompt_not_accepted
+            q.input->'request'->'content' as content, q.native_prompt_not_accepted,
+            (${closedUnconfirmedPrompt(tx)}) as can_dismiss
           from allrice_d_entry_task_queue q
           where q.thread_id=${thread} and ${promptPosition(tx)}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
@@ -619,7 +640,7 @@ export function createIntakeMethods(
               or input - ${terminalTurnKey} - ${dispatchReplayedKey} - 'teamReturnDismissed'
               - 'nativeDispatchScopeId' - 'requeuedPromptRequestId'
               - ${dEntryTaskModelSelectionKey} - ${dEntryAdmittedTeamIntentKey} - ${dEntryBuiltInDelegationKey} - ${dEntryDraftModelKey}
-              - ${ownerSkipKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
+              - ${ownerSkipKey} - ${dismissedPromptKey} - ${steerAttemptKey} - ${steeredIntoKey} - ${admittedSteersKey}
               - ${dEntryDraftSkillsKey} = ${tx.json(input.input)}::jsonb
               and (input->${dEntryDraftSkillsKey}) is not distinct from ${draftSkills ? tx.json(draftSkills) : null}::jsonb)) is true as same_request
           from allrice_d_entry_task_queue where person_id=${binding.personId}
@@ -1220,6 +1241,9 @@ export function createIntakeMethods(
       context: RequestContext,
       threadId: string,
       originalRequestId: string,
+      {
+        dismissClosedDispatch = false,
+      }: { dismissClosedDispatch?: boolean } = {},
     ) {
       const { actor, sessionId, organizationId, workspaceId } = context;
       if (!sessionId || !workspaceId || actor.type !== 'user') return deny();
@@ -1270,6 +1294,29 @@ export function createIntakeMethods(
         await tx`insert into allrice_d_entry_task_quotas(person_id)
           values (${actor.id}) on conflict (person_id) do nothing`;
         if ((await lockQuota(tx, actor.id)) === null) return deny();
+        if (dismissClosedDispatch) {
+          // Retire only a fenced terminal dispatch on this disk. Its native
+          // outcome remains unknown and its original request stays unique.
+          if (!root.on_current_disk) return;
+          const [dismissed] = await tx<
+            { id: string }[]
+          >`update allrice_d_entry_task_queue q
+            set input=jsonb_set(q.input, array[${dismissedPromptKey}]::text[], 'true'::jsonb),
+                updated_at=clock_timestamp()
+            where q.person_id=${actor.id} and q.organization_id=${organizationId}
+              and q.workspace_id=${workspaceId} and q.employee_instance_id=${root.employee_instance_id}
+              and q.thread_id=${thread} and q.vm_id=${root.vm_id} and q.native_session_id=${root.native_session_id}
+              and q.login_session_id=${sessionId} and q.request_id=${requestId}
+              and q.source='prompt' and ${promptPosition(tx)} and ${closedUnconfirmedPrompt(tx)}
+            returning q.id`;
+          if (dismissed)
+            await stageDEntryTaskWake(tx, {
+              personId: actor.id,
+              kind: 'settled',
+              taskId: dismissed.id,
+            });
+          return;
+        }
         if (
           (
             await tx`select 1 from allrice_d_entry_task_queue
@@ -1290,12 +1337,31 @@ export function createIntakeMethods(
       });
     },
 
+    async readThreadPublicationSource(
+      context: RequestContext,
+      threadId: string,
+    ) {
+      if (!context.sessionId || context.actor.type !== 'user') return deny();
+      const thread = UuidSchema.parse(threadId);
+      return transaction(async (tx) => {
+        const [source] = await tx<
+          { workspaceId: string; employeeInstanceId: string }[]
+        >`
+          select s.workspace_id as "workspaceId", s.employee_instance_id as "employeeInstanceId"
+          from allrice_chat_sessions s where s.id=${thread}
+            and ${authorizedQueueThread(tx, context, thread)}`;
+        if (!source) return deny();
+        return source;
+      });
+    },
+
     /** Recover the original prompt receipt after losing the HTTP response.
      * An absent row supplies no evidence that a concurrent enqueue failed. */
     readPromptReceipt(
       context: RequestContext,
       threadId: string,
       originalRequestId: string,
+      { includeTextDigest = false }: { includeTextDigest?: boolean } = {},
     ) {
       if (
         !context.sessionId ||
@@ -1314,16 +1380,23 @@ export function createIntakeMethods(
             native_accepted: boolean | null;
             native_prompt_not_accepted: boolean | null;
             purged_failure: boolean | null;
+            can_dismiss: boolean | null;
+            dismissed: boolean | null;
+            content?: unknown;
           }[]
         >`
           select ${authorizedQueueThread(tx, context, thread)} as thread_visible,
                  admitted.state, admitted.native_accepted, admitted.native_prompt_not_accepted,
-                 admitted.purged_failure
+                 admitted.purged_failure, admitted.can_dismiss, admitted.dismissed
+                 ${includeTextDigest ? tx`, admitted.content` : tx``}
           from (select 1) request
           left join lateral (
             select q.state, ${nativePromptAccepted(tx)} as native_accepted, q.native_prompt_not_accepted,
               case when ${unconfirmedDispatch(tx)}
-                then not ${currentQueueRoot(tx)} else false end as purged_failure
+                then not ${currentQueueRoot(tx)} else false end as purged_failure,
+              (${promptPosition(tx)} and ${closedUnconfirmedPrompt(tx)} and ${currentQueueRoot(tx)}) as can_dismiss,
+              (q.input->>${dismissedPromptKey}='true') as dismissed
+                ${includeTextDigest ? tx`, q.input->'request'->'content' as content` : tx``}
             from allrice_d_entry_task_queue q
             where q.request_id=${requestId} and q.source='prompt'
               and q.thread_id=${thread} and q.login_session_id=${context.sessionId}
@@ -1335,6 +1408,12 @@ export function createIntakeMethods(
             where login.id=${context.sessionId} and login.user_id=${context.actor.id}
               and login.revoked_at is null and login.expires_at>clock_timestamp())`;
         if (!receipt?.thread_visible) return deny();
+        // Queue edits are serialized with dispatch and cannot change the
+        // prompt after native acceptance. Only certify an exact text block.
+        const content =
+          includeTextDigest && receipt.native_accepted
+            ? singleTextPrompt.safeParse(receipt.content)
+            : undefined;
         return receipt.state === null
           ? null
           : DEntryPromptReceiptSchema.parse({
@@ -1348,6 +1427,13 @@ export function createIntakeMethods(
                 !receipt.native_accepted && {
                   purgedFailure: true,
                 }),
+              ...(receipt.can_dismiss && { canDismissUnconfirmed: true }),
+              ...(receipt.dismissed && { dismissedUnconfirmed: true }),
+              ...(content?.success && {
+                textDigest: createHash('sha256')
+                  .update(content.data[0].text)
+                  .digest('hex'),
+              }),
             });
       });
     },
@@ -1514,6 +1600,8 @@ export function createIntakeMethods(
             firstPrompt: {
               ...firstPrompt,
               nativeNotAccepted: firstPrompt.nativeNotAccepted ?? undefined,
+              canDismissUnconfirmed:
+                firstPrompt.canDismissUnconfirmed ?? undefined,
             },
           }),
           tasks: page.map((row) => {

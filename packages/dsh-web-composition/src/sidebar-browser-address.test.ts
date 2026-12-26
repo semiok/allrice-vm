@@ -1,0 +1,40 @@
+import { expect, it } from 'vitest';
+import { sidebarBrowserAddress } from './sidebar-browser-address';
+
+it.each([
+  ['  xiaohongshu.com ', 'https://xiaohongshu.com/'],
+  ['www.xiaohongshu.com/explore', 'https://www.xiaohongshu.com/explore'],
+  ['https://example.com:443/a?b=c', 'https://example.com/a?b=c'],
+  ['HTTPS://EXAMPLE.COM/a', 'https://example.com/a'],
+  ['', null],
+  ['search terms', null],
+  ['https://example.com/a b', null],
+  ['example', null],
+  ['https://example.com/a#fragment', null],
+  ['//example.com', null],
+  ['javascript:alert(1)', null],
+  ['data:text/html,a', null],
+  ['http://example.com', null],
+  ['https://user:pass@example.com', null],
+  ['https://example.com:8443', null],
+  ['example.com:8443/path', null],
+  ['127.0.0.1', null],
+  ['192.168.1.1', null],
+  ['169.254.169.254', null],
+  ['https://0x7f000001/', null],
+  ['https://localhost./', null],
+  ['https://[::1]/', null],
+  ['https://[fc00::8]/', null],
+  ['https://[fe80::2]/', null],
+  ['https://[::ffff:127.0.0.1]/', null],
+  ['https://[2001:db8::1]/', null],
+  ['https://[2001:4860::8888]/', 'https://[2001:4860::8888]/'],
+  ['https://app.local./', null],
+  ['app.localhost', null],
+  ['app.internal', null],
+  ['app.test', null],
+  ['app.invalid', null],
+  ['app.onion', null],
+])('parses %s as %s', (input, expected) => {
+  expect(sidebarBrowserAddress(input)).toBe(expected);
+});

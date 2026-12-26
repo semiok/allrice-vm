@@ -7,14 +7,12 @@ import {
   useRef,
   useState,
   useSyncExternalStore,
-  type ComponentProps,
   type ReactNode,
 } from 'react';
 import type { Context } from '@deepseek-ai/cordis';
 import {
   Button,
   IconChecklistOutlineRegular,
-  IconGlobeOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   PropsRuntime,
@@ -46,6 +44,7 @@ import {
 import {
   WorkbenchEntries,
   WorkbenchGuideAction,
+  WorkbenchIcon,
   WorkbenchStart,
   moduleLabels,
 } from '../../../apps/web/app/chatflow/workbench-modules';
@@ -89,7 +88,10 @@ import type { ReferencePublicationTarget } from '../../../apps/web/app/chatflow/
 import type { ReferencePublicationOptions } from '../../../apps/web/app/chatflow/use-reference-publication-options';
 import '@allrice/ui/tokens.css';
 import css from './employee-panel-delivery.module.css';
-import { EmployeePanelSurface } from './employee-panel-surface';
+import {
+  EmployeeBrowserTabTitle,
+  EmployeePanelSurface,
+} from './employee-panel-surface';
 import {
   createEmployeePanelsDataPort,
   type EmployeePanelsDataResolver,
@@ -106,6 +108,7 @@ import {
   SidebarBrowserPanel,
 } from './sidebar-browser-panel';
 import { sidebarBrowserStatus } from './sidebar-browser-connection';
+import { submitEmployeeSessionRequest } from './employee-account-task-queue';
 
 const sidebarBrowserTab = 'allrice-cloud-sidebar-browser';
 const sidebarBrowserTitle = '云端浏览器';
@@ -137,7 +140,6 @@ function createSidebarScope(
     signal,
     selection,
     status: sidebarBrowserStatus(selection, signal),
-    requestOpen: undefined as ((url: string) => boolean) | undefined,
   };
 }
 
@@ -198,7 +200,8 @@ function SidebarBrowserGuideEntry({
   if (!useSidebarBrowserAvailable(browser)) return null;
   return (
     <WorkbenchGuideAction
-      icon={<IconGlobeOutlineRegular size={27} />}
+      icon={<WorkbenchIcon kind="browser" size={27} />}
+      kind="browser"
       title="云端浏览器"
       description="查看 AI 浏览并接管网页"
       onClick={open}
@@ -207,10 +210,12 @@ function SidebarBrowserGuideEntry({
 }
 
 function SidebarBrowserPane({
+  ctx,
   binding,
   sessionId,
   useTabInfo,
 }: PropsRuntime<'sidebar.right.pane.tab'> & {
+  ctx: Context;
   binding: EmployeePanelsBinding;
 }) {
   const snapshot = useOwner(binding, sessionId);
@@ -221,14 +226,43 @@ function SidebarBrowserPane({
       browser ? AbortSignal.any([browser.signal, tab.signal]) : tab.signal,
     [browser, tab.signal],
   );
-  if (!browser || !tab.visible || authority.aborted) return null;
+  if (!snapshot || !browser || !tab.visible || authority.aborted) return null;
+  const requestOpen = async (url: string, dismissUnknownRequestId?: string) => {
+    assertEmployeePanelSession(ctx, sessionId);
+    assertEmployeePanelsCurrent(binding, sessionId, snapshot, authority);
+    const session = ctx.sessions.binding(sessionId)?.session;
+    const {
+      loginSessionId,
+      files: { viewerId },
+    } = snapshot;
+    if (
+      browser.status.snapshot().availability !== 'available' ||
+      session?.getSnapshot().openState !== 'open' ||
+      !loginSessionId ||
+      !viewerId
+    )
+      return { kind: 'error' as const, text: '当前会话暂时无法发送打开请求。' };
+    return submitEmployeeSessionRequest(
+      ctx.conversation,
+      session,
+      `请在云端浏览器中打开 ${url}，保持页面打开，交由我操作。`,
+      authority,
+      {
+        ...browser.selection,
+        loginSessionId,
+        personId: viewerId,
+        dismissUnknownRequestId,
+        onReceipt: snapshot.onBrowserOpenReceipt,
+      },
+    );
+  };
   return (
     <EmployeePanelSurface part="body" key={snapshot?.scopeKey}>
       <SidebarBrowserPanel
         selection={browser.selection}
         source={browser.status}
         authority={authority}
-        requestOpen={(url) => browser.requestOpen?.(url) ?? false}
+        requestOpen={requestOpen}
       />
     </EmployeePanelSurface>
   );
@@ -238,37 +272,12 @@ function SidebarBrowserDock({
   ctx,
   binding,
   sessionId,
-  input,
-  inputActions,
 }: PropsRuntime<'conversation.input.dock'> & {
   ctx: Context;
   binding: EmployeePanelsBinding;
 }) {
   const snapshot = useOwner(binding, sessionId);
   const browser = sidebarScope(binding, snapshot);
-  useEffect(() => {
-    if (!browser || !snapshot) return;
-    const open = (url: string) => {
-      assertEmployeePanelSession(ctx, sessionId);
-      assertEmployeePanelsCurrent(binding, sessionId, snapshot, browser.signal);
-      if (browser.status.snapshot().availability !== 'available') return false;
-      if (input.phase !== 'plain' || input.draft || input.attachmentIds.length)
-        return false;
-      if (
-        !inputActions.insertText(
-          `请在云端浏览器中打开 ${url}，保持页面打开，交由我操作。`,
-          inputActions.captureInsertion(),
-        )
-      )
-        return false;
-      inputActions.submit();
-      return true;
-    };
-    browser.requestOpen = open;
-    return () => {
-      if (browser.requestOpen === open) browser.requestOpen = undefined;
-    };
-  }, [binding, browser, ctx, input, inputActions, sessionId, snapshot]);
   return browser ? (
     <SidebarBrowserCard
       source={browser.status}
@@ -668,8 +677,6 @@ export function EmployeePanelsHeader({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const filesUnread = useEmployeePanelsUnread(snapshot);
-  const browser = sidebarScope(binding, snapshot);
-  const browserAvailable = useSidebarBrowserAvailable(browser);
   useEffect(() => {
     // The native store is adopted during render, after the selection signal.
     const sidebar = ctx.sidebarRight;
@@ -685,24 +692,6 @@ export function EmployeePanelsHeader({
         sessionId={sessionId}
         snapshot={snapshot}
         filesUnread={filesUnread}
-        additionalEntry={
-          browser && browserAvailable
-            ? {
-                label: '云端浏览器',
-                icon: <IconGlobeOutlineRegular size={20} />,
-                open() {
-                  assertEmployeePanelSession(ctx, sessionId);
-                  assertEmployeePanelsCurrent(
-                    binding,
-                    sessionId,
-                    snapshot,
-                    browser.signal,
-                  );
-                  ctx.sidebarRight.openTab(sidebarBrowserTab);
-                },
-              }
-            : undefined
-        }
       />
     </EmployeePanelSurface>
   ) : null;
@@ -729,18 +718,15 @@ export function EmployeePanelsEntries({
   sessionId,
   snapshot,
   filesUnread = snapshot.filesUnread,
-  additionalEntry,
 }: {
   ctx: Context;
   binding: EmployeePanelsBinding;
   sessionId: SessionIdOf;
   snapshot: EmployeePanelsSnapshot;
   filesUnread?: number | null;
-  additionalEntry?: ComponentProps<typeof WorkbenchEntries>['additionalEntry'];
 }) {
   return (
     <WorkbenchEntries
-      additionalEntry={additionalEntry}
       counts={{
         files: filesUnread ?? 0,
         materials: 0,
@@ -861,50 +847,27 @@ export function EmployeePanelsGuide({
 }) {
   const snapshot = useOwner(binding, sessionId);
   const { tab } = useTabInfo();
-  const sciencePack = ctx.get?.('allriceScienceReviewPack');
   const browser = sidebarScope(binding, snapshot);
   if (!snapshot || !tab.visible) return null;
   return (
     <EmployeePanelSurface part="body">
       <WorkbenchStart
         additionalEntry={
-          <>
-            {browser && (
-              <SidebarBrowserGuideEntry
-                browser={browser}
-                open={() => {
-                  assertEmployeePanelSession(ctx, sessionId);
-                  assertEmployeePanelsCurrent(
-                    binding,
-                    sessionId,
-                    snapshot,
-                    tab.signal,
-                  );
-                  tab.actions.openTab(sidebarBrowserTab, { replaceTab: true });
-                }}
-              />
-            )}
-            {sciencePack && (
-              <EmployeeScienceReviewEntry
-                pack={sciencePack}
-                sessionId={sessionId}
-                visible={tab.visible}
-                open={() => {
-                  assertEmployeePanelSession(ctx, sessionId);
-                  assertEmployeePanelsCurrent(
-                    binding,
-                    sessionId,
-                    snapshot,
-                    tab.signal,
-                  );
-                  tab.actions.openResource(
-                    formatScienceBundleResourceAddress({ sessionId }),
-                    { replaceTab: true },
-                  );
-                }}
-              />
-            )}
-          </>
+          browser && (
+            <SidebarBrowserGuideEntry
+              browser={browser}
+              open={() => {
+                assertEmployeePanelSession(ctx, sessionId);
+                assertEmployeePanelsCurrent(
+                  binding,
+                  sessionId,
+                  snapshot,
+                  tab.signal,
+                );
+                tab.actions.openTab(sidebarBrowserTab, { replaceTab: true });
+              }}
+            />
+          )
         }
         onOpen={(kind) => {
           assertEmployeePanelSession(ctx, sessionId);
@@ -2062,7 +2025,9 @@ export function apply(ctx: Context) {
           scope.slots.register(
             { name: 'sidebar.right.pane.tab.title', key: sidebarBrowserTab },
             () => (
-              <span data-allrice-browser-tab-title>{sidebarBrowserTitle}</span>
+              <EmployeeBrowserTabTitle>
+                {sidebarBrowserTitle}
+              </EmployeeBrowserTabTitle>
             ),
           ),
         );
@@ -2070,7 +2035,7 @@ export function apply(ctx: Context) {
           scope.slots.register(
             { name: 'sidebar.right.pane.tab', key: sidebarBrowserTab },
             (props: PropsRuntime<'sidebar.right.pane.tab'>) => (
-              <SidebarBrowserPane {...props} binding={binding} />
+              <SidebarBrowserPane {...props} ctx={scope} binding={binding} />
             ),
           ),
         );

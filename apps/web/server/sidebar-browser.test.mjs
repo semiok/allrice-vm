@@ -252,12 +252,26 @@ describe('sidebar browser Web host transport', () => {
               JSON.stringify({
                 kind: 'ack',
                 seq: message.seq,
+                ...(message.input?.type === 'zoom' && {
+                  viewport: { width: 390, height: 780, viewportRevision: 2 },
+                }),
                 unrecognized: 'protected fixture marker',
               }),
             );
             return;
           }
-          const bytes = Buffer.from([0, 0, 0, fixture.fence, 0xff, 0xd8]);
+          const bytes = Buffer.from([
+            0,
+            0,
+            0,
+            fixture.fence,
+            0,
+            0,
+            0,
+            1,
+            0xff,
+            0xd8,
+          ]);
           peer.send(bytes);
           if (message.kind === 'both')
             peer.send(JSON.stringify({ kind: 'state', view: 'protected' }));
@@ -305,6 +319,23 @@ describe('sidebar browser Web host transport', () => {
         const [frame, binary] = await once(socket, 'message');
         expect(binary).toBe(true);
         expect(frame.readUInt32BE()).toBe(fixture.fence);
+        expect(frame.readUInt32BE(4)).toBe(1);
+        const zoom = once(socket, 'message');
+        socket.send(
+          JSON.stringify({
+            kind: 'input',
+            seq: 1,
+            input: { type: 'zoom', scale: 1.25 },
+            viewportRevision: 1,
+          }),
+        );
+        const [zoomAck, zoomBinary] = await zoom;
+        expect(zoomBinary).toBe(false);
+        expect(JSON.parse(zoomAck.toString())).toMatchObject({
+          kind: 'ack',
+          seq: 1,
+          viewport: { width: 390, height: 780, viewportRevision: 2 },
+        });
         const pendingScreen = Promise.withResolvers();
         const releaseScreen = Promise.withResolvers();
         fixture.observe = async () => {

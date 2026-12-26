@@ -121,6 +121,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
   const stop = () => authorityLost.abort(Error('BROWSER_AUTHORITY_LOST'));
   const pending = new Set<Promise<void>>();
   const admit = createRuntimePolicyAdmission(op.ledger.policyOptions);
+  let runningLeaseToken: string | undefined;
   const assertCurrent = inFlightHeartbeat(async () => {
     lifetime.throwIfAborted();
     await withRetryableTransaction(
@@ -128,14 +129,27 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
       async (transaction) => {
         await transaction`set local lock_timeout='500ms'`;
         // Admission pins the root before the policy, grant and browser rows.
-        await admit({ transaction, binding, phase: 'replay', now: new Date() });
+        await admit({
+          transaction,
+          binding,
+          phase: 'replay',
+          now: new Date(),
+          ...(runningLeaseToken && { allowBrowserContinuation: true }),
+        });
         const [live] =
           await transaction`select id from allrice_runtime_operations
         where id=${operationId} and run_id=${binding.task.runId}
           and organization_id=${scope.organizationId} and workspace_id=${scope.workspaceId}
           and snapshot->'binding'=${transaction.json(binding)}
           and snapshot->>'cancelRequestId' is null
-          and snapshot->>'status' in ('ready','waiting_user','dispatched','running')`;
+          and snapshot->>'status' in ('ready','waiting_user','dispatched','running')
+          ${
+            runningLeaseToken
+              ? transaction`and lease_owner=${op.workerId}
+            and lease_expires_at>clock_timestamp()
+            and lease_token_hash=encode(sha256(convert_to(${runningLeaseToken},'UTF8')),'hex')`
+              : transaction``
+          }`;
         if (!live) throw Error('BROWSER_AUTHORITY_LOST');
       },
       {
@@ -244,6 +258,7 @@ export async function runDEntryBrowserPhysicalOperation<Result>(
         throw error;
       });
     if (!started.mayExecute) throw Error('BROWSER_ATTEMPT_ALREADY_STARTED');
+    runningLeaseToken = lease.leaseToken;
     let result: Result | undefined;
     let closed = true;
     let outcome: 'succeeded' | 'failed' | 'canceled' | 'unknown';

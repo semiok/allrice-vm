@@ -22,7 +22,13 @@ import {
 
 type Tx = postgres.TransactionSql;
 export type CloudGrantKind = 'compute' | 'browser';
-type Scope = {
+type BrowserSkillScope = {
+  organizationId: string | postgres.Fragment;
+  workspaceId: string | postgres.Fragment;
+  ownerId?: string | postgres.Fragment;
+  employeeInstanceId?: string | postgres.Fragment;
+};
+type Scope = BrowserSkillScope & {
   organizationId: string;
   workspaceId: string;
   personIds?: readonly string[];
@@ -85,9 +91,11 @@ type VocationalBrowserSkillFacts = {
   procedure_frontmatter: unknown[];
 };
 
-function browserSkillEmployees(tx: postgres.Sql | Tx, scope: Scope) {
+function browserSkillEmployees(
+  tx: postgres.ISql,
+  scope: BrowserSkillScope & Pick<Scope, 'personIds' | 'employeeId'>,
+) {
   const { organizationId, workspaceId } = scope;
-  const orgKey = organizationId.toLowerCase();
   return tx<BrowserSkillEmployee[]>`
     select i.owner_id,i.id as instance_id,a.employee_version_id,s.value as vocational_settings
     from allrice_employee_instances i
@@ -101,7 +109,7 @@ function browserSkillEmployees(tx: postgres.Sql | Tx, scope: Scope) {
     join allrice_workspaces w on w.id=i.workspace_id and w.organization_id=o.id and w.archived_at is null
     join allrice_users u on u.id=i.owner_id and u.status='active'
     left join allrice_settings s on s.scope_type='user' and s.scope_id=i.owner_id
-      and s.key=${`vocational-skill-v1:${orgKey}`}
+      and s.key=('vocational-skill-v1:' || i.organization_id::text)
     where i.organization_id=${organizationId} and i.workspace_id=${workspaceId}
       and i.archived_at is null
       and exists(select 1 from allrice_memberships m
@@ -111,6 +119,7 @@ function browserSkillEmployees(tx: postgres.Sql | Tx, scope: Scope) {
       and not exists(select 1 from allrice_platform_employee_tenant_assignments d
         where d.organization_id=a.organization_id and d.workspace_id=a.workspace_id
           and d.tenant_employee_id=a.employee_id and not d.active)
+      ${scope.ownerId ? tx`and i.owner_id=${scope.ownerId}` : tx``}
       ${scope.personIds ? tx`and i.owner_id=any(${tx.array([...scope.personIds])}::uuid[])` : tx``}
       ${scope.employeeId ? tx`and a.employee_id=${scope.employeeId}` : tx``}
       ${scope.employeeInstanceId ? tx`and i.id=${scope.employeeInstanceId}` : tx``}
@@ -118,17 +127,20 @@ function browserSkillEmployees(tx: postgres.Sql | Tx, scope: Scope) {
 }
 
 function personalBrowserSkillShadows(
-  tx: postgres.Sql | Tx,
-  { organizationId, workspaceId }: Scope,
-  candidateInstanceIds: string[],
+  tx: postgres.ISql,
+  { organizationId, workspaceId }: BrowserSkillScope,
+  candidateInstanceIds: string[] | postgres.Fragment,
 ) {
+  const instances = Array.isArray(candidateInstanceIds)
+    ? tx`${tx.array(candidateInstanceIds)}::uuid[]`
+    : candidateInstanceIds;
   return tx<{ instance_id: string; name: string }[]>`
     select b.instance_id,i.name from allrice_personal_skill_bindings b
     join allrice_personal_skill_installations i on i.id=b.installation_id
       and i.organization_id=b.organization_id and i.owner_id=b.owner_id and i.state='installed'
     join allrice_personal_skill_versions v on v.id=i.current_version_id
       and v.installation_id=i.id and v.organization_id=i.organization_id and v.owner_id=i.owner_id
-    where b.instance_id=any(${tx.array(candidateInstanceIds)}::uuid[])
+    where b.instance_id=any(${instances})
       and b.organization_id=${organizationId} and b.workspace_id=${workspaceId}
       and b.enabled and i.name=any(${tx.array(browserSkillNames)}::text[])
       and coalesce(jsonb_array_length(v.resource_manifest->'resources'),0)=0
@@ -137,10 +149,13 @@ function personalBrowserSkillShadows(
 }
 
 function procedureBrowserSkillShadows(
-  tx: postgres.Sql | Tx,
-  { organizationId, workspaceId }: Scope,
-  candidateInstanceIds: string[],
+  tx: postgres.ISql,
+  { organizationId, workspaceId }: BrowserSkillScope,
+  candidateInstanceIds: string[] | postgres.Fragment,
 ) {
+  const instances = Array.isArray(candidateInstanceIds)
+    ? tx`${tx.array(candidateInstanceIds)}::uuid[]`
+    : candidateInstanceIds;
   return tx<{ instance_id: string; frontmatter: unknown }[]>`
     select s.instance_id,a.content->'skillPackage'->'frontmatter' as frontmatter
     from allrice_employee_content_sets s
@@ -171,7 +186,7 @@ function procedureBrowserSkillShadows(
     join allrice_company_asset_revisions a on a.id=proc.revision_id
       and a.asset_id=ca.id and a.organization_id=ca.organization_id
       and a.digest=proc.digest
-    where s.instance_id=any(${tx.array(candidateInstanceIds)}::uuid[])
+    where s.instance_id=any(${instances})
       and s.organization_id=${organizationId} and s.workspace_id=${workspaceId}
       and s.scope='personal'
       and coalesce(scene->>'nativeDisabled','false')<>'true'
@@ -263,6 +278,44 @@ async function findVocationalBrowserUsers(tx: postgres.Sql | Tx, scope: Scope) {
       owners.add(candidate.ownerId);
   }
   return [...owners];
+}
+
+/** Correlated check for settling and delivering an already-open cloud browser.
+ * Scope is supplied by the authenticated opening's immutable claim. */
+export function activeDEntryBrowserOpeningSkill(
+  sql: postgres.ISql,
+  scope: BrowserSkillScope & {
+    employeeInstanceId: postgres.Fragment;
+    employeeVersionId: postgres.Fragment;
+    pins: postgres.Fragment;
+  },
+) {
+  const instances = sql`array[${scope.employeeInstanceId}]::uuid[]`;
+  return sql`exists (
+    select 1 from (${browserSkillEmployees(sql, scope)}) employee
+    cross join jsonb_to_recordset(${sql.json(
+      browserSkills.map(({ id, name, tier }) => ({
+        id,
+        name,
+        preinstalled: tier === 'preinstalled',
+      })),
+    )}::jsonb) as skill(id text,name text,preinstalled boolean)
+    left join lateral (
+      select employee.vocational_settings->skill.id as selection
+    ) setting on true
+    where employee.employee_version_id=${scope.employeeVersionId}
+      and coalesce((setting.selection->>'installed')::boolean,skill.preinstalled)
+      and coalesce((setting.selection->'employees'->employee.instance_id::text->>'enabled')::boolean,
+        (setting.selection->>'defaultEnabled')::boolean,skill.preinstalled)
+      and ${scope.pins} @> jsonb_build_array(jsonb_build_object('id',skill.id))
+      and not exists (
+        select 1 from (${personalBrowserSkillShadows(sql, scope, instances)}) shadow where shadow.name=skill.name
+      )
+      and not exists (
+        select 1 from (${procedureBrowserSkillShadows(sql, scope, instances)}) shadow
+        where shadow.frontmatter->>'name'=skill.name
+      )
+  )`;
 }
 
 /** Keep the cutover, employee and shadowing facts in the caller's read snapshot. */

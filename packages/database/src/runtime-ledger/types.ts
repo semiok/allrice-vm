@@ -24,7 +24,9 @@ export type RuntimeLedgerAdmission = (input: {
   binding: RuntimeActionBinding;
   phase: 'create' | 'replay' | 'dispatch' | 'heartbeat';
   now: Date;
-}) => Promise<void | { status: 'waiting_user' }>;
+  /** Only renewals or the authenticated browser owner's current authority checks. */
+  allowBrowserContinuation?: true;
+}) => Promise<void | { status: 'waiting_user' | 'continuing_browser' }>;
 
 export interface RuntimeBudgetLimit {
   metric: RuntimeUsageObservation['metric'];

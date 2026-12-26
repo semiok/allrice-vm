@@ -6,6 +6,7 @@ import {
   UuidSchema,
 } from '@allrice/contracts';
 import {
+  bindDEntryResourceHttpPublication,
   createDEntryTaskQueue,
   DataAccessError,
   IdentityError,
@@ -67,13 +68,21 @@ async function readEditBody(request: Request): Promise<unknown> {
 
 async function handle(
   request: Request,
-  action: 'read' | 'cancel' | 'edit' | 'skip' | 'retire-unrecorded',
+  action:
+    | 'read'
+    | 'cancel'
+    | 'edit'
+    | 'skip'
+    | 'retire-unrecorded'
+    | 'dismiss-unconfirmed',
 ) {
   if (action !== 'read' && !sameOriginBrowserWrite(request))
     return errorResponse(403, 'forbidden');
   try {
+    const promptMutation =
+      action === 'retire-unrecorded' || action === 'dismiss-unconfirmed';
     const context =
-      action === 'skip' || action === 'retire-unrecorded'
+      action === 'skip' || promptMutation
         ? await bindRequestContext(request)()
         : await getRequestContext(request);
     if (!context || context.actor.type !== 'user')
@@ -95,20 +104,55 @@ async function handle(
       signal: request.signal,
     };
     const params = new URL(request.url).searchParams;
-    if (action === 'retire-unrecorded') {
+    const includeTextDigest = params.get('includeTextDigest') === '1';
+    const proofEmployee = includeTextDigest
+      ? UuidSchema.safeParse(params.get('employeeInstanceId')).data
+      : undefined;
+    if (includeTextDigest && (!proofEmployee || !context.workspaceId))
+      return errorResponse(400, 'invalid_prompt_receipt');
+    const receiptOptions = includeTextDigest ? { includeTextDigest: true } : {};
+    const queue = createDEntryTaskQueue();
+    const protectThread = async (threadId: string, committedWrite?: true) => {
+      const { workspaceId, employeeInstanceId } = await retryPgConcurrency(
+        () => queue.readThreadPublicationSource(context, threadId),
+        retryOptions,
+      );
+      if (
+        (proofEmployee && proofEmployee !== employeeInstanceId) ||
+        !bindDEntryResourceHttpPublication(
+          context,
+          {
+            workspaceId,
+            sources: [{ employeeInstanceId, threadId }],
+          },
+          committedWrite,
+        )
+      )
+        throw new DataAccessError('authorization_denied');
+    };
+    if (promptMutation) {
       const thread = UuidSchema.safeParse(params.get('threadId'));
       const prompt = DEntryPromptRequestIdSchema.safeParse(
         params.get('requestId'),
       );
       if (!thread.success || !prompt.success)
         return errorResponse(400, 'invalid_prompt_receipt');
-      const queue = createDEntryTaskQueue();
+      await protectThread(thread.data, true);
       await retryPgConcurrency(
-        () => queue.retireUnrecordedPrompt(context, thread.data, prompt.data),
+        () =>
+          queue.retireUnrecordedPrompt(context, thread.data, prompt.data, {
+            dismissClosedDispatch: action === 'dismiss-unconfirmed',
+          }),
         retryOptions,
       );
       const receipt = await retryPgConcurrency(
-        () => queue.readPromptReceipt(context, thread.data, prompt.data),
+        () =>
+          queue.readPromptReceipt(
+            context,
+            thread.data,
+            prompt.data,
+            receiptOptions,
+          ),
         retryOptions,
       );
       return Response.json({ receipt }, { headers });
@@ -120,12 +164,7 @@ async function handle(
         const thread = UuidSchema.safeParse(params.get('threadId'));
         if (!thread.success) return errorResponse(400, 'invalid_thread');
         const outcome = await retryPgConcurrency(
-          () =>
-            createDEntryTaskQueue().skipUncertain(
-              context,
-              id.data,
-              thread.data,
-            ),
+          () => queue.skipUncertain(context, id.data, thread.data),
           retryOptions,
         );
         return Response.json(
@@ -142,12 +181,7 @@ async function handle(
             maxBytes: D_ENTRY_TASK_EDIT_MAX_BYTES,
           });
         const outcome = await retryPgConcurrency(
-          () =>
-            createDEntryTaskQueue().editQueued(
-              context,
-              id.data,
-              parsed.data.text,
-            ),
+          () => queue.editQueued(context, id.data, parsed.data.text),
           retryOptions,
         );
         return Response.json({ outcome }, { headers });
@@ -157,8 +191,8 @@ async function handle(
       const outcome = await retryPgConcurrency(
         () =>
           lead.data
-            ? createDEntryTaskQueue().cancel(context, id.data, lead.data)
-            : createDEntryTaskQueue().cancel(context, id.data),
+            ? queue.cancel(context, id.data, lead.data)
+            : queue.cancel(context, id.data),
         retryOptions,
       );
       return Response.json({ outcome }, { headers });
@@ -172,7 +206,6 @@ async function handle(
     const skip = UuidSchema.nullable().safeParse(params.get('skipTaskId'));
     if (!skip.success || (skip.data && (!thread.data || after.data)))
       return errorResponse(400, 'invalid_skip_task');
-    const queue = createDEntryTaskQueue();
     const prompt = DEntryPromptRequestIdSchema.nullable().safeParse(
       params.get('requestId'),
     );
@@ -183,9 +216,11 @@ async function handle(
       return errorResponse(400, 'invalid_prompt_receipt');
     const requestId = prompt.data;
     const threadId = thread.data;
+    if (threadId) await protectThread(threadId);
     if (requestId && threadId) {
       const receipt = await retryPgConcurrency(
-        () => queue.readPromptReceipt(context, threadId, requestId),
+        () =>
+          queue.readPromptReceipt(context, threadId, requestId, receiptOptions),
         retryOptions,
       );
       return Response.json({ receipt }, { headers });
@@ -243,10 +278,12 @@ async function handle(
 export const GET = (request: Request) => handle(request, 'read');
 export const DELETE = (request: Request) => handle(request, 'cancel');
 export const PATCH = (request: Request) => handle(request, 'edit');
-export const POST = (request: Request) =>
-  handle(
+export const POST = (request: Request) => {
+  const action = new URL(request.url).searchParams.get('action');
+  return handle(
     request,
-    new URL(request.url).searchParams.get('action') === 'retire-unrecorded'
-      ? 'retire-unrecorded'
+    action === 'retire-unrecorded' || action === 'dismiss-unconfirmed'
+      ? action
       : 'skip',
   );
+};

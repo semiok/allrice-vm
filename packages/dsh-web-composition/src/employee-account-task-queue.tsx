@@ -1,15 +1,20 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { DEntryDraftSkill } from '@allrice/contracts';
+import {
+  DEntryPromptRequestIdSchema,
+  type DEntryPromptReceipt,
+  type DEntryDraftSkill,
+} from '@allrice/contracts';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
   SessionEventSource,
   SessionEventWindow,
+  SessionFace,
 } from '@deepseek-ai/dsh-api-session-controller/client';
 import type {
   PropsRenderFactories,
   PropsRuntime,
 } from '@deepseek-ai/dsh-client-ui-slots';
-import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
+import type { ConversationController } from '@deepseek-ai/dsh-client-ui-conversation/client';
 import {
   useCallback,
   useEffect,
@@ -28,6 +33,7 @@ import {
   accountFirstPromptCheckingNoticeDelayMs,
   accountFirstPromptDisplayPhase,
   accountPromptRetirementNotice,
+  readAccountPromptReceipt,
   type AccountFirstPromptTracker,
 } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { markAccountRootTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
@@ -35,6 +41,7 @@ import { Button, StatusNotice } from '@allrice/ui/workbench';
 import css from './employee-session-display.module.css';
 import { FirstPromptDisplay } from './employee-session-display';
 import { bindEmployeeTurnContinuation } from './employee-turn-continuation';
+import { accountRequestTabStorage } from './employee-draft-storage';
 
 const dock = 'conversation.input.dock';
 const noSubscribe = () => () => {};
@@ -107,6 +114,244 @@ type ConversationSendServiceLike = {
   resolveDraftAttachments?(ids: readonly string[]): readonly unknown[];
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
 };
+
+type IndependentSend = {
+  fingerprint: string;
+  requestId?: string;
+  unconfirmed?: boolean;
+  storageUnavailable?: boolean;
+  remember?(requestId: string): boolean;
+};
+type BrowserReceiptScope = Parameters<typeof readAccountPromptReceipt>[0] & {
+  employeeInstanceId: string;
+  dismissUnknownRequestId?: string;
+  onReceipt?(receipt: DEntryPromptReceipt): void;
+};
+const independentSends = new WeakMap<AbortSignal, IndependentSend>();
+const browserSubmissions = new WeakMap<SessionFace, IndependentSend>();
+
+function isRejectedBrowserSend(result: unknown) {
+  if (!result || typeof result !== 'object' || !('error' in result))
+    return false;
+  const error = result.error;
+  return Boolean(
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'gateway/unavailable' &&
+    'message' in error &&
+    (error.message === 'ENTRY_PROMPT_NOT_ACCEPTED' ||
+      error.message === 'ENTRY_INITIAL_PROMPT_UNRESOLVED'),
+  );
+}
+
+function pendingBrowserReceipt(key: string): IndependentSend | undefined {
+  try {
+    const value: unknown = JSON.parse(
+      accountRequestTabStorage()?.getItem(key) ?? 'null',
+    );
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      !('requestId' in value) ||
+      !('fingerprint' in value)
+    )
+      return;
+    const request = DEntryPromptRequestIdSchema.safeParse(value.requestId);
+    if (request.success && typeof value.fingerprint === 'string')
+      return {
+        requestId: request.data,
+        fingerprint: value.fingerprint,
+        unconfirmed: true,
+      };
+  } catch {
+    // A restricted browser can deny storage on this document.
+  }
+}
+
+function rememberBrowserReceipt(
+  key: string,
+  fingerprint: string,
+  requestId: string,
+) {
+  try {
+    const storage = accountRequestTabStorage();
+    if (!storage) return false;
+    const value = JSON.stringify({ fingerprint, requestId });
+    storage.setItem(key, value);
+    return storage.getItem(key) === value;
+  } catch {
+    return false;
+  }
+}
+
+function clearBrowserReceipt(key: string, requestId: string | undefined) {
+  if (!requestId) return;
+  try {
+    if (pendingBrowserReceipt(key)?.requestId === requestId)
+      accountRequestTabStorage()?.removeItem(key);
+  } catch {
+    // Do not change submit outcomes because storage is unavailable.
+  }
+}
+
+async function checkBrowserRequest(
+  scope: BrowserReceiptScope,
+  requestId: string,
+  originalFingerprint: string,
+  submittedFingerprint: string,
+  authority: AbortSignal,
+  retrying = false,
+) {
+  const signal = AbortSignal.any([authority, AbortSignal.timeout(5000)]);
+  const current = await (async () => {
+    const result = await readAccountPromptReceipt(scope, requestId, signal, {
+      textProofEmployeeId: scope.employeeInstanceId,
+    });
+    if (
+      scope.dismissUnknownRequestId === requestId &&
+      result.receipt?.canDismissUnconfirmed
+    )
+      return readAccountPromptReceipt(scope, requestId, signal, {
+        dismissUnconfirmed: true,
+        textProofEmployeeId: scope.employeeInstanceId,
+      });
+    // A new explicit submit may retire an absent ID. The existing queue
+    // transaction prevents a delayed POST from admitting that ID afterwards.
+    return retrying && !scope.dismissUnknownRequestId && result.empty
+      ? readAccountPromptReceipt(scope, requestId, signal, {
+          retireUnrecorded: true,
+          textProofEmployeeId: scope.employeeInstanceId,
+        })
+      : result;
+  })().catch(() => undefined);
+  authority.throwIfAborted();
+  const receipt = current?.receipt;
+  if (receipt) scope.onReceipt?.(receipt);
+  if (receipt?.dismissedUnconfirmed)
+    return {
+      kind: 'error' as const,
+      text: '已结束核对。请确认要打开的网址后重新提交。',
+    };
+  if (receipt?.state === 'cancelled' || receipt?.nativeNotAccepted)
+    return {
+      kind: 'error' as const,
+      text: '原打开请求已结束，可以重新提交网址。',
+    };
+  if (receipt?.canDismissUnconfirmed)
+    return { kind: 'unconfirmed-failure' as const, requestId };
+  if (!receipt?.nativeAccepted || !receipt.textDigest)
+    return { kind: 'pending' as const, requestId };
+  if (receipt.textDigest !== originalFingerprint)
+    return {
+      kind: 'error' as const,
+      text: '队列受理的消息已更改，请确认当前网址后重新提交。',
+    };
+  if (originalFingerprint !== submittedFingerprint)
+    return {
+      kind: 'error' as const,
+      text: '原网址的打开请求已受理，请确认当前网址后重新提交。',
+    };
+  return { kind: 'success' as const };
+}
+
+/** A request confirmed outside the Composer still uses the native Host
+ * submission and its receipt. Its signal identifies a separate draft. */
+export async function submitEmployeeSessionRequest(
+  conversation: Context['conversation'],
+  session: SessionFace,
+  text: string,
+  authority: AbortSignal,
+  scope: BrowserReceiptScope,
+) {
+  const fingerprint = Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)),
+    ),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+  authority.throwIfAborted();
+  const key = JSON.stringify([
+    'allrice-browser-request',
+    scope.organizationId,
+    scope.workspaceId,
+    scope.personId,
+    scope.loginSessionId,
+    scope.threadId,
+  ]);
+  const existing =
+    browserSubmissions.get(session) ?? pendingBrowserReceipt(key);
+  if (
+    scope.dismissUnknownRequestId &&
+    scope.dismissUnknownRequestId !== existing?.requestId
+  )
+    return { kind: 'error' as const, text: '原打开请求已更新，请重新核对。' };
+  if (existing) {
+    if (!existing.unconfirmed || !existing.requestId)
+      return { kind: 'error' as const, text: '正在提交打开请求，请稍候。' };
+    const { requestId } = existing;
+    const outcome = await checkBrowserRequest(
+      scope,
+      requestId,
+      existing.fingerprint,
+      fingerprint,
+      authority,
+      true,
+    );
+    if (outcome.kind === 'success' || outcome.kind === 'error') {
+      if (browserSubmissions.get(session)?.requestId === requestId)
+        browserSubmissions.delete(session);
+      clearBrowserReceipt(key, requestId);
+    }
+    return outcome;
+  }
+  const sender = conversation as typeof conversation &
+    Pick<ConversationController, 'sendSession'>;
+  const signal = AbortSignal.any([authority]);
+  const submission: IndependentSend = {
+    fingerprint,
+    remember: (requestId) =>
+      rememberBrowserReceipt(key, fingerprint, requestId),
+  };
+  independentSends.set(signal, submission);
+  browserSubmissions.set(session, submission);
+  const storageError = {
+    kind: 'error' as const,
+    text: '无法保存打开请求。请允许本站的会话存储后重试。',
+  };
+  try {
+    const result = await sender.sendSession(session, text, [], 'queue', signal);
+    if (submission.storageUnavailable) return storageError;
+    const { requestId } = submission;
+    if (result.kind === 'error')
+      return submission.unconfirmed && requestId
+        ? { kind: 'pending' as const, requestId }
+        : result;
+    if (!requestId)
+      return { kind: 'error' as const, text: '暂时无法核对打开请求。' };
+    const outcome = await checkBrowserRequest(
+      scope,
+      requestId,
+      fingerprint,
+      fingerprint,
+      authority,
+    );
+    submission.unconfirmed =
+      outcome.kind === 'pending' || outcome.kind === 'unconfirmed-failure';
+    return outcome;
+  } catch (error) {
+    if (submission.storageUnavailable) return storageError;
+    if (submission.unconfirmed && submission.requestId)
+      return { kind: 'pending' as const, requestId: submission.requestId };
+    throw error;
+  } finally {
+    independentSends.delete(signal);
+    if (!submission.unconfirmed) {
+      clearBrowserReceipt(key, submission.requestId);
+      browserSubmissions.delete(session);
+    }
+  }
+}
 
 export type SessionTaskQueueRefreshHandle = Readonly<{
   refreshNow(): void;
@@ -403,8 +648,11 @@ export function bindCancelledQueuedPromptConvergence(
         !first?.tracker.wasAccepted(root)
           ? first?.tracker
           : undefined;
+      const independent = signal && independentSends.get(signal);
       const capture =
-        track && root ? first?.captureDraftSelection?.(root) : undefined;
+        track && root && !independent
+          ? first?.captureDraftSelection?.(root)
+          : undefined;
       let verifiedSkills: readonly DEntryDraftSkill[] | undefined;
       if (root && view && first) {
         const authority = first.tracker.readAuthority(root);
@@ -421,7 +669,9 @@ export function bindCancelledQueuedPromptConvergence(
           return { kind: 'error', text: '当前会话的发送权限已变化。' };
         if (!ready)
           return { kind: 'error', text: '暂时无法读取任务队列，请重试。' };
-        const verification = first.verifyDraft?.(view, signal);
+        const verification = independent
+          ? undefined
+          : first.verifyDraft?.(view, signal);
         const verified =
           typeof verification === 'object' ? await verification : verification;
         if (
@@ -465,6 +715,14 @@ export function bindCancelledQueuedPromptConvergence(
                 throw new DOMException('Session unavailable', 'AbortError');
               const handle = target.beginSubmission(input);
               submissionHandle = handle;
+              if (independent) {
+                if (!independent.remember?.(handle.requestId)) {
+                  independent.storageUnavailable = true;
+                  handle.abandon();
+                  throw Error('BROWSER_REQUEST_ID_UNAVAILABLE');
+                }
+                independent.requestId = handle.requestId;
+              }
               if (
                 trackFirst &&
                 root &&
@@ -532,16 +790,31 @@ export function bindCancelledQueuedPromptConvergence(
                 typeof promptArgs[3] === 'string'
                   ? promptArgs[3]
                   : submissionHandle?.requestId;
+              if (
+                independent &&
+                (!requestId || requestId !== independent.requestId)
+              ) {
+                independent.storageUnavailable = true;
+                submissionHandle?.abandon();
+                throw Error('BROWSER_REQUEST_ID_UNAVAILABLE');
+              }
               if (sessionId && requestId && shouldBurst) {
                 burstRequestId = requestId;
                 refreshers?.get(sessionId)?.scheduleEnqueueBurst(requestId);
               }
               promptStarted = true;
+              if (independent && requestId) {
+                // A cancelled HTTP wait can leave a committed queue ticket.
+                independent.unconfirmed = true;
+              }
               try {
-                const dispatched = target.prompt(...promptArgs);
-                return await dispatched;
+                const result: unknown = await target.prompt(...promptArgs);
+                if (independent && isRejectedBrowserSend(result))
+                  independent.unconfirmed = false;
+                return result;
               } catch (error) {
                 if (error instanceof CancelledQueuedPromptError) {
+                  if (independent) independent.unconfirmed = false;
                   submissionHandle?.abandon();
                 }
                 throw error;
@@ -583,6 +856,8 @@ export function bindCancelledQueuedPromptConvergence(
         return result;
       } catch (error) {
         if (error instanceof CancelledQueuedPromptError) {
+          if (independent)
+            return { kind: 'error', text: '打开浏览器的请求已取消。' };
           if (
             attachmentIds.length > 0 &&
             typeof this.resolveDraftAttachments === 'function' &&
@@ -1084,14 +1359,23 @@ export function bindEmployeeAccountTaskQueue(
                     size="sm"
                     onClick={() =>
                       void firstPrompt
-                        .reconcile(active.root, active.signal, true)
+                        .reconcile(
+                          active.root,
+                          active.signal,
+                          localPrompt?.canDismissUnconfirmed
+                            ? 'dismiss-unconfirmed'
+                            : 'retire-unrecorded',
+                        )
+                        .then(() => refreshNow())
                         .catch(() => {
                           if (!active.signal.aborted)
                             notify?.('error', accountPromptRetirementNotice);
                         })
                     }
                   >
-                    撤销尚未受理的提交
+                    {localPrompt?.canDismissUnconfirmed
+                      ? '结束核对原请求'
+                      : '撤销尚未受理的提交'}
                   </Button>
                 )}
               </StatusNotice>

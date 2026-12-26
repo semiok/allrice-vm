@@ -1,5 +1,6 @@
 import {
   type DEntryFirstPromptSchema,
+  type DEntryPromptReceipt,
   DEntryPromptReceiptSchema,
   DEntryPromptRequestIdSchema,
 } from '@allrice/contracts';
@@ -12,6 +13,7 @@ export type FirstPrompt = Readonly<{
   phase: 'sending' | 'checking' | 'accepted' | 'failed' | 'rejected';
   checkingNoticeAt: number;
   confirmedFailure?: true;
+  canDismissUnconfirmed?: true;
 }>;
 export const accountFirstPromptCheckingNoticeDelayMs = 4_000;
 export const accountPromptRetirementNotice = '暂时无法确认任务是否取消。';
@@ -32,12 +34,11 @@ const receiptEnvelope = z.object({
   receipt: DEntryPromptReceiptSchema.nullable(),
 });
 type BlankPromptPhase = 'sending' | 'checking' | 'accepted' | 'retired';
+type PromptReceiptAction = 'retire-unrecorded' | 'dismiss-unconfirmed';
 const pendingFirstPrompt = z.object({ requestId: DEntryPromptRequestIdSchema });
 
-type PromptReceipt = z.infer<typeof DEntryPromptReceiptSchema>;
-
-export function accountFirstPromptReceiptPhase(receipt: PromptReceipt) {
-  if (receipt.state === 'cancelled') return;
+export function accountFirstPromptReceiptPhase(receipt: DEntryPromptReceipt) {
+  if (receipt.state === 'cancelled' || receipt.dismissedUnconfirmed) return;
   if (receipt.nativeNotAccepted) return 'rejected';
   if (receipt.state === 'failed')
     return receipt.nativeAccepted ? 'failed' : 'checking';
@@ -48,7 +49,7 @@ export function accountFirstPromptReceiptPhase(receipt: PromptReceipt) {
 
 export function accountFirstPromptDisplayPhase(
   local: FirstPrompt | undefined,
-  receipt: PromptReceipt | undefined,
+  receipt: DEntryPromptReceipt | undefined,
 ) {
   if (local?.confirmedFailure) return local.phase;
   if (!receipt || (local && local.requestId !== receipt.requestId))
@@ -79,22 +80,39 @@ export async function readAccountPromptReceipt(
   },
   requestId: string,
   signal: AbortSignal,
-  retireUnrecorded = false,
+  {
+    retireUnrecorded = false,
+    dismissUnconfirmed = false,
+    textProofEmployeeId,
+  }: {
+    retireUnrecorded?: boolean;
+    dismissUnconfirmed?: boolean;
+    textProofEmployeeId?: string;
+  } = {},
 ): Promise<{
   withdrawn: boolean;
   loginRequired?: true;
   empty?: true;
-  receipt?: PromptReceipt;
+  receipt?: DEntryPromptReceipt;
 }> {
+  const action = dismissUnconfirmed
+    ? 'dismiss-unconfirmed'
+    : retireUnrecorded
+      ? 'retire-unrecorded'
+      : undefined;
   const response = await fetch(
     '/api/v1/me/native-task-queue?' +
       new URLSearchParams({
         threadId,
         requestId,
-        ...(retireUnrecorded && { action: 'retire-unrecorded' }),
+        ...(textProofEmployeeId && {
+          includeTextDigest: '1',
+          employeeInstanceId: textProofEmployeeId,
+        }),
+        ...(action && { action }),
       }),
     {
-      method: retireUnrecorded ? 'POST' : 'GET',
+      method: action ? 'POST' : 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
       signal,
@@ -112,8 +130,7 @@ export async function readAccountPromptReceipt(
   if (response.status === 401) return { withdrawn: false, loginRequired: true };
   if (!response.ok) {
     const withdrawn = [403, 404, 409, 410].includes(response.status);
-    if (!withdrawn && retireUnrecorded)
-      throw Error('prompt_retirement_unavailable');
+    if (!withdrawn && action) throw Error('prompt_retirement_unavailable');
     return { withdrawn };
   }
   const { receipt } = receiptEnvelope.parse(await response.json());
@@ -195,13 +212,16 @@ export function createAccountFirstPromptTracker(
       if (noteAcceptance(record)) publish();
       return;
     }
-    const { requestId, text, checkingNoticeAt } = record.value;
+    const { requestId, text, checkingNoticeAt, canDismissUnconfirmed } =
+      record.value;
     record.value = {
       requestId,
       text,
       phase,
       checkingNoticeAt,
       ...(confirmedFailure && { confirmedFailure: true }),
+      ...(phase === 'checking' &&
+        canDismissUnconfirmed && { canDismissUnconfirmed }),
     };
     if (phase === 'accepted') noteAcceptance(record);
     else if (phase === 'checking')
@@ -209,10 +229,16 @@ export function createAccountFirstPromptTracker(
     else if (phase === 'rejected') void recordBlank(record, 'retired');
     publish();
   }
-  function applyReceipt(record: Pending, receipt: PromptReceipt) {
+  function applyReceipt(record: Pending, receipt: DEntryPromptReceipt) {
     if (receipt.requestId !== record.value.requestId) return;
     const accepted = receipt.nativeAccepted && noteAcceptance(record);
     const phase = accountFirstPromptReceiptPhase(receipt);
+    const canDismissUnconfirmed =
+      phase === 'checking' ? receipt.canDismissUnconfirmed : undefined;
+    const dismissalChanged =
+      record.value.canDismissUnconfirmed !== canDismissUnconfirmed;
+    if (dismissalChanged)
+      record.value = { ...record.value, canDismissUnconfirmed };
     if (!phase)
       retire(record, receipt.nativeNotAccepted ? 'rejected' : 'cancelled');
     else if (
@@ -226,7 +252,7 @@ export function createAccountFirstPromptTracker(
       if (phase !== 'checking') record.awaitingReceipt = undefined;
       update(record, phase, true);
     }
-    if (accepted) publish();
+    if (accepted || dismissalChanged) publish();
   }
   function get(root: AccountWorkbenchRoot) {
     const record = records.get(root.signal);
@@ -236,13 +262,16 @@ export function createAccountFirstPromptTracker(
     root: AccountWorkbenchRoot,
     requestId: string,
     signal: AbortSignal,
-    retireUnrecorded = false,
+    action?: PromptReceiptAction,
   ) {
     return readAccountPromptReceipt(
       { ...root.target, loginSessionId },
       requestId,
       signal,
-      retireUnrecorded,
+      {
+        retireUnrecorded: action === 'retire-unrecorded',
+        dismissUnconfirmed: action === 'dismiss-unconfirmed',
+      },
     ).then((result) => {
       if (result.loginRequired && !signal.aborted) tracker.retireLogin();
       return result;
@@ -355,6 +384,10 @@ export function createAccountFirstPromptTracker(
       }
       update(record, 'accepted');
       if (record.finished) record.forget();
+    },
+    observeReceipt(root: AccountWorkbenchRoot, receipt: DEntryPromptReceipt) {
+      const record = get(root);
+      if (record?.dispatched) applyReceipt(record, receipt);
     },
     restore(
       root: AccountWorkbenchRoot,
@@ -506,7 +539,11 @@ export function createAccountFirstPromptTracker(
             accountFirstPromptReceiptPhase(receipt) !== 'checking'
           )
             await blankState?.(root, 'accepted', requestId);
-          else if (receipt.nativeNotAccepted || receipt.state === 'cancelled')
+          else if (
+            receipt.nativeNotAccepted ||
+            receipt.state === 'cancelled' ||
+            receipt.dismissedUnconfirmed
+          )
             await blankState?.(root, 'retired', requestId);
         })
         .catch(() => {})
@@ -516,23 +553,26 @@ export function createAccountFirstPromptTracker(
     reconcile(
       root: AccountWorkbenchRoot,
       caller: AbortSignal,
-      retireUnrecorded = false,
+      action?: PromptReceiptAction,
     ): Promise<void> {
       const record = get(root);
       if (!record || record.value.phase !== 'checking' || caller.aborted)
         return Promise.resolve();
       if (record.retiring)
-        return retireUnrecorded
-          ? record.retiring
-          : record.retiring.catch(() => {});
-      if (record.checking && !retireUnrecorded) return record.checking;
-      const field = retireUnrecorded ? 'retiring' : 'checking';
-      const waitForRead = retireUnrecorded ? record.checking : undefined;
+        return action ? record.retiring : record.retiring.catch(() => {});
+      if (record.checking && !action) return record.checking;
+      const field = action ? 'retiring' : 'checking';
+      const waitForRead = action ? record.checking : undefined;
       // The tracked submission owns the read. A queue unmount or a switch to
       // another employee must not cancel a shared read for the same request.
       const checking = (async () => {
         if (waitForRead) await waitForRead;
         if (get(root) !== record || record.value.phase !== 'checking') return;
+        if (
+          action === 'dismiss-unconfirmed' &&
+          !record.value.canDismissUnconfirmed
+        )
+          return;
         const signal = AbortSignal.any([
           record.signal,
           AbortSignal.timeout(4000),
@@ -542,13 +582,13 @@ export function createAccountFirstPromptTracker(
             root,
             record.value.requestId,
             signal,
-            retireUnrecorded,
+            action,
           );
           if (signal.aborted || get(root) !== record) return;
           if (withdrawn) tracker.withdraw(root);
           else if (receipt) applyReceipt(record, receipt);
         } catch (error) {
-          if (retireUnrecorded && get(root) === record) throw error;
+          if (action && get(root) === record) throw error;
         }
       })().finally(() => {
         record[field] = undefined;

@@ -17,6 +17,7 @@ import {
   parseSidebarBrowserTarget,
   sidebarBrowserEnabled,
   sidebarBrowserFrameBytes,
+  sidebarBrowserFrameHeaderBytes,
   sidebarBrowserHeartbeatMs,
   sidebarBrowserViewerReplaced,
   sidebarBrowserPayloadBytes,
@@ -58,9 +59,10 @@ const maximumReplies = 8;
 
 function inputAcknowledgment(frame) {
   try {
-    const { kind, seq, failed } = JSON.parse(frame.toString());
+    const { kind, seq, failed, viewport } = JSON.parse(frame.toString());
     if (
       kind === 'ack' &&
+      viewport === undefined &&
       Number.isInteger(seq) &&
       seq > 0 &&
       seq <= 0xffffffff &&
@@ -378,7 +380,8 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             headers: { authorization: `Bearer ${token}` },
             perMessageDeflate: false,
             followRedirects: false,
-            maxPayload: sidebarBrowserFrameBytes + 4,
+            maxPayload:
+              sidebarBrowserFrameBytes + sidebarBrowserFrameHeaderBytes,
             handshakeTimeout: 5000,
           });
           upstream.once('close', (code) =>
@@ -466,16 +469,20 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             if (signal.aborted || client.readyState !== WebSocket.OPEN) return;
             if (binary) {
               if (
-                frame.length < 6 ||
+                frame.length < sidebarBrowserFrameHeaderBytes + 2 ||
                 frame.readUInt32BE() !== fence ||
-                frame.length > sidebarBrowserFrameBytes + 4
+                frame.readUInt32BE(4) === 0 ||
+                frame[sidebarBrowserFrameHeaderBytes] !== 0xff ||
+                frame[sidebarBrowserFrameHeaderBytes + 1] !== 0xd8 ||
+                frame.length >
+                  sidebarBrowserFrameBytes + sidebarBrowserFrameHeaderBytes
               )
                 return;
               latestFrame = frame;
             } else {
               if (frame.length > sidebarBrowserPayloadBytes) return stop();
-              // Input ACKs carry only the caller's sequence and error bit.
-              // Release them without waiting behind protected screen data.
+              // Plain input ACKs carry only the caller's sequence and error
+              // bit. Zoom's geometry ACK needs the same witness as frames.
               const ack = inputAcknowledgment(frame);
               if (ack) {
                 if (

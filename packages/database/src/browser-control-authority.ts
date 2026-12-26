@@ -71,21 +71,34 @@ export async function lockBrowserBindingOperations(
       payload: unknown;
       run_id: string;
       browser_workspace_id: string;
+      cloud_interactive: boolean;
     }[]
   >`
-    select i.binding,i.payload,w.run_id,i.browser_workspace_id from allrice_browser_operation_inputs i
+    select i.binding,i.payload,w.run_id,i.browser_workspace_id,
+      (w.job_id is null and w.transport='cloud'
+        and w.execution_context->>'kind'='d-entry-a5-browser-workspace') as cloud_interactive from allrice_browser_operation_inputs i
     join allrice_browser_workspaces w on w.id=i.browser_workspace_id
     where i.operation_id=${binding.attempt.operationId} and w.organization_id=${ctx.organizationId}
       and w.workspace_id=${ctx.workspaceId} and w.owner_id=${ctx.actor.id}`;
-  if (
-    !stored ||
-    !runtimeContractEqual(stored.binding, binding) ||
-    stored.run_id !== binding.task.runId ||
-    binding.task.rootRunId !== stored.run_id
-  )
+  if (!stored || !runtimeContractEqual(stored.binding, binding))
     throw new RuntimePolicyError('browser_input_changed');
   const command = BrowserCommandSchema.parse(stored.payload);
-  if (command.workspaceId !== stored.browser_workspace_id)
+  // The current action owns its own root. The adapter checks the separate
+  // original opening's continuing authority without locking that older root.
+  const crossRun =
+    stored.run_id !== binding.task.runId &&
+    binding.task.rootRunId === binding.task.runId &&
+    binding.policy.source === 'd-entry-a5' &&
+    stored.cloud_interactive &&
+    binding.execution.targetKind === 'cloud_sandbox' &&
+    command.actor === 'agent' &&
+    ['observe', 'click', 'navigate'].includes(command.action.type);
+  if (
+    command.workspaceId !== stored.browser_workspace_id ||
+    (!crossRun &&
+      (stored.run_id !== binding.task.runId ||
+        binding.task.rootRunId !== stored.run_id))
+  )
     throw new RuntimePolicyError('browser_input_changed');
   const [root] = await tx`select root_run_id from allrice_runtime_roots
     where root_run_id=${binding.task.rootRunId} and organization_id=${ctx.organizationId}
@@ -110,7 +123,7 @@ export async function lockBrowserBindingOperations(
     await tx`select i.operation_id from allrice_browser_operation_inputs i
     join allrice_browser_workspaces w on w.id=i.browser_workspace_id
     where i.operation_id=${binding.attempt.operationId} and i.browser_workspace_id=${stored.browser_workspace_id}
-      and i.binding=${tx.json(binding)} and i.payload=${tx.json(command)} and w.run_id=${binding.task.runId}
+      and i.binding=${tx.json(binding)} and i.payload=${tx.json(command)} and w.run_id=${stored.run_id}
       and w.organization_id=${ctx.organizationId} and w.workspace_id=${ctx.workspaceId} and w.owner_id=${ctx.actor.id}`;
   if (!unchanged) throw new RuntimePolicyError('browser_input_changed');
 }

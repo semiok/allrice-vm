@@ -13,6 +13,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { readContentPrincipal } from './content-maintenance.ts';
+import { pinDEntryBrowserSettlement } from './d-entry-browser-continuation.ts';
 import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
 import { DataAccessError } from './data.ts';
@@ -1213,11 +1214,30 @@ export async function publishDEntryNativeRunTerminal(
     if (!currentRun) return false;
     const continuing =
       state === 'succeeded' ? await continuingProjectServiceIds(tx, runId) : [];
+    const pinnedBrowserIds =
+      state === 'succeeded' && !authority.retiredGoalReader
+        ? await pinDEntryBrowserSettlement(tx, {
+            organizationId,
+            workspaceId,
+            runId,
+          })
+        : [];
     const [row] = await tx`
       update allrice_runs r set state=${state},
         completed_at=${end.occurredAt},updated_at=clock_timestamp()
       where r.id=${runId}
-        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId }, continuing)}
+        and not ${unsettledDEntryToolOperations(
+          tx,
+          { organizationId, workspaceId, runId },
+          {
+            continuingServiceIds: continuing,
+            pinnedBrowserIds,
+            continuingBrowsers:
+              state === 'succeeded' && !authority.retiredGoalReader
+                ? 'current-run'
+                : undefined,
+          },
+        )}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
         ) or not ${unsettledDEntryModelAttempts(tx, {

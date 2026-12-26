@@ -14,6 +14,7 @@ import {
   vocationalToolFeatureEnabled,
   type DEntryToolOperationClaim,
 } from './d-entry-tool-operation-claim.ts';
+import { dEntryBrowserContinuations } from './d-entry-browser-continuation.ts';
 import { assertDEntryAccountHostWriter } from './d-entry-account-host.ts';
 import {
   assertDEntryBusinessRunOrigin,
@@ -51,6 +52,7 @@ export type CurrentNativeToolCall<
   scope: DEntryBusinessScope;
   context: RequestContext;
   expiresAt: Date;
+  continuedBrowser?: true;
   skills: Awaited<ReturnType<typeof readActiveOfficialToolSkills>>['skills'];
   readSkillAsset: Awaited<
     ReturnType<typeof readActiveOfficialToolSkills>
@@ -239,7 +241,7 @@ export async function lockDEntryToolHost<Claim extends DEntryNativeToolCall>(
     task: RuntimeTaskRef,
     requestId: string,
     use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
-    projectLeaseExpiry?: Date,
+    continuation?: { projectLeaseExpiry?: Date; continuedBrowser?: true },
   ) =>
     withDEntryNativeToolCallAuthority(
       tx,
@@ -248,7 +250,7 @@ export async function lockDEntryToolHost<Claim extends DEntryNativeToolCall>(
       host,
       requestId,
       use,
-      projectLeaseExpiry,
+      continuation,
     );
 }
 
@@ -259,12 +261,15 @@ export function requireDEntryToolOperationPolicy(
   tx: TransactionSql,
   binding: RuntimeActionBinding,
   requestId: string,
+  continuingBrowser: boolean,
 ) {
   return withDEntryToolOperationPolicy(
     tx,
     binding,
     requestId,
-    ({ expiresAt }) => Promise.resolve(expiresAt),
+    ({ expiresAt, continuedBrowser }) =>
+      Promise.resolve({ expiresAt, continuedBrowser }),
+    { continuingBrowser },
   );
 }
 
@@ -273,7 +278,7 @@ export async function withDEntryToolOperationPolicy<T>(
   binding: RuntimeActionBinding,
   requestId: string,
   use: (input: CurrentNativeToolCall<DEntryToolOperationClaim>) => Promise<T>,
-  options?: { continuingProjectLease: true },
+  options?: { continuingProjectLease?: true; continuingBrowser?: boolean },
 ) {
   if (binding.policy.source !== 'd-entry-a5') throw denied();
   const { scope, runId } = binding.task;
@@ -305,14 +310,19 @@ export async function withDEntryToolOperationPolicy<T>(
   )
     throw denied();
   const authorize = await lockDEntryToolHost(tx, proof);
+  const mayContinueBrowser =
+    options?.continuingBrowser === true &&
+    proof.tool === 'browser.workspace' &&
+    binding.action === 'cloud.browser.act';
   const [record] = await tx<
     {
       occurred_at: Date;
+      state: string;
       execution_spec: unknown;
       service_expires: Date | null;
     }[]
   >`
-    select event.occurred_at,run.execution_spec,
+    select event.occurred_at,run.state,run.execution_spec,
       case when ${options?.continuingProjectLease === true}
         then (select least(s.expires_at,s.hard_deadline_at)
           from allrice_project_services s
@@ -337,7 +347,9 @@ export async function withDEntryToolOperationPolicy<T>(
       and event.workspace_id=${scope.workspaceId} and event.event_type='harness.native'
       and event.payload=${tx.json(proof)}
       and run.owner_id=${binding.requestedBy.id}
-      and (run.state='running' or (${options?.continuingProjectLease === true} and run.state='succeeded'))
+      and (run.state='running' or (
+        ${options?.continuingProjectLease === true || mayContinueBrowser} and run.state='succeeded'
+      ))
       and run.execution_spec->>'generation'='4.0'
       and (${options?.continuingProjectLease === true} or (event.payload->>'expiresAt')::timestamptz>clock_timestamp())
     for share of event,run`;
@@ -350,12 +362,24 @@ export async function withDEntryToolOperationPolicy<T>(
     new Date(proof.expiresAt) <= record.occurred_at
   )
     throw denied();
-  return authorize(
-    binding.task,
-    requestId,
-    use,
-    record.service_expires ?? undefined,
-  );
+  const continuedBrowser = mayContinueBrowser && record.state === 'succeeded';
+  if (continuedBrowser) {
+    const [live] = await dEntryBrowserContinuations(
+      tx,
+      {
+        ...scope,
+        runId,
+        operationId: binding.attempt.operationId,
+        claim: proof,
+      },
+      'live',
+    );
+    if (!live) throw denied();
+  }
+  return authorize(binding.task, requestId, use, {
+    projectLeaseExpiry: record.service_expires ?? undefined,
+    ...(continuedBrowser && { continuedBrowser: true }),
+  });
 }
 
 /** Native authorization for a control-plane-only action in its owning
@@ -370,7 +394,13 @@ async function withDEntryNativeToolCallAuthority<
   host: DEntryAccountHostKey,
   requestId: string,
   use: (input: CurrentNativeToolCall<Claim>) => Promise<T>,
-  projectLeaseExpiry?: Date,
+  {
+    projectLeaseExpiry,
+    continuedBrowser,
+  }: {
+    projectLeaseExpiry?: Date;
+    continuedBrowser?: true;
+  } = {},
 ) {
   const { session } = proof;
   const { scope, runId } = task;
@@ -412,6 +442,7 @@ async function withDEntryNativeToolCallAuthority<
   if (
     teamReturn &&
     (projectLeaseExpiry ||
+      continuedBrowser ||
       proof.taskId !== runId ||
       teamReturn.issuer.runId === runId ||
       teamReturn.issuer.nativeSessionId !== session.nativeSessionId ||
@@ -436,7 +467,7 @@ async function withDEntryNativeToolCallAuthority<
         current,
         runId,
         source,
-        !!projectLeaseExpiry,
+        continuedBrowser ? 'continued-browser' : Boolean(projectLeaseExpiry),
       );
       if (
         current.currentEmployeeRelease !==
@@ -450,9 +481,10 @@ async function withDEntryNativeToolCallAuthority<
           context,
           teamReturn.issuer.runId,
         );
-      const [exact] = projectLeaseExpiry
-        ? [true]
-        : await transaction`
+      const [exact] =
+        projectLeaseExpiry || continuedBrowser
+          ? [true]
+          : await transaction`
         select queue.id from allrice_d_entry_task_queue queue
         join allrice_d_entry_account_execution_fences fence
           on fence.person_id=queue.person_id and fence.organization_id=queue.organization_id
@@ -524,6 +556,7 @@ async function withDEntryNativeToolCallAuthority<
         scope: current,
         context,
         expiresAt,
+        ...(continuedBrowser && { continuedBrowser }),
         skills: pinned,
         readSkillAsset: read,
         signal: active,

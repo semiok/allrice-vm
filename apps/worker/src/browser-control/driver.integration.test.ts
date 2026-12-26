@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BrowserProfileSchema } from '@allrice/contracts';
+import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
   attachControlledContext,
   startBrowserControlDriver,
@@ -28,13 +29,15 @@ const hash = (b: Buffer) =>
 suite(
   'P21 real isolated Chromium DOM/request interception (synthetic origin, not production DNS)',
   () => {
+    const executablePath =
+      process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
+      (process.platform === 'darwin'
+        ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+        : chromium.executablePath());
+
     beforeAll(async () => {
       browser = await chromium.launch({
-        executablePath:
-          process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
-          (process.platform === 'darwin'
-            ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-            : chromium.executablePath()),
+        executablePath,
         headless: true,
         chromiumSandbox: true,
       });
@@ -42,6 +45,98 @@ suite(
     afterAll(async () => {
       await browser?.close();
     });
+    it('starts both production Chromium contexts with Simplified Chinese defaults', async () => {
+      const launchChromium = chromium.launch.bind(chromium);
+      const browsers: Browser[] = [];
+      const launch = vi
+        .spyOn(chromium, 'launch')
+        .mockImplementation(async (options) => {
+          const child = await launchChromium(options);
+          browsers.push(child);
+          return child;
+        });
+      const readLocale = () => [
+        navigator.language,
+        new Intl.DateTimeFormat().resolvedOptions().locale,
+      ];
+      try {
+        const driver = await startBrowserControlDriver({
+          profileId: randomUUID(),
+          profile: BrowserProfileSchema.parse({
+            version: 1,
+            origins: [origin],
+          }),
+          live: true,
+          assertCurrent: async () => {},
+          requestApproval: async () => ({ complete: async () => {} }),
+          requestSent: () => {},
+          requestStarted: () => () => {},
+        });
+        try {
+          expect(
+            await browsers[0]!.contexts()[0]!.pages()[0]!.evaluate(readLocale),
+          ).toEqual(['zh-CN', 'zh-CN']);
+        } finally {
+          await driver.close();
+        }
+
+        // Inspect the real blank document before making any outbound request.
+        vi.stubEnv('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', executablePath);
+        const stop = new AbortController();
+        const locale = deferred<string[]>();
+        launch.mockImplementationOnce(async (options) => {
+          const child = await launchChromium(options);
+          browsers.push(child);
+          const newContext = child.newContext.bind(child);
+          vi.spyOn(child, 'newContext').mockImplementationOnce(
+            async (options) => {
+              const context = await newContext(options);
+              const newPage = context.newPage.bind(context);
+              vi.spyOn(context, 'newPage').mockImplementationOnce(async () => {
+                const page = await newPage();
+                try {
+                  locale.resolve(await page.evaluate(readLocale));
+                } catch (error) {
+                  locale.reject(error);
+                } finally {
+                  stop.abort();
+                }
+                return page;
+              });
+              return context;
+            },
+          );
+          return child;
+        });
+        await expect(
+          managedBrowser.runManagedBrowserTask(
+            {
+              startUrl: origin,
+              allowedDomains: [new URL(origin).hostname],
+              signal: stop.signal,
+            },
+            {
+              resolveHostnamePublic: async () => [
+                { address: '93.184.216.34', family: 4 },
+              ],
+            },
+          ),
+        ).rejects.toMatchObject({ name: 'AbortError' });
+        await expect(locale.promise).resolves.toEqual(['zh-CN', 'zh-CN']);
+        expect(launch).toHaveBeenCalledTimes(2);
+        for (const [options] of launch.mock.calls)
+          expect(options?.args).toContain('--lang=zh-CN');
+        expect(launch).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({ executablePath, chromiumSandbox: true }),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+        launch.mockRestore();
+        await Promise.all(browsers.map((child) => child.close()));
+      }
+    }, 15_000);
+
     it('releases the node slot and the temporary Chromium files on idle', async () => {
       const root = await mkdtemp(join(tmpdir(), 'allrice-sidebar-node-test-'));
       function noop() {}
@@ -105,13 +200,7 @@ suite(
     it('reopens a live browser at capacity one after a non-live Chromium exits during failed teardown', async () => {
       vi.stubEnv('ALLRICE_BROWSER_NODE_LIMIT', '1');
       vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
-      vi.stubEnv(
-        'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH',
-        process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
-          (process.platform === 'darwin'
-            ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-            : chromium.executablePath()),
-      );
+      vi.stubEnv('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', executablePath);
       const launch = vi.spyOn(chromium, 'launch');
       const openProxy = managedBrowser.startManagedBrowserPinnedProxy;
       const proxy = vi
@@ -236,6 +325,110 @@ suite(
       );
       return { driver, context, requests };
     }
+    it('resizes the real page and its stream together before accepting a new target', async () => {
+      const pinned = await chromium.launch({ chromiumSandbox: true });
+      try {
+        const { driver, context } = await setup(
+          {
+            assertHuman: async () => {},
+          },
+          `<button style="position:fixed;bottom:0;right:0" onclick="document.querySelector('output').textContent='hit'">Target</button>
+           <button style="position:absolute;left:140px;top:180px;width:16px;height:16px"
+             aria-label="Zoom target" onclick="document.querySelector('output').textContent='zoom hit'"></button><output></output>`,
+          pinned,
+        );
+        await driver.perform({ type: 'navigate', url: origin }, null);
+        const before = await driver.observeText(1);
+        const target = before.elements.find(({ label }) => label === 'Target')!;
+        await driver.resizeViewport({ width: 390, height: 780 });
+        await expect(
+          driver.perform({ type: 'click', elementId: target.id }, before),
+        ).rejects.toThrow('BROWSER_OBSERVATION_STALE');
+        expect(driver.viewportSize()).toEqual({ width: 390, height: 780 });
+        const page = context.pages()[0]!;
+        const start = page.screencast.start.bind(page.screencast);
+        vi.spyOn(page.screencast, 'start').mockImplementationOnce((options) =>
+          start({
+            ...options,
+            onFrame: (frame) =>
+              options?.onFrame?.({
+                ...frame,
+                data: Buffer.concat([
+                  frame.data.subarray(0, 3),
+                  Buffer.from([0xff, 0xff]),
+                  frame.data.subarray(3),
+                ]),
+              }),
+          }),
+        );
+        const frame = deferred<{
+          data: Buffer;
+          viewportWidth: number;
+          viewportHeight: number;
+        }>();
+        await driver.startScreencast(frame.resolve);
+        const cast = await frame.promise;
+        expect([cast.viewportWidth, cast.viewportHeight]).toEqual([390, 780]);
+        expect([...cast.data.subarray(0, 5)]).toEqual([
+          0xff, 0xd8, 0xff, 0xff, 0xff,
+        ]);
+        const pixels = await page.evaluate(async (wire) => {
+          const bytes = Uint8Array.from(atob(wire), (unit) =>
+            unit.charCodeAt(0),
+          );
+          const image = await createImageBitmap(
+            new Blob([bytes], { type: 'image/jpeg' }),
+          );
+          try {
+            return [image.width, image.height];
+          } finally {
+            image.close();
+          }
+        }, cast.data.toString('base64'));
+        expect(pixels[0]! * pixels[1]!).toBeLessThanOrEqual(960 * 540);
+        expect(pixels[1]! / pixels[0]!).toBeCloseTo(2, 1);
+        const box = (await page
+          .getByRole('button', { name: 'Target', exact: true })
+          .boundingBox())!;
+        await driver.input({
+          type: 'click',
+          x: (box.x + box.width / 2) / 389,
+          y: (box.y + box.height / 2) / 779,
+        });
+        expect(await page.locator('output').textContent()).toBe('hit');
+        const fresh = await driver.observeText(1);
+        expect(fresh.revision).toBeGreaterThan(before.revision);
+        await driver.stopScreencast();
+        await driver.input({ type: 'zoom', scale: 1.25 });
+        await expect(driver.viewportZoom()).resolves.toBeCloseTo(1.25);
+        const point = await page.evaluate(() => {
+          const viewport = visualViewport!;
+          const rect = document
+            .querySelector('[aria-label="Zoom target"]')!
+            .getBoundingClientRect();
+          return {
+            scale: viewport.scale,
+            x: (rect.x + rect.width / 2 - viewport.offsetLeft) * viewport.scale,
+            y: (rect.y + rect.height / 2 - viewport.offsetTop) * viewport.scale,
+          };
+        });
+        expect(point.scale).toBeCloseTo(1.25);
+        await driver.input({
+          type: 'click',
+          x: point.x / 389,
+          y: point.y / 779,
+        });
+        expect(await page.locator('output').textContent()).toBe('zoom hit');
+        await driver.input({ type: 'refresh' });
+        await expect(driver.viewportZoom()).resolves.toBe(
+          await page.evaluate(() => visualViewport!.scale),
+        );
+        await driver.close();
+      } finally {
+        await pinned.close();
+      }
+    }, 15_000);
+
     it('streams from the action Page while observations remain text-only', async () => {
       const pinned = await chromium.launch({ chromiumSandbox: true });
       try {
@@ -726,7 +919,12 @@ it('drops superseded JPEGs under backpressure and discards the pending frame on 
       sent.push(packet);
     },
   };
-  const flow = sidebarFrameSender(peer, 3, () => valid);
+  let viewportRevision = 1;
+  const flow = sidebarFrameSender(
+    peer,
+    3,
+    (revision) => valid && revision === viewportRevision,
+  );
   const frame = (id: number) => ({
     data: Buffer.from([0xff, 0xd8, id]),
     timestamp: id,
@@ -734,17 +932,26 @@ it('drops superseded JPEGs under backpressure and discards the pending frame on 
     viewportHeight: 1,
   });
   try {
-    flow.offer(frame(1));
+    flow.offer(frame(1), 1);
     await vi.advanceTimersByTimeAsync(100);
     expect(sent).toHaveLength(0);
-    for (const id of [2, 3, 4]) flow.offer(frame(id));
+    for (const id of [2, 3, 4]) flow.offer(frame(id), 1);
     peer.bufferedAmount = 0;
     await vi.advanceTimersByTimeAsync(60);
-    expect(sent).toEqual([Buffer.from([0, 0, 0, 3, 0xff, 0xd8, 4])]);
-    flow.offer(frame(5));
-    valid = false;
+    expect(sent).toEqual([
+      Buffer.from([0, 0, 0, 3, 0, 0, 0, 1, 0xff, 0xd8, 4]),
+    ]);
+    flow.offer(frame(5), 1);
+    viewportRevision = 2;
     await vi.advanceTimersByTimeAsync(60);
     expect(sent).toHaveLength(1);
+    flow.offer(frame(6), 2);
+    await vi.advanceTimersByTimeAsync(60);
+    expect(sent.at(-1)?.readUInt32BE(4)).toBe(2);
+    flow.offer(frame(7), 2);
+    valid = false;
+    await vi.advanceTimersByTimeAsync(60);
+    expect(sent).toHaveLength(2);
   } finally {
     flow.close();
     vi.useRealTimers();

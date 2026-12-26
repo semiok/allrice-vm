@@ -19,7 +19,9 @@ import {
   encodeEmployeeFileMention,
   vocationalManagedTools,
   BrowserObservationSchema,
+  RuntimeActionApprovalRequestSchema,
   nilObjectId,
+  sidebarBrowserFrameHeaderBytes,
   staticBrowserImageV1,
   type BrowserAction,
   type BrowserObservation,
@@ -66,6 +68,7 @@ import {
   publishCapturedDEntryDelivery,
   publishDEntryReconciliationExport,
   publishDEntryAccountOutput,
+  publishDEntryNativeRunTerminal,
   publishReference,
   publishDEntryVocationalInputs,
   projectServicePreviewTarget,
@@ -106,8 +109,11 @@ import {
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
+  decideRuntimeActionApproval,
+  revokeRuntimeActionApproval,
   updateWorkAutomation,
   withDEntryBusinessAuthority,
+  withDEntryLoginHttpPublication,
   withEmployeeFileMentions,
   withRetryableTransaction,
   type DEntryTaskClaim,
@@ -601,6 +607,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ['workspace', 'sidebar_login'] as const,
           ['workspace', 'sidebar_login_rename_first'] as const,
           ['workspace', 'sidebar_login_revoked_handoff'] as const,
+          ['workspace', 'sidebar_continuation'] as const,
+          ['workspace', 'sidebar_continuation_revoked_approval'] as const,
+          ['workspace', 'sidebar_live_revoked_approval'] as const,
           ['workspace', 'screenshot_stage_recovery'] as const,
         ]
       : []),
@@ -634,8 +643,18 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     async (kind, outcome) => {
       const revokeHandoff = outcome === 'sidebar_login_revoked_handoff';
       const renameFirst = outcome === 'sidebar_login_rename_first';
+      const revokeOpeningApproval =
+        outcome === 'sidebar_continuation_revoked_approval';
+      const revokeLiveApproval = outcome === 'sidebar_live_revoked_approval';
+      const continuing =
+        outcome === 'sidebar_continuation' ||
+        revokeOpeningApproval ||
+        revokeLiveApproval;
       const sidebarLogin =
-        outcome === 'sidebar_login' || renameFirst || revokeHandoff;
+        outcome === 'sidebar_login' ||
+        renameFirst ||
+        revokeHandoff ||
+        continuing;
       const live = sidebarLogin || outcome === 'capacity_admission_retry';
       const vars = {
         ALLRICE_BROWSER_CONTROL_ENABLED: '1',
@@ -801,7 +820,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         await updateWorkAutomation(
           f.context,
           workspaceId,
-          { expectedRevision: 0, capability: 'cloud', enabled: true },
+          { expectedRevision: 0, capability: 'cloud', enabled: !continuing },
           db,
         );
         const spec = {
@@ -813,6 +832,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           employeeInstanceId: f.a.employeeInstanceId,
           employeeRelease,
           rootSessionId: nativeSessionId,
+          ...(continuing && {
+            adapterId: 'native-web',
+            loginSessionId: f.context.sessionId!,
+            nativeRequestId: requestId,
+          }),
         };
         const executionId = randomUUID();
         const attemptId = randomUUID();
@@ -1178,6 +1202,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               vmInstanceId: f.initial.instanceId,
               leaseEpoch: f.initial.leaseEpoch,
               contributingRequestIds: [requestId],
+              ...(continuing && {
+                profile: 'native-web',
+                parentSessionId: null,
+                nativeInstanceId: f.initial.instanceId,
+              }),
             };
             const declaration = {
               source: 'dsh-native-execution-evidence-v1',
@@ -3102,6 +3131,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                       'Station totals read ' + ++reads;
                   </script>`,
               });
+            } else if (
+              continuing &&
+              new URL(request.url()).pathname === '/public'
+            ) {
+              await route.fulfill({
+                contentType: 'text/html; charset=utf-8',
+                body: '<title>Public archive</title><article>Public results</article>',
+              });
             } else
               await route.fulfill({
                 contentType: 'text/html; charset=utf-8',
@@ -3303,8 +3340,46 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             }
           }
           let beforeInputClear: (() => Promise<void>) | undefined;
+          const closingPhysical = deferred();
+          const releasePhysical = deferred();
+          const journalOwner = {
+            ...f.initial,
+            vmInstanceId: f.initial.instanceId,
+            workspaceId,
+            employeeInstanceId: f.a.employeeInstanceId,
+            employeeRelease,
+          };
+          const publishTerminal = async (
+            id: string,
+            turn: number,
+            reason: 'completed' | 'error' = 'completed',
+          ) => {
+            const { candidates } = await listDEntryNativeRunCandidates(
+              journalOwner,
+              undefined,
+              64,
+              undefined,
+              db,
+            );
+            const candidate = candidates.find(({ runId }) => runId === id);
+            if (!candidate) throw Error('Missing browser test Run');
+            return publishDEntryNativeRunTerminal(
+              candidate,
+              {
+                sessionId: nativeSessionId,
+                turn,
+                sequence: candidate.attempt.cursor + 100,
+                reason,
+                occurredAt: new Date().toISOString(),
+              },
+              signal,
+              { owner: journalOwner },
+              db,
+            );
+          };
           const cleanUpSidebarScenario = async (scenarioFailure: unknown) => {
             releaseQueuedStart.resolve();
+            releasePhysical.resolve();
             const cleanup = await Promise.allSettled([
               web?.close(),
               gateway.close(),
@@ -3355,11 +3430,57 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     await beforeInputClear?.();
                     await driver.clearInput();
                   },
+                  async close() {
+                    if (continuing) {
+                      closingPhysical.resolve();
+                      await releasePhysical.promise;
+                    }
+                    await driver.close();
+                  },
                 };
               },
             });
             opened = start();
             void opened.catch(() => {});
+            const openingApproval = continuing
+              ? await vi.waitFor(
+                  async () => {
+                    const [approval] = await db<{ runtime_request: unknown }[]>`
+                    select a.runtime_request from allrice_approval_requests a
+                    join allrice_runtime_operations o on o.id=a.resource_id
+                    where o.run_id=${runId} and a.resource_type='runtime_operation'
+                      and a.status='pending'`;
+                    expect(approval).toBeDefined();
+                    return RuntimeActionApprovalRequestSchema.parse(
+                      approval!.runtime_request,
+                    );
+                  },
+                  { timeout: 6000 },
+                )
+              : null;
+            if (openingApproval) {
+              const { approvalId, requestId, requestDigest, version, task } =
+                openingApproval;
+              await decideRuntimeActionApproval(
+                f.context,
+                approvalId,
+                {
+                  contractVersion: 1,
+                  direction: 'response',
+                  kind: 'action_approval',
+                  requestId,
+                  version,
+                  requestDigest,
+                  task,
+                  responseId: randomUUID(),
+                  respondedBy: personId,
+                  respondedAt: new Date().toISOString(),
+                  approvalId,
+                  decision: 'approved',
+                },
+                db,
+              );
+            }
             const workspace = async () => {
               const [row] = await db<
                 {
@@ -3380,6 +3501,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               .poll(async () => (await workspace())?.state, { timeout: 8000 })
               .toBe('paused');
             const paused = (await workspace())!;
+            if (continuing)
+              await expect(publishTerminal(runId, 1)).resolves.toBe(false);
             if (renameFirst) {
               const auditLocked = deferred();
               const releaseAudit = deferred();
@@ -3429,7 +3552,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               }
               await audit;
               await rename;
-            } else if (!revokeHandoff) {
+            } else if (!revokeHandoff && !continuing) {
               const releaseEmployeeRead = deferred();
               const readEmployee = employeeInstances.getEmployeeInstance;
               let heartbeatPid: number | undefined;
@@ -3479,7 +3602,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               f.context,
               selection,
             );
-            expect(pausedIdentity.employeeRevision).toBe(2);
+            expect(pausedIdentity.employeeRevision).toBe(continuing ? 1 : 2);
             expect(pausedIdentity.employeeVersionId).toBe(
               f.a.preset.employeeVersionId,
             );
@@ -3551,121 +3674,125 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 activeLogins,
                 await lockDEntrySidebarFrameScopes(tx, targets),
               );
-            // Join the heartbeat released by the rename, then drop its lock
-            // before either publication probe acquires any authority rows.
-            await db.begin(async (tx) => {
-              await tx`set local lock_timeout='2s'`;
-              const [operation] = await tx`
-                select o.id from allrice_runtime_operations o
-                join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
-                where w.id=${paused.id} for share of o`;
-              expect(operation?.id).toBeTruthy();
-            });
-            await expect(
-              withRetryableTransaction(
-                db,
-                (tx) =>
-                  lockDEntrySidebarBrowserView(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    authorized!.view,
-                    pausedTarget,
-                    tx,
-                  ),
-                { site: 'sidebar-browser-view-fixture' },
-              ),
-            ).resolves.toBeUndefined();
-            await expect
-              .poll(() =>
-                db.begin((tx) => proveFrames(tx, [frameTarget, frameTarget])),
-              )
-              .toEqual({
-                allowed: new Set([0, 1]),
-                pending: new Set(),
-              });
-            await db.begin(async (renewal) => {
-              const [held] = await renewal`
-                select o.id from allrice_runtime_operations o
-                join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
-                where w.id=${paused.id} for update of o`;
-              expect(held?.id).toBeTruthy();
-              await expect(db.begin((tx) => proveFrames(tx))).resolves.toEqual({
-                allowed: new Set(),
-                pending: new Set([0]),
-              });
-            });
             const rollback = Error('read-only authority fixture rollback');
-            await expect(
-              db.begin(async (tx) => {
-                await tx`update allrice_browser_control_grants
-                set enabled=false,revoked_at=clock_timestamp() where id=${paused.grant_id}`;
+            if (!continuing) {
+              const query = new URLSearchParams({
+                organizationId,
+                ...selection,
+                id: paused.id,
+                fence: String(paused.control_fence),
+              });
+              const publishView = await withDEntryLoginHttpPublication(
+                async (current) => {
+                  const response = await readDirect(
+                    new Request(
+                      `http://127.0.0.1/api/v1/d-entry/sidebar-browser?${query}`,
+                      {
+                        headers: { cookie: `allrice_session=${f.login.token}` },
+                      },
+                    ),
+                  );
+                  expect(response.status).toBe(200);
+                  expect(await response.json()).toEqual({
+                    view: authorized!.view,
+                  });
+                  const publish = current()?.publish;
+                  if (!publish) throw Error('Missing sidebar view publication');
+                  return publish;
+                },
+              );
+              const writeView = vi.fn();
+              const policyLocked = deferred();
+              const releasePolicy = deferred();
+              const readyToPublish = deferred();
+              const releaseRoot = deferred();
+              const guard = db.begin(async (tx) => {
+                await tx`set local lock_timeout='2s'`;
+                // Both lease renewal and scoped rechecks take the root before
+                // policy. An operation share lock alone cannot join a recheck.
+                const [root] = await tx`
+                  select root_run_id from allrice_runtime_roots
+                  where root_run_id=${runId} and organization_id=${organizationId}
+                    and workspace_id=${workspaceId} for share`;
+                expect(root?.root_run_id).toBe(runId);
+                if (renameFirst) {
+                  await expect(
+                    tx.savepoint(async (policy) => {
+                      const [held] = await policy`
+                        select version from allrice_runtime_policy_controls
+                        where organization_id=${organizationId}
+                          and workspace_id=${workspaceId} for update`;
+                      expect(held?.version).toBeTypeOf('number');
+                      policyLocked.resolve();
+                      await releasePolicy.promise;
+                      // Roll back only the policy lock. Keep later rechecks
+                      // behind the root until both publication probes finish.
+                      throw rollback;
+                    }),
+                  ).rejects.toBe(rollback);
+                }
+                readyToPublish.resolve();
+                await releaseRoot.promise;
+              });
+              try {
+                if (renameFirst) {
+                  await Promise.race([policyLocked.promise, guard]);
+                  await expect(
+                    publishView(signal, writeView),
+                  ).rejects.toMatchObject({
+                    code: '55P03',
+                    message:
+                      'could not obtain lock on row in relation "allrice_runtime_policy_controls"',
+                  });
+                  expect(writeView).not.toHaveBeenCalled();
+                  await expect(
+                    db.begin((tx) => proveFrames(tx)),
+                  ).resolves.toEqual({
+                    allowed: new Set(),
+                    pending: new Set([0]),
+                  });
+                  releasePolicy.resolve();
+                }
+                await Promise.race([readyToPublish.promise, guard]);
+                await publishView(signal, writeView);
+                expect(writeView).toHaveBeenCalledOnce();
                 await expect(
-                  lockDEntrySidebarBrowserView(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    authorized!.view,
-                    pausedTarget,
-                    tx,
-                  ),
-                ).rejects.toMatchObject({ code: 'not_found' });
-                await expect(proveFrames(tx)).resolves.toEqual({
-                  allowed: new Set(),
+                  db.begin((tx) => proveFrames(tx, [frameTarget, frameTarget])),
+                ).resolves.toEqual({
+                  allowed: new Set([0, 1]),
                   pending: new Set(),
                 });
-                throw rollback;
-              }),
-            ).rejects.toBe(rollback);
-            await expect(
-              db.begin(async (tx) => {
-                const nextVersion = randomUUID();
-                await tx`insert into allrice_employee_versions
-                  (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
-                  select ${nextVersion},organization_id,workspace_id,employee_id,version+1,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
-                  from allrice_employee_versions where id=${pausedIdentity.employeeVersionId}`;
-                await tx`update allrice_employee_assignments a set employee_version_id=${nextVersion}
-                  from allrice_employee_instances i
-                  where i.id=${f.a.employeeInstanceId} and a.id=i.assignment_id`;
-                const updatedIdentity = await requireDEntryNativeIdentity(
-                  f.context,
-                  selection,
-                  { tx, deferDenialAudit: () => {} },
-                );
-                expect(updatedIdentity.employeeVersionId).toBe(nextVersion);
+              } finally {
+                releasePolicy.resolve();
+                releaseRoot.resolve();
+                await guard;
+              }
+              await db.begin(async (renewal) => {
+                const [held] = await renewal`
+                  select o.id from allrice_runtime_operations o
+                  join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
+                  where w.id=${paused.id} for update of o`;
+                expect(held?.id).toBeTruthy();
                 await expect(
-                  proveFrames(tx, [
-                    frameTarget,
-                    { ...frameTarget, employeeVersionId: nextVersion },
-                  ]),
-                ).resolves.toEqual({ allowed: new Set(), pending: new Set() });
-                for (const identity of [pausedIdentity, updatedIdentity]) {
+                  db.begin((tx) => proveFrames(tx)),
+                ).resolves.toEqual({
+                  allowed: new Set(),
+                  pending: new Set([0]),
+                });
+              });
+              await expect(
+                db.begin(async (tx) => {
+                  await tx`update allrice_browser_control_grants
+                  set enabled=false,revoked_at=clock_timestamp() where id=${paused.grant_id}`;
                   await expect(
-                    readDEntrySidebarBrowser(
-                      identity,
+                    lockDEntrySidebarBrowserView(
+                      pausedIdentity,
                       f.context.sessionId!,
+                      authorized!.view,
                       pausedTarget,
                       tx,
                     ),
-                  ).resolves.toBeNull();
-                  await expect(
-                    readDEntrySidebarBrowserStatus(
-                      identity,
-                      f.context.sessionId!,
-                      tx,
-                    ),
-                  ).resolves.toEqual({ availability: 'available', view: null });
-                }
-                throw rollback;
-              }),
-            ).rejects.toBe(rollback);
-            for (const [table, id] of [
-              ['allrice_organizations', pausedIdentity.organizationId],
-              ['allrice_workspaces', pausedIdentity.workspaceId],
-              ['allrice_employee_instances', pausedIdentity.employeeInstanceId],
-              ['allrice_chat_sessions', pausedIdentity.threadId],
-            ] as const) {
-              await expect(
-                db.begin(async (tx) => {
-                  await tx`update ${tx(table)} set archived_at=clock_timestamp() where id=${id}`;
+                  ).rejects.toMatchObject({ code: 'not_found' });
                   await expect(proveFrames(tx)).resolves.toEqual({
                     allowed: new Set(),
                     pending: new Set(),
@@ -3673,114 +3800,182 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   throw rollback;
                 }),
               ).rejects.toBe(rollback);
+              await expect(
+                db.begin(async (tx) => {
+                  const nextVersion = randomUUID();
+                  await tx`insert into allrice_employee_versions
+                    (id,organization_id,workspace_id,employee_id,version,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot)
+                    select ${nextVersion},organization_id,workspace_id,employee_id,version+1,name,model,system_prompt,capabilities,config_checksum,manifest,provider_snapshot
+                    from allrice_employee_versions where id=${pausedIdentity.employeeVersionId}`;
+                  await tx`update allrice_employee_assignments a set employee_version_id=${nextVersion}
+                    from allrice_employee_instances i
+                    where i.id=${f.a.employeeInstanceId} and a.id=i.assignment_id`;
+                  const updatedIdentity = await requireDEntryNativeIdentity(
+                    f.context,
+                    selection,
+                    { tx, deferDenialAudit: () => {} },
+                  );
+                  expect(updatedIdentity.employeeVersionId).toBe(nextVersion);
+                  await expect(
+                    proveFrames(tx, [
+                      frameTarget,
+                      { ...frameTarget, employeeVersionId: nextVersion },
+                    ]),
+                  ).resolves.toEqual({
+                    allowed: new Set(),
+                    pending: new Set(),
+                  });
+                  for (const identity of [pausedIdentity, updatedIdentity]) {
+                    await expect(
+                      readDEntrySidebarBrowser(
+                        identity,
+                        f.context.sessionId!,
+                        pausedTarget,
+                        tx,
+                      ),
+                    ).resolves.toBeNull();
+                    await expect(
+                      readDEntrySidebarBrowserStatus(
+                        identity,
+                        f.context.sessionId!,
+                        tx,
+                      ),
+                    ).resolves.toEqual({
+                      availability: 'available',
+                      view: null,
+                    });
+                  }
+                  throw rollback;
+                }),
+              ).rejects.toBe(rollback);
+              for (const [table, id] of [
+                ['allrice_organizations', pausedIdentity.organizationId],
+                ['allrice_workspaces', pausedIdentity.workspaceId],
+                [
+                  'allrice_employee_instances',
+                  pausedIdentity.employeeInstanceId,
+                ],
+                ['allrice_chat_sessions', pausedIdentity.threadId],
+              ] as const) {
+                await expect(
+                  db.begin(async (tx) => {
+                    await tx`update ${tx(table)} set archived_at=clock_timestamp() where id=${id}`;
+                    await expect(proveFrames(tx)).resolves.toEqual({
+                      allowed: new Set(),
+                      pending: new Set(),
+                    });
+                    throw rollback;
+                  }),
+                ).rejects.toBe(rollback);
+              }
+              await expect(
+                db.begin(async (tx) => {
+                  // The caller already resolved its identity before the login changed.
+                  await tx`update allrice_sessions set revoked_at=clock_timestamp()
+                    where id=${f.context.sessionId!}`;
+                  await expect(
+                    readDEntrySidebarBrowser(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      pausedTarget,
+                      tx,
+                    ),
+                  ).resolves.toBeNull();
+                  await expect(
+                    readDEntrySidebarBrowserStatus(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      tx,
+                    ),
+                  ).resolves.toEqual({ availability: 'denied', view: null });
+                  throw rollback;
+                }),
+              ).rejects.toBe(rollback);
+              await expect(
+                db.begin(async (tx) => {
+                  await tx`update allrice_runs set state='canceled' where id=${runId}`;
+                  await expect(
+                    readDEntrySidebarBrowser(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      pausedTarget,
+                      tx,
+                    ),
+                  ).resolves.toBeNull();
+                  throw rollback;
+                }),
+              ).rejects.toBe(rollback);
+              const unconfirmed = {
+                id: paused.id,
+                mode: 'unconfirmed',
+                address: null,
+              };
+              await expect(
+                db.begin(async (tx) => {
+                  await tx`update allrice_execution_targets set timeout_seconds=1 where id=${targetId}`;
+                  await tx`update allrice_managed_browser_tasks
+                    set created_at=clock_timestamp()-interval '3 seconds',started_at=clock_timestamp()-interval '2 seconds'
+                    where run_id=${runId} and target_id=${targetId}`;
+                  expect(
+                    await tx`select lease_expires_at>clock_timestamp() as active
+                    from allrice_runtime_operations
+                    where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`,
+                  ).toEqual([{ active: true }]);
+                  await expect(
+                    readDEntrySidebarBrowser(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      pausedTarget,
+                      tx,
+                    ),
+                  ).resolves.toBeNull();
+                  await expect(
+                    readDEntrySidebarBrowserStatus(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      tx,
+                    ),
+                  ).resolves.toMatchObject({ view: unconfirmed });
+                  throw rollback;
+                }),
+              ).rejects.toBe(rollback);
+              await expect(
+                db.begin(async (tx) => {
+                  await tx`update allrice_browser_workspaces set state='close_pending',desired_control='closed'
+                    where id=${paused.id}`;
+                  await expect(
+                    readDEntrySidebarBrowserStatus(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      tx,
+                    ),
+                  ).resolves.toMatchObject({
+                    view: { id: paused.id, mode: 'closing', address: null },
+                  });
+                  await tx`update allrice_runtime_operations set lease_expires_at=clock_timestamp()-interval '1 second'
+                    where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`;
+                  await expect(
+                    readDEntrySidebarBrowserStatus(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      tx,
+                    ),
+                  ).resolves.toMatchObject({ view: unconfirmed });
+                  // A still-visible fence cannot attach after loss of the lease.
+                  await tx`update allrice_browser_workspaces set state='paused',desired_control='paused'
+                    where id=${paused.id}`;
+                  await expect(
+                    readDEntrySidebarBrowser(
+                      pausedIdentity,
+                      f.context.sessionId!,
+                      pausedTarget,
+                      tx,
+                    ),
+                  ).resolves.toBeNull();
+                  throw rollback;
+                }),
+              ).rejects.toBe(rollback);
             }
-            await expect(
-              db.begin(async (tx) => {
-                // The caller already resolved its identity before the login changed.
-                await tx`update allrice_sessions set revoked_at=clock_timestamp()
-                  where id=${f.context.sessionId!}`;
-                await expect(
-                  readDEntrySidebarBrowser(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    pausedTarget,
-                    tx,
-                  ),
-                ).resolves.toBeNull();
-                await expect(
-                  readDEntrySidebarBrowserStatus(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    tx,
-                  ),
-                ).resolves.toEqual({ availability: 'denied', view: null });
-                throw rollback;
-              }),
-            ).rejects.toBe(rollback);
-            await expect(
-              db.begin(async (tx) => {
-                await tx`update allrice_runs set state='canceled' where id=${runId}`;
-                await expect(
-                  readDEntrySidebarBrowser(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    pausedTarget,
-                    tx,
-                  ),
-                ).resolves.toBeNull();
-                throw rollback;
-              }),
-            ).rejects.toBe(rollback);
-            const unconfirmed = {
-              id: paused.id,
-              mode: 'unconfirmed',
-              address: null,
-            };
-            await expect(
-              db.begin(async (tx) => {
-                await tx`update allrice_execution_targets set timeout_seconds=1 where id=${targetId}`;
-                await tx`update allrice_managed_browser_tasks
-                  set created_at=clock_timestamp()-interval '3 seconds',started_at=clock_timestamp()-interval '2 seconds'
-                  where run_id=${runId} and target_id=${targetId}`;
-                expect(
-                  await tx`select lease_expires_at>clock_timestamp() as active
-                  from allrice_runtime_operations
-                  where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`,
-                ).toEqual([{ active: true }]);
-                await expect(
-                  readDEntrySidebarBrowser(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    pausedTarget,
-                    tx,
-                  ),
-                ).resolves.toBeNull();
-                await expect(
-                  readDEntrySidebarBrowserStatus(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    tx,
-                  ),
-                ).resolves.toMatchObject({ view: unconfirmed });
-                throw rollback;
-              }),
-            ).rejects.toBe(rollback);
-            await expect(
-              db.begin(async (tx) => {
-                await tx`update allrice_browser_workspaces set state='close_pending',desired_control='closed'
-                  where id=${paused.id}`;
-                await expect(
-                  readDEntrySidebarBrowserStatus(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    tx,
-                  ),
-                ).resolves.toMatchObject({
-                  view: { id: paused.id, mode: 'closing', address: null },
-                });
-                await tx`update allrice_runtime_operations set lease_expires_at=clock_timestamp()-interval '1 second'
-                  where id=(select (execution_context->>'operationId')::uuid from allrice_browser_workspaces where id=${paused.id})`;
-                await expect(
-                  readDEntrySidebarBrowserStatus(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    tx,
-                  ),
-                ).resolves.toMatchObject({ view: unconfirmed });
-                // A still-visible fence cannot attach after loss of the lease.
-                await tx`update allrice_browser_workspaces set state='paused',desired_control='paused'
-                  where id=${paused.id}`;
-                await expect(
-                  readDEntrySidebarBrowser(
-                    pausedIdentity,
-                    f.context.sessionId!,
-                    pausedTarget,
-                    tx,
-                  ),
-                ).resolves.toBeNull();
-                throw rollback;
-              }),
-            ).rejects.toBe(rollback);
             server.listen(0, '127.0.0.1');
             await once(server, 'listening');
             const socketAddress = server.address();
@@ -3822,6 +4017,87 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   handshakeTimeout: 6000,
                 },
               );
+            async function verifyFrameWithdrawal(
+              query: URLSearchParams,
+              browserId: string,
+              withdraw: () => Promise<unknown>,
+            ) {
+              const allowWitness = deferred();
+              let witnessedEgress = false;
+              const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
+              const observation = vi
+                .spyOn(dEntryAuthority, 'subscribeDEntryScopedChanges')
+                .mockImplementation(async (...args) => {
+                  const subscribed = await subscribe(...args);
+                  const watch = args[10];
+                  if (watch?.browserId !== browserId || watch.checkVm)
+                    return subscribed;
+                  let upgraded = false;
+                  return {
+                    ...subscribed,
+                    async throughCommit(active) {
+                      if (upgraded) {
+                        witnessedEgress = true;
+                        await allowWitness.promise;
+                      }
+                      await subscribed.throughCommit(active);
+                      upgraded = true;
+                    },
+                  };
+                });
+              const offered = vi.spyOn(WebSocket.prototype, 'send');
+              const wire = connect(query);
+              try {
+                const messages: number[] = [];
+                wire.on('message', (data) => {
+                  messages.push(Buffer.isBuffer(data) ? data.length : 1);
+                });
+                await once(wire, 'open');
+                wire.send(JSON.stringify({ kind: 'ready' }));
+                await expect
+                  .poll(() => witnessedEgress, { timeout: 8000 })
+                  .toBe(true);
+                await expect
+                  .poll(
+                    () => {
+                      const packets = offered.mock.calls.map(([data]) => data);
+                      return {
+                        state: packets.some(
+                          (data) =>
+                            typeof data === 'string' &&
+                            data.includes(browserId) &&
+                            data.includes('"kind":"state"'),
+                        ),
+                        jpeg: packets.some(
+                          (data) =>
+                            Buffer.isBuffer(data) &&
+                            data.length >= sidebarBrowserFrameHeaderBytes + 2 &&
+                            data.readUInt32BE(0) ===
+                              Number(query.get('fence')) &&
+                            data.readUInt32BE(4) > 0 &&
+                            data[sidebarBrowserFrameHeaderBytes] === 0xff &&
+                            data[sidebarBrowserFrameHeaderBytes + 1] === 0xd8,
+                        ),
+                      };
+                    },
+                    { timeout: 8000 },
+                  )
+                  .toEqual({ state: true, jpeg: true });
+                expect(messages).toEqual([]);
+                expect((await direct(query)).status).toBe(200);
+                const disconnected = once(wire, 'close');
+                await withdraw();
+                expect((await direct(query)).status).toBe(404);
+                allowWitness.resolve();
+                await disconnected;
+                expect(messages).toEqual([]);
+              } finally {
+                allowWitness.resolve();
+                observation.mockRestore();
+                offered.mockRestore();
+                wire.terminate();
+              }
+            }
             async function expectNoSidebarUpgrade(
               query: URLSearchParams,
               token?: string,
@@ -3870,17 +4146,32 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               let frame: Buffer | undefined;
               let currentMode: string | undefined;
               let notice: string | undefined;
+              let viewportRevision = 0;
               let seq = 0;
-              let acknowledged: { seq: number; failed?: boolean } | undefined;
+              let acknowledged:
+                | {
+                    seq: number;
+                    failed?: boolean;
+                    viewport?: { viewportRevision: number };
+                  }
+                | undefined;
               socket.on('message', (data, binary) => {
                 if (binary) {
-                  if (Buffer.isBuffer(data)) frame ??= data;
+                  if (Buffer.isBuffer(data)) frame = data;
                   return;
                 }
                 const message = JSON.parse(data.toString());
-                if (message.kind === 'state') currentMode = message.view.mode;
+                if (message.kind === 'state') {
+                  currentMode = message.view.mode;
+                  if (message.viewport)
+                    viewportRevision = message.viewport.viewportRevision;
+                }
                 if (message.kind === 'notice') notice = message.code;
-                if (message.kind === 'ack') acknowledged = message;
+                if (message.kind === 'ack') {
+                  acknowledged = message;
+                  if (message.viewport)
+                    viewportRevision = message.viewport.viewportRevision;
+                }
               });
               await once(socket, 'open');
               socket.on('error', () => {});
@@ -3894,10 +4185,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 notice: () => notice,
                 async input(input: SidebarBrowserInput) {
                   socket.send(
-                    JSON.stringify({ kind: 'input', seq: ++seq, input }),
+                    JSON.stringify({
+                      kind: 'input',
+                      seq: ++seq,
+                      input,
+                      viewportRevision,
+                    }),
                   );
                   await expect.poll(() => acknowledged?.seq).toBe(seq);
                   expect(acknowledged?.failed).toBeUndefined();
+                  return acknowledged;
                 },
                 control(
                   action: SidebarBrowserControl['action'],
@@ -3924,7 +4221,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             await expect.poll(viewer.frame, { timeout: 5000 }).toBeDefined();
             const frame = viewer.frame()!;
             expect(frame.readUInt32BE()).toBe(paused.control_fence);
-            expect([...frame.subarray(4, 6)]).toEqual([0xff, 0xd8]);
+            expect(frame.readUInt32BE(4)).toBe(1);
+            expect([...frame.subarray(8, 10)]).toEqual([0xff, 0xd8]);
             viewer.control('takeover');
             await expect
               .poll(() => viewer.socket.readyState)
@@ -4001,6 +4299,711 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(await afterLogin.json()).toMatchObject({
               view: { id: safe.id, mode: 'agent', fence: safe.control_fence },
             });
+            if (revokeLiveApproval) {
+              releasePhysical.resolve();
+              await verifyFrameWithdrawal(
+                targetQuery(safe.control_fence),
+                safe.id,
+                () =>
+                  revokeRuntimeActionApproval(
+                    f.context,
+                    openingApproval!.approvalId,
+                    db,
+                  ),
+              );
+              await expect
+                .poll(async () => (await workspace())?.stopped_at, {
+                  timeout: 6000,
+                })
+                .toBeInstanceOf(Date);
+              return;
+            }
+            if (continuing) {
+              await updateWorkAutomation(
+                f.context,
+                workspaceId,
+                { expectedRevision: 1, capability: 'cloud', enabled: true },
+                db,
+              );
+              const firstObservation = BrowserObservationSchema.parse(
+                safe.observation,
+              );
+              const observe = (fence: number) => ({
+                command: 'act',
+                workspaceId: safe.id,
+                profileId: safe.profile_id,
+                fence,
+                observationId: null,
+                action: { type: 'observe' },
+              });
+              const pending = await prepare(
+                await witness(observe(safe.control_fence)),
+              );
+              // The action is admitted but the physical operation has not
+              // received its dispatch or observation receipt.
+              await expect(publishTerminal(runId, 1)).resolves.toBe(false);
+              await expect(publishTerminal(runId, 1, 'error')).resolves.toBe(
+                false,
+              );
+              await pending();
+              const [opening] = await db<
+                { a5_call_id: string; operation_id: string }[]
+              >`
+                select a5_call_id,execution_context->>'operationId' as operation_id
+                from allrice_browser_workspaces where id=${safe.id}`;
+              await db`insert into allrice_task_resource_waits
+                (id,run_id,organization_id,workspace_id,worker_id,call_id,operation_id,a5_call_id,state,reason)
+                values (${randomUUID()},${runId},${organizationId},${workspaceId},${workerId},${callId},
+                  ${opening!.operation_id},${opening!.a5_call_id},'waiting','sandbox_capacity')`;
+              await expect(publishTerminal(runId, 1)).resolves.toBe(false);
+              await db`update allrice_task_resource_waits set state='unknown' where a5_call_id=${opening!.a5_call_id}`;
+              await expect(publishTerminal(runId, 1)).resolves.toBe(false);
+              await db`update allrice_task_resource_waits set state='completed',finished_at=clock_timestamp()
+                where a5_call_id=${opening!.a5_call_id}`;
+              await db`insert into allrice_cloud_execution_attempts(operation_id,lease_token)
+                values (${opening!.operation_id},${randomUUID()})`;
+              await expect(publishTerminal(runId, 1)).resolves.toBe(false);
+              await db`update allrice_cloud_execution_attempts set cleanup_confirmed_at=clock_timestamp()
+                where operation_id=${opening!.operation_id}`;
+              await expect(publishTerminal(runId, 1, 'error')).resolves.toBe(
+                false,
+              );
+              const whileGrantIsBeingWithdrawn = async (
+                attempt: () => Promise<boolean>,
+              ) => {
+                await expect(
+                  db.begin(async (tx) => {
+                    await tx`update allrice_browser_control_grants
+                    set enabled=false,revoked_at=clock_timestamp() where id=${safe.grant_id}`;
+                    // Other transactions still see the old grant value until
+                    // commit. Settlement must defer while its writer owns it.
+                    await expect(attempt()).resolves.toBe(false);
+                    throw rollback;
+                  }),
+                ).rejects.toBe(rollback);
+              };
+              await whileGrantIsBeingWithdrawn(() => publishTerminal(runId, 1));
+              await expect
+                .poll(() => publishTerminal(runId, 1), { timeout: 5000 })
+                .toBe(true);
+              const lease = async () => {
+                const [row] = await db<{ expires: Date }[]>`
+                select o.lease_expires_at as expires
+                from allrice_runtime_operations o join allrice_browser_workspaces w
+                  on o.id=(w.execution_context->>'operationId')::uuid
+                where w.id=${safe.id} and o.snapshot->>'status'='running'`;
+                return row?.expires.getTime() ?? 0;
+              };
+              const beforeAck = await lease();
+              await expect
+                .poll(lease, { timeout: 4000 })
+                .toBeGreaterThan(beforeAck);
+              const finishOpeningQueue = () =>
+                nativeQueue.terminal(
+                  f.initial,
+                  armed,
+                  'succeeded',
+                  accepted.receiptId,
+                  accepted,
+                  1,
+                );
+              await whileGrantIsBeingWithdrawn(finishOpeningQueue);
+              await expect
+                .poll(finishOpeningQueue, { timeout: 5000 })
+                .toBe(true);
+              expect(
+                await db`select state,claim_id from allrice_d_entry_task_queue where id=${runId}`,
+              ).toEqual([{ state: 'succeeded', claim_id: null }]);
+              const afterAck = await lease();
+              await expect
+                .poll(lease, { timeout: 4000 })
+                .toBeGreaterThan(afterAck);
+              expect(browser.isConnected()).toBe(true);
+              await expect(
+                hasUnfinishedDEntryHostToolOperations(f.initial, db),
+              ).resolves.toBe(true);
+              await expect(
+                prepare(await witness(observe(safe.control_fence))),
+              ).rejects.toThrow('d_entry_tool_authority_unavailable');
+
+              if (revokeOpeningApproval) {
+                releasePhysical.resolve();
+                await verifyFrameWithdrawal(
+                  targetQuery(safe.control_fence),
+                  safe.id,
+                  () =>
+                    revokeRuntimeActionApproval(
+                      f.context,
+                      openingApproval!.approvalId,
+                      db,
+                    ),
+                );
+                await expect
+                  .poll(async () => (await workspace())?.stopped_at, {
+                    timeout: 6000,
+                  })
+                  .toBeInstanceOf(Date);
+                expect(browser.isConnected()).toBe(false);
+                return;
+              }
+
+              const resident = await attach(safe.control_fence, 'agent');
+              await expect.poll(resident.frame).toBeDefined();
+              const currentFrame = {
+                ...frameTarget,
+                fence: safe.control_fence,
+              };
+              await expect
+                .poll(() =>
+                  db.begin((tx) =>
+                    proveFrames(tx, [
+                      currentFrame,
+                      frameTarget,
+                      { ...currentFrame, threadId: f.b.threadId },
+                      {
+                        ...currentFrame,
+                        employeeInstanceId: f.b.employeeInstanceId,
+                      },
+                      { ...currentFrame, organizationId: randomUUID() },
+                      { ...currentFrame, loginSessionId: randomUUID() },
+                      { ...currentFrame, personId: randomUUID() },
+                    ]),
+                  ),
+                )
+                .toEqual({ allowed: new Set([0]), pending: new Set() });
+              for (const withdraw of [
+                async (tx: Parameters<typeof proveFrames>[0]) => {
+                  const [revoked] = await tx`update allrice_approval_requests
+                    set runtime_revoked_at=clock_timestamp()
+                    where id=${openingApproval!.approvalId} and runtime_consumed_at is not null
+                    returning id`;
+                  expect(revoked?.id).toBe(openingApproval!.approvalId);
+                },
+                async (tx: Parameters<typeof proveFrames>[0]) => {
+                  await tx`update allrice_runtime_policy_controls
+                    set controls=jsonb_set(controls,'{enabled}','false')
+                    where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+                },
+                async (tx: Parameters<typeof proveFrames>[0]) => {
+                  await tx`update allrice_browser_control_grants set enabled=false,revoked_at=clock_timestamp()
+                    where id=${safe.grant_id}`;
+                },
+                async (tx: Parameters<typeof proveFrames>[0]) => {
+                  await tx`update allrice_browser_workspaces set expires_at=clock_timestamp()-interval '1 second'
+                    where id=${safe.id}`;
+                },
+                async (tx: Parameters<typeof proveFrames>[0]) => {
+                  await tx`update allrice_d_entry_account_hosts set generation=${randomUUID()}
+                    where vm_id=${f.initial.vmId}`;
+                },
+              ]) {
+                await expect(
+                  db.begin(async (tx) => {
+                    await withdraw(tx);
+                    expect(await proveFrames(tx, [currentFrame])).toEqual({
+                      allowed: new Set(),
+                      pending: new Set(),
+                    });
+                    await expect(
+                      readDEntrySidebarBrowser(
+                        pausedIdentity,
+                        f.context.sessionId!,
+                        currentFrame,
+                        tx,
+                      ),
+                    ).resolves.toBeNull();
+                    throw rollback;
+                  }),
+                ).rejects.toBe(rollback);
+              }
+              const releaseTakeover = deferred();
+              beforeInputClear = () => releaseTakeover.promise;
+              resident.control('takeover');
+              try {
+                await expect
+                  .poll(async () => (await workspace())?.state)
+                  .toBe('takeover_pending');
+                const pendingLease = await lease();
+                await expect
+                  .poll(lease, { timeout: 4000 })
+                  .toBeGreaterThan(pendingLease);
+              } finally {
+                releaseTakeover.resolve();
+                beforeInputClear = undefined;
+              }
+              await expect
+                .poll(async () => (await workspace())?.state)
+                .toBe('human');
+              const takeover = (await workspace())!;
+              const secondHuman = await attach(takeover.control_fence, 'human');
+              await expect.poll(secondHuman.frame).toBeDefined();
+              const beforeZoom = secondHuman.frame()!.readUInt32BE(4);
+              const zoom = await secondHuman.input({
+                type: 'zoom',
+                scale: 1.25,
+              });
+              expect(zoom?.viewport?.viewportRevision).toBe(beforeZoom + 1);
+              await expect
+                .poll(() => secondHuman.frame()?.readUInt32BE(4) ?? 0, {
+                  timeout: 4000,
+                })
+                .toBeGreaterThan(beforeZoom);
+              secondHuman.control('return');
+              await expect
+                .poll(async () => (await workspace())?.state)
+                .toBe('agent');
+              const returned = (await workspace())!;
+              expect(returned.control_fence).toBe(safe.control_fence + 2);
+
+              async function nextTurn(turn: number, text: string) {
+                const requestId = randomUUID();
+                const queued = await nativeQueue.enqueuePrompt(
+                  f.context,
+                  f.a,
+                  {
+                    requestId,
+                    input: {
+                      request: {
+                        sessionId: nativeSessionId,
+                        requestId,
+                        mode: 'queue',
+                        content: [{ type: 'text', text }],
+                      },
+                    },
+                  },
+                  signal,
+                );
+                const reserved = (await nativeQueue.reserve(f.initial))!;
+                expect(reserved.id).toBe(queued.id);
+                const armed = (await nativeQueue.arm(
+                  f.initial,
+                  reserved,
+                  'dispatch',
+                ))!;
+                const accepted = acceptance(armed);
+                await nativeQueue.accepted(f.initial, armed, accepted);
+                const executionId = randomUUID();
+                const attemptId = randomUUID();
+                const cursor = accepted.cursor;
+                const human = {
+                  kind: 'ordinary-human-message' as const,
+                  sequence: cursor,
+                  digest,
+                  occurrence: {
+                    requestId,
+                    messageId: accepted.messageId,
+                    sessionId: nativeSessionId,
+                    turn,
+                    scopeId: randomUUID(),
+                  },
+                };
+                const admission = await prepareVocationalAdmission(
+                  {
+                    context: f.context,
+                    session: f.a,
+                    memoryPrompt: { revoked: signal, register() {} },
+                    vocationalSource: {
+                      instanceId: f.initial.instanceId,
+                      leaseEpoch: f.initial.leaseEpoch,
+                      generation: f.initial.generation,
+                      taskId: queued.id,
+                      taskClaimId: armed.claimId,
+                      loginSessionId: f.context.sessionId!,
+                    },
+                    goal: undefined,
+                    messages: undefined,
+                    attempt: { delegated: false },
+                    execution: { runId: queued.id, executionId },
+                    async lockVocationalAdmission(active, tx) {
+                      await assertDEntryAccountHostWriter(tx, f.initial, true);
+                      active.throwIfAborted();
+                    },
+                    async assertAdmission(active) {
+                      active.throwIfAborted();
+                    },
+                  },
+                  {
+                    request: null,
+                    human,
+                    proofState: 'adopted',
+                    vocationalToolVersions: vocationalTools
+                      .filter(({ ref }) => tools.has(ref))
+                      .map(({ name, version }) => ({ name, version })),
+                  },
+                  signal,
+                );
+                if (!admission)
+                  throw Error('Missing follow-up vocational admission');
+                const declaration = admission.declarations[tool]!;
+                await withDEntryBusinessAuthority(
+                  { address: f.a, host: f.initial, source },
+                  signal,
+                  async (scope, tx) => {
+                    await tx`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state,execution_spec)
+                      values(${queued.id},${organizationId},${workspaceId},${personId},'running',${tx.json({ ...spec, nativeRequestId: requestId })})`;
+                    await recordDEntryBusinessRunOrigin(
+                      tx,
+                      scope,
+                      queued.id,
+                      source,
+                    );
+                    await tx`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+                      values (${executionId},${organizationId},${workspaceId},${queued.id},0,'step.started',
+                        ${tx.json({
+                          source: 'dsh-native-attempt',
+                          sessionId: nativeSessionId,
+                          attemptId,
+                          kind: 'assistant',
+                          turn,
+                          cursor,
+                          vmInstanceId: f.initial.instanceId,
+                          leaseEpoch: f.initial.leaseEpoch,
+                          contributingRequestIds: [requestId],
+                          profile: 'native-web',
+                          parentSessionId: null,
+                          nativeInstanceId: f.initial.instanceId,
+                        })}),
+                        (${randomUUID()},${organizationId},${workspaceId},${queued.id},1,'harness.native',
+                        ${tx.json({
+                          source: 'dsh-native-execution-evidence-v1',
+                          kind: 'request',
+                          b: queued.id,
+                          executionId,
+                          nativeAttemptId: attemptId,
+                          nativeCursor: cursor,
+                          turn,
+                          managedTools: admission.declarations,
+                        })})`;
+                  },
+                );
+                let callSequence = cursor + 2;
+                return {
+                  id: queued.id,
+                  async finish() {
+                    // Real terminal delivery retries while a heartbeat pins
+                    // the opening. Keep the same Run and inbox witness.
+                    await expect
+                      .poll(() => publishTerminal(queued.id, turn), {
+                        timeout: 5000,
+                      })
+                      .toBe(true);
+                    await expect
+                      .poll(
+                        () =>
+                          nativeQueue.terminal(
+                            f.initial,
+                            armed,
+                            'succeeded',
+                            accepted.receiptId,
+                            accepted,
+                            turn,
+                          ),
+                        { timeout: 5000 },
+                      )
+                      .toBe(true);
+                  },
+                  nativeCall(arguments_: unknown) {
+                    const receipt = {
+                      run: {
+                        runId: queued.id,
+                        organizationId,
+                        workspaceId,
+                        ownerId: personId,
+                      },
+                      request: {
+                        source: 'dsh-native-execution-evidence-v1' as const,
+                        kind: 'request' as const,
+                        b: queued.id,
+                        executionId,
+                        gatewayCallId: randomUUID(),
+                        nativeAttemptId: attemptId,
+                        nativeCursor: cursor,
+                        turn,
+                        adoptedModelConfiguration: null,
+                        contributingRequestIds: [requestId],
+                        human,
+                      },
+                    };
+                    const fact = {
+                      attemptId,
+                      human,
+                      assistantSequence: cursor + 2,
+                      callId: randomUUID(),
+                      name: nativeTool.name,
+                      sequence: ++callSequence,
+                      executionSessionRef: nativeSessionId,
+                      executionParentRef: null,
+                      dispatch: {
+                        kind: 'sealed-handler' as const,
+                        version: nativeTool.version,
+                      },
+                    };
+                    return async () => {
+                      const result = await executeVocationalCall({
+                        admission,
+                        receipt,
+                        fact,
+                        args: arguments_,
+                        workerId,
+                        storageRoot: isolated.storageRoot,
+                        signal,
+                      });
+                      expect(result.outcome).toBe('result');
+                      return JSON.parse(result.text);
+                    };
+                  },
+                  async call(arguments_: unknown, lookupOnly = false) {
+                    const callId = randomUUID();
+                    const witnessId = randomUUID();
+                    const witness = {
+                      ...observed,
+                      toolVersion: declaration.version,
+                      toolSchemaDigest: declaration.schemaDigest,
+                      executionId,
+                      attemptId,
+                      turn,
+                      cursor,
+                      callId,
+                      assistantSequence: cursor + 2,
+                      callSequence: ++callSequence,
+                      argumentsDigest: runtimePolicyDigest(arguments_),
+                    };
+                    await db`insert into allrice_run_events(id,organization_id,workspace_id,run_id,sequence,event_type,payload)
+                      select ${witnessId},${organizationId},${workspaceId},${queued.id},max(sequence)+1,'harness.native',
+                        ${db.json({ ...witness, source: claim.source, kind: 'witness' })}
+                      from allrice_run_events where run_id=${queued.id}`;
+                    const invocation = {
+                      ...authority,
+                      runId: queued.id,
+                      arguments: arguments_,
+                      claim: {
+                        ...claim,
+                        toolVersion: declaration.version,
+                        toolSchemaDigest: declaration.schemaDigest,
+                        executionId,
+                        attemptId,
+                        turn,
+                        cursor,
+                        callId,
+                        assistantSequence: witness.assistantSequence,
+                        callSequence: witness.callSequence,
+                        argumentsDigest: witness.argumentsDigest,
+                        witnessId,
+                        taskId: queued.id,
+                        taskClaimId: armed.claimId,
+                        callKey: runtimePolicyDigest([
+                          nativeSessionId,
+                          turn,
+                          callId,
+                        ]),
+                      },
+                    };
+                    if (lookupOnly)
+                      return () =>
+                        db.begin((transaction) =>
+                          dEntryBrowserRuns.readDEntryContinuingBrowserWorkspace(
+                            {
+                              ...invocation,
+                              workerId,
+                              transaction,
+                            },
+                          ),
+                        );
+                    return prepare(invocation);
+                  },
+                };
+              }
+
+              const ordinary = await nextTurn(2, '再说一句普通消息');
+              await ordinary.finish();
+              expect(browser.isConnected()).toBe(true);
+              const followUp = await nextTurn(3, '继续使用同一个浏览器');
+              await expect(
+                (await followUp.call({ command: 'profiles' }))(),
+              ).resolves.toMatchObject({
+                workspace: {
+                  workspaceId: safe.id,
+                  fence: returned.control_fence,
+                },
+              });
+              await expect(
+                (
+                  await followUp.call({
+                    command: 'open',
+                    url: 'https://example.com/',
+                  })
+                )(),
+              ).resolves.toMatchObject({
+                workspace: {
+                  workspaceId: safe.id,
+                  fence: returned.control_fence,
+                },
+              });
+              for (const local of [
+                { location: 'local' },
+                { requireLocalInputs: true },
+              ]) {
+                const lookup = await followUp.call(
+                  {
+                    command: 'open',
+                    url: 'https://example.com/',
+                    ...local,
+                  },
+                  true,
+                );
+                await expect(lookup()).resolves.toBeNull();
+              }
+              await expect(
+                followUp.call({
+                  ...observe(returned.control_fence),
+                  observationId: firstObservation.id,
+                  action: {
+                    type: 'click',
+                    elementId: firstObservation.elements[0]!.id,
+                  },
+                }),
+              ).rejects.toThrow('browser_authority_unavailable');
+              const createAction = dEntryBrowserRuns.createDEntryBrowserAction;
+              const startFailure = vi
+                .spyOn(dEntryBrowserRuns, 'createDEntryBrowserAction')
+                .mockImplementationOnce(async (...args) => {
+                  const action = await createAction(...args);
+                  vi.spyOn(
+                    action.ledger,
+                    'startOperation',
+                  ).mockRejectedValueOnce(Error('Action did not start'));
+                  return action;
+                });
+              try {
+                const start = await followUp.call(
+                  observe(returned.control_fence),
+                );
+                await expect(start()).rejects.toThrow('Action did not start');
+              } finally {
+                startFailure.mockRestore();
+              }
+              expect(
+                await db`select o.snapshot->>'status' status,i.receipt#>>'{signal,type}' signal,r.settled_amount::int as charge
+                from allrice_browser_operation_inputs i join allrice_runtime_operations o on o.id=i.operation_id
+                join allrice_runtime_reservations r on r.operation_id=o.id and r.metric='tool_calls'
+                where i.browser_workspace_id=${safe.id} and o.run_id=${followUp.id}`,
+              ).toEqual([
+                { status: 'canceled', signal: 'operation.stopped', charge: 0 },
+              ]);
+              expect(browser.isConnected()).toBe(true);
+              const fresh = (await (
+                await followUp.call(observe(returned.control_fence))
+              )()) as {
+                observation: BrowserObservation;
+              };
+              const elementId = fresh.observation.elements[0]!.id;
+              await expect(
+                (
+                  await followUp.call({
+                    ...observe(returned.control_fence),
+                    observationId: fresh.observation.id,
+                    action: { type: 'click', elementId },
+                  })
+                )(),
+              ).resolves.toMatchObject({
+                workspaceId: safe.id,
+                observation: {
+                  text: expect.stringContaining('Station totals read 1'),
+                },
+              });
+              await expect(
+                (
+                  await followUp.call({
+                    ...observe(returned.control_fence),
+                    action: {
+                      type: 'navigate',
+                      url: 'https://example.com/public',
+                    },
+                  })
+                )(),
+              ).resolves.toMatchObject({ workspaceId: safe.id });
+              expect(
+                await db`select w.id,w.run_id from allrice_browser_workspaces w where w.session_id=${threadId}`,
+              ).toEqual([{ id: safe.id, run_id: runId }]);
+              expect(
+                await db`select o.run_id from allrice_browser_operation_inputs i
+                join allrice_runtime_operations o on o.id=i.operation_id
+                where i.browser_workspace_id=${safe.id} and o.run_id=${followUp.id}`,
+              ).toHaveLength(4);
+
+              const close = followUp.nativeCall({
+                command: 'close',
+                workspaceId: safe.id,
+                fence: returned.control_fence,
+              });
+              const workspacePinned = deferred();
+              const releaseWorkspace = deferred();
+              const pin = db.begin(async (tx) => {
+                await tx`select id from allrice_browser_workspaces where id=${safe.id} for share`;
+                workspacePinned.resolve();
+                await releaseWorkspace.promise;
+              });
+              const closeRetryCount =
+                transactionRetryCounts()[
+                  'd-entry-browser-close:55P03:retrying'
+                ] ?? 0;
+              await workspacePinned.promise;
+              const closing = close();
+              void closing.catch(() => {});
+              try {
+                await expect
+                  .poll(
+                    () =>
+                      transactionRetryCounts()[
+                        'd-entry-browser-close:55P03:retrying'
+                      ] ?? 0,
+                  )
+                  .toBeGreaterThan(closeRetryCount);
+                expect(browser.isConnected()).toBe(true);
+              } finally {
+                releaseWorkspace.resolve();
+                await pin;
+              }
+              try {
+                await Promise.race([closingPhysical.promise, closing]);
+                expect(browser.isConnected()).toBe(true);
+                expect((await workspace())?.stopped_at).toBeNull();
+                await expect(
+                  hasUnfinishedDEntryHostToolOperations(f.initial, db),
+                ).resolves.toBe(true);
+              } finally {
+                releasePhysical.resolve();
+              }
+              await expect(closing).resolves.toMatchObject({
+                confirmedStopped: true,
+              });
+              expect(browser.isConnected()).toBe(false);
+              expect((await workspace())?.stopped_at).toBeInstanceOf(Date);
+              // Simulate a lost close receipt. The same native call returns
+              // the durable proof with the existing control request.
+              await expect(close()).resolves.toMatchObject({
+                confirmedStopped: true,
+              });
+              expect(
+                await db`select request_id from allrice_browser_control_requests
+                where workspace_id=${safe.id} and request->>'command'='close'`,
+              ).toHaveLength(1);
+              await revokeRuntimeActionApproval(
+                f.context,
+                openingApproval!.approvalId,
+                db,
+              );
+              const closedStatus = await direct(statusQuery);
+              expect(closedStatus.status).toBe(200);
+              expect(await closedStatus.json()).toMatchObject({
+                view: { mode: 'closed' },
+              });
+              await expect(
+                hasUnfinishedDEntryHostToolOperations(f.initial, db),
+              ).resolves.toBe(false);
+              await followUp.finish();
+              return;
+            }
             const { runId: secondRunId, start: startQueued } =
               await prepareOtherEmployee();
             const secondIdentity = {
@@ -4312,29 +5315,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               select id,control_fence from allrice_browser_workspaces where run_id=${secondRunId}`;
             if (!secondWorkspace)
               throw Error('Missing queued browser workspace');
-            const allowWitness = deferred();
-            let witnessedEgress = false;
-            const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
-            const observation = vi
-              .spyOn(dEntryAuthority, 'subscribeDEntryScopedChanges')
-              .mockImplementation(async (...args) => {
-                const subscribed = await subscribe(...args);
-                const watch = args[10];
-                if (watch?.browserId !== secondWorkspace.id || watch.checkVm)
-                  return subscribed;
-                let upgraded = false;
-                return {
-                  ...subscribed,
-                  async throughCommit(active) {
-                    if (upgraded) {
-                      witnessedEgress = true;
-                      await allowWitness.promise;
-                    }
-                    await subscribed.throughCommit(active);
-                    upgraded = true;
-                  },
-                };
-              });
             const query = new URLSearchParams({
               organizationId,
               workspaceId,
@@ -4343,57 +5323,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               id: secondWorkspace.id,
               fence: String(secondWorkspace.control_fence),
             });
-            const offered = vi.spyOn(WebSocket.prototype, 'send');
-            const wire = connect(query);
-            try {
-              const messages: number[] = [];
-              wire.on('message', (data) => {
-                messages.push(Buffer.isBuffer(data) ? data.length : 1);
-              });
-              await once(wire, 'open');
-              wire.send(JSON.stringify({ kind: 'ready' }));
-              await expect
-                .poll(() => witnessedEgress, { timeout: 8000 })
-                .toBe(true);
-              await expect
-                .poll(
-                  () => {
-                    const packets = offered.mock.calls.map(([data]) => data);
-                    return {
-                      state: packets.some(
-                        (data) =>
-                          typeof data === 'string' &&
-                          data.includes(secondWorkspace.id) &&
-                          data.includes('"kind":"state"'),
-                      ),
-                      jpeg: packets.some(
-                        (data) =>
-                          Buffer.isBuffer(data) &&
-                          data.length > 6 &&
-                          data.readUInt32BE(0) ===
-                            secondWorkspace.control_fence &&
-                          data[4] === 0xff &&
-                          data[5] === 0xd8,
-                      ),
-                    };
-                  },
-                  { timeout: 8000 },
-                )
-                .toEqual({ state: true, jpeg: true });
-              expect(messages).toEqual([]);
-              expect((await direct(query)).status).toBe(200);
-              const disconnected = once(wire, 'close');
+            await verifyFrameWithdrawal(query, secondWorkspace.id, async () => {
               await db`update allrice_execution_targets set state='offline' where id=${targetId}`;
-              expect((await direct(query)).status).toBe(404);
-              allowWitness.resolve();
-              await disconnected;
-              expect(messages).toEqual([]);
-            } finally {
-              allowWitness.resolve();
-              observation.mockRestore();
-              offered.mockRestore();
-              wire.terminate();
-            }
+            });
             await expect.poll(() => queuedBrowser?.isConnected()).toBe(false);
             expect(
               await readDEntrySidebarBrowserStatus(

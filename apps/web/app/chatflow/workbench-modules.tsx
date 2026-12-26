@@ -35,6 +35,7 @@ export function WorkbenchIcon({
 }: {
   kind:
     | WorkbenchModule
+    | 'browser'
     | 'experience'
     | 'panel'
     | 'fullscreen'
@@ -84,6 +85,12 @@ export function WorkbenchIcon({
         <>
           <path d="M3 4h6a3 3 0 0 1 3 3v14a3 3 0 0 0-3-3H3V4Z" />
           <path d="M12 7a3 3 0 0 1 3-3h6v14h-6a3 3 0 0 0-3 3" />
+        </>
+      ) : kind === 'browser' ? (
+        <>
+          <circle cx="12" cy="12" r="9" />
+          <ellipse cx="12" cy="12" rx="4" ry="9" />
+          <path d="M3 12h18" />
         </>
       ) : kind === 'star' ? (
         <path
@@ -268,7 +275,7 @@ export function WorkbenchGuideAction({
   onClick,
 }: {
   icon: ReactNode;
-  kind?: WorkbenchModule;
+  kind?: WorkbenchModule | 'browser';
   title: string;
   description: string;
   onClick: () => void;

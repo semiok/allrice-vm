@@ -211,6 +211,33 @@ export function inspectLoginPage(
   }
 
   if (!gesture) {
+    function loginChoice(scope: Element) {
+      const heading = [
+        scope.getAttribute('aria-label') ?? '',
+        ...Array.from(
+          scope.querySelectorAll(
+            'h1,h2,h3,h4,[role="heading"],[class*="title" i]',
+          ),
+        )
+          .filter(visible)
+          .map(label),
+      ].some((caption) =>
+        /* r1-exempt(external-text): 识别同一个第三方登录选择弹窗中的可见英文标题 */
+        /^(?:log[ -]?in|sign[ -]?in|登[录錄入])$/i.test(caption),
+      );
+      return (
+        heading &&
+        Array.from(scope.querySelectorAll(actionSelector)).some(
+          (button) =>
+            !button.matches(':disabled,[aria-disabled="true"]') &&
+            visible(button) &&
+            /* r1-exempt(external-text): 识别第三方弹窗的登录方式，只用于检测登录墙 */
+            /^(?:use phone or qr code|continue with (?:google|apple)|手机号或扫码登录)$/i.test(
+              label(button),
+            ),
+        )
+      );
+    }
     return {
       required:
         privateFields.length > 0 ||
@@ -218,7 +245,10 @@ export function inspectLoginPage(
           document.querySelectorAll('img[alt],[role="img"][aria-label]'),
         ).some(explicitQr) ||
         [...document.querySelectorAll(scopeSelector), ...localScopes].some(
-          (scope) => visible(scope) && loginRegion(scope),
+          (scope) =>
+            visible(scope) &&
+            (loginRegion(scope) ||
+              (scope.matches(scopeSelector) && loginChoice(scope))),
         ),
     };
   }

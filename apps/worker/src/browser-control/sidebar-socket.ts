@@ -5,6 +5,7 @@ import {
   parseSidebarBrowserTarget,
   sidebarBrowserEnabled,
   sidebarBrowserFrameBytes,
+  sidebarBrowserFrameHeaderBytes,
   sidebarBrowserHeartbeatMs,
   sidebarBrowserViewerReplaced,
   sidebarBrowserMessage,
@@ -33,9 +34,9 @@ export function sidebarFrameSender(
     send(packet: Buffer, options: { binary: true; compress: false }): void;
   },
   fence: number,
-  current: () => boolean,
+  current: (viewportRevision: number) => boolean,
 ) {
-  let pending: Buffer | undefined;
+  let pending: { data: Buffer; viewportRevision: number } | undefined;
   let timer: NodeJS.Timeout | undefined;
   let next = 0;
   let credit = sidebarBrowserFrameBytes;
@@ -43,11 +44,15 @@ export function sidebarFrameSender(
   let stopped = false;
   const flush = () => {
     timer = undefined;
-    if (stopped || !current() || peer.readyState !== WebSocket.OPEN) {
+    if (!pending) return;
+    if (
+      stopped ||
+      !current(pending.viewportRevision) ||
+      peer.readyState !== WebSocket.OPEN
+    ) {
       pending = undefined;
       return;
     }
-    if (!pending) return;
     const now = performance.now();
     credit = Math.min(
       sidebarBrowserFrameBytes,
@@ -58,32 +63,36 @@ export function sidebarFrameSender(
       timer = setTimeout(flush, Math.ceil(intervalMs)).unref();
       return;
     }
-    if (credit < pending.length) {
+    const { data, viewportRevision } = pending;
+    if (credit < data.length) {
       timer = setTimeout(
         flush,
-        Math.ceil((pending.length - credit) / bytesPerMillisecond),
+        Math.ceil((data.length - credit) / bytesPerMillisecond),
       ).unref();
       return;
     }
-    const packet = Buffer.allocUnsafe(4 + pending.length);
-    credit -= pending.length;
+    const packet = Buffer.allocUnsafe(
+      sidebarBrowserFrameHeaderBytes + data.length,
+    );
+    credit -= data.length;
     next = now + intervalMs;
     packet.writeUInt32BE(fence);
-    pending.copy(packet, 4);
+    packet.writeUInt32BE(viewportRevision, 4);
+    data.copy(packet, sidebarBrowserFrameHeaderBytes);
     pending = undefined;
     peer.send(packet, { binary: true, compress: false });
   };
   return {
-    offer(frame: BrowserScreencastFrame) {
+    offer(frame: BrowserScreencastFrame, viewportRevision: number) {
       if (
         stopped ||
-        !current() ||
+        !current(viewportRevision) ||
         frame.data.length > sidebarBrowserFrameBytes ||
         frame.data[0] !== 0xff ||
         frame.data[1] !== 0xd8
       )
         return;
-      pending = frame.data;
+      pending = { data: frame.data, viewportRevision };
       if (!timer)
         timer = setTimeout(
           flush,
@@ -238,7 +247,11 @@ export function createSidebarBrowserWorkerSocket() {
         const frames = sidebarFrameSender(
           ws,
           target.fence,
-          () => loginCurrent() && !suspended && owner.canView(target.fence),
+          (revision) =>
+            loginCurrent() &&
+            !suspended &&
+            owner.canView(target.fence) &&
+            owner.viewportRevision === revision,
         );
         stopFrames = frames.close;
         const send = (value: unknown) => {
@@ -252,6 +265,7 @@ export function createSidebarBrowserWorkerSocket() {
         let ready = false;
         let connection: SidebarViewerConnection | undefined;
         let busy = false;
+        let resizing = false;
         let seq = 0;
         let address: string | null = null;
         ws.on('error', close);
@@ -269,24 +283,34 @@ export function createSidebarBrowserWorkerSocket() {
           });
         }, sidebarBrowserHeartbeatMs).unref();
         ws.on('message', (data, binary) => {
-          if (binary || busy || !loginCurrent()) {
-            close();
-            return;
+          if (binary || !loginCurrent()) return close();
+          let message: ReturnType<typeof sidebarBrowserMessage.parse>;
+          try {
+            message = sidebarBrowserMessage.parse(JSON.parse(data.toString()));
+          } catch {
+            return close();
+          }
+          if (busy) {
+            // Window drags can repeat while the previous viewport is applying.
+            // Keep one in flight per peer and reject obsolete input explicitly.
+            if (message.kind === 'viewport')
+              return send({ kind: 'viewport', seq: message.seq, failed: true });
+            if (resizing && message.kind === 'input')
+              return send({ kind: 'ack', seq: message.seq, failed: true });
+            return close();
           }
           busy = true;
+          resizing = message.kind === 'viewport';
           const handling = (async () => {
-            const message = sidebarBrowserMessage.parse(
-              JSON.parse(data.toString()),
-            );
             signal.throwIfAborted();
             if (message.kind === 'ready' && !ready) {
               ready = true;
               const viewer = await owner.attach(
                 target.fence,
                 {
-                  frame: (frame) => {
+                  frame: (frame, revision) => {
                     if (suspended) return;
-                    frames.offer(frame);
+                    frames.offer(frame, revision);
                     if (!connection) return;
                     const view = owner.view();
                     if (view.address !== address) {
@@ -294,29 +318,48 @@ export function createSidebarBrowserWorkerSocket() {
                       send({ kind: 'state', view });
                     }
                   },
-                  point: (point) => send({ kind: 'point', ...point }),
+                  point: (point, viewportRevision) =>
+                    send({ kind: 'point', ...point, viewportRevision }),
                   stop: (replaced) => release(Boolean(replaced)),
                 },
                 signal,
               );
-              if (signal.aborted) {
+              detach = viewer.detach;
+              const viewport = await owner.viewport();
+              if (signal.aborted || !owner.canView(target.fence)) {
                 await viewer.detach();
                 return;
               }
               connection = viewer;
-              detach = viewer.detach;
               const view = owner.view();
               address = view.address;
-              send({ kind: 'state', view });
+              send({ kind: 'state', view, viewport });
             } else if (!connection || !ready || !owner.canView(target.fence)) {
               close();
             } else if (message.kind === 'input' && message.seq > seq) {
               seq = message.seq;
               try {
-                await connection.input(message.input);
-                send({ kind: 'ack', seq });
+                const viewport = await connection.input(
+                  message.input,
+                  message.viewportRevision,
+                );
+                send({ kind: 'ack', seq, ...(viewport && { viewport }) });
               } catch {
                 send({ kind: 'ack', seq, failed: true });
+              }
+            } else if (message.kind === 'viewport') {
+              if (message.seq <= seq)
+                return send({
+                  kind: 'viewport',
+                  seq: message.seq,
+                  failed: true,
+                });
+              seq = message.seq;
+              try {
+                const viewport = await connection.resize(message.size);
+                send({ kind: 'viewport', seq, viewport });
+              } catch {
+                send({ kind: 'viewport', seq, failed: true });
               }
             } else if (
               message.kind === 'control' &&
@@ -338,6 +381,7 @@ export function createSidebarBrowserWorkerSocket() {
           })()
             .catch(close)
             .finally(() => {
+              resizing = false;
               busy = false;
             });
           void track(handling);

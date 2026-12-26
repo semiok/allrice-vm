@@ -2329,7 +2329,7 @@ integration(
     }, 20_000);
 
     it(
-      'opens the board from the right guide and the exact formal delivery, and clears on another panel withdrawal',
+      'opens the board from the exact formal delivery with the right guide entry hidden',
       { timeout: 25_000 },
       async () => {
         const page = await browser.newPage({
@@ -2357,7 +2357,11 @@ integration(
           const guide = page.getByRole('button', {
             name: /科研评审板.*查看、标注和对比科研图谱/,
           });
-          await guide.waitFor();
+          await page
+            .getByRole('button', { name: /^交付成果/ })
+            .first()
+            .waitFor();
+          expect(await guide.count()).toBe(0);
           for (const width of [1280, 390])
             for (const theme of ['light', 'dark'] as const)
               await assertNoOverflowAndCapture(page, {
@@ -2366,9 +2370,6 @@ integration(
                 theme,
                 fileName: `prc2-guide-${width}-${theme}.png`,
               });
-          await guide.click();
-          await page.getByRole('button', { name: /独立第二版 · v2/ }).waitFor();
-
           await page.getByRole('button', { name: '切换交付卡片' }).click();
           const details = page.getByRole('button', { name: /^查看详情 / });
           const appearance = (button: Element) => {

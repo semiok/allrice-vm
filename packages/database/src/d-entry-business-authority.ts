@@ -48,6 +48,10 @@ import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { mcpDispatchCutoff } from './mcp-services/dispatch-cutoff.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
+import {
+  dEntryBrowserContinuations,
+  pinDEntryBrowserSettlement,
+} from './d-entry-browser-continuation.ts';
 import { dEntryGoalRoundFromModelReceipt } from './d-entry-goal-evidence.ts';
 import { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -241,6 +245,7 @@ async function readRunOrigin(
   requirement:
     | 'running'
     | 'succeeded-or-running'
+    | 'continued-browser'
     | 'recorded'
     | 'parent'
     | 'completed-human',
@@ -257,6 +262,7 @@ async function readRunOrigin(
         or (${requirement === 'completed-human'} and r.state in ('succeeded','failed')
           and r.visibility='private' and r.execution_spec->>'generation'='4.0')
         or (${requirement === 'running'} and r.state='running')
+        or (${requirement === 'continued-browser'} and r.state='succeeded')
         or (${requirement === 'succeeded-or-running'} and r.state in ('running', 'succeeded'))
       )
       ${
@@ -364,15 +370,34 @@ export function unsettledDEntryToolOperations(
     workspaceId: string | Fragment;
     runId: string | Fragment;
   },
-  continuingServiceIds: string[] = [],
+  {
+    continuingServiceIds = [],
+    continuingBrowsers,
+    pinnedBrowserIds,
+  }: {
+    continuingServiceIds?: string[];
+    continuingBrowsers?: 'current-run' | 'scoped-runs';
+    pinnedBrowserIds?: string[];
+  } = {},
 ) {
-  return tx`(exists (
+  const continuing =
+    continuingBrowsers === 'current-run'
+      ? tx`with continuing_browser as materialized (${dEntryBrowserContinuations(tx, { ...scope, browserIds: pinnedBrowserIds ?? [] }, 'success')}) select`
+      : tx``;
+  return tx`(${continuing} exists (
     select 1 from allrice_runtime_operations op
     where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
       and op.run_id=${scope.runId}
       and not (op.id=any(${continuingServiceIds}::uuid[]))
       and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
-      and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+      and ((op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+        ${
+          continuingBrowsers
+            ? tx`and not exists (
+          select 1 from continuing_browser live where live.operation_id=op.id
+        )`
+            : tx``
+        })
         or exists (select 1 from allrice_cloud_execution_attempts cloud
           where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null))
   ) or exists (
@@ -381,9 +406,23 @@ export function unsettledDEntryToolOperations(
       and claim.run_id=${scope.runId} and claim.event_type='harness.native'
       and claim.payload->>'source'='dsh-native-tool-operation-v1' and claim.payload->>'kind'='claim'
       and (exists (select 1 from allrice_browser_workspaces workspace
-        where workspace.a5_call_id=claim.id and workspace.stopped_at is null)
+        where workspace.a5_call_id=claim.id and workspace.stopped_at is null
+        ${
+          continuingBrowsers
+            ? tx`and not exists (
+          select 1 from continuing_browser live where live.id=workspace.id
+        )`
+            : tx``
+        })
       or exists (select 1 from allrice_managed_browser_tasks browser
-        where browser.a5_call_id=claim.id and browser.status in ('queued','running'))
+        where browser.a5_call_id=claim.id and browser.status in ('queued','running')
+        ${
+          continuingBrowsers
+            ? tx`and not exists (
+          select 1 from continuing_browser live where live.task_id=browser.id
+        )`
+            : tx``
+        })
       or exists (select 1 from allrice_task_resource_waits resource
         where resource.a5_call_id=claim.id and resource.state in ('waiting','executing','unknown'))
       or exists (select 1 from allrice_static_browser_verifications verifier
@@ -430,7 +469,7 @@ export async function hasUnsettledDEntryRootEffects(
     workspaceId: string;
     threadId: string;
   },
-  allowContinuingPreviews = false,
+  purpose: 'success' | 'strict' = 'strict',
 ) {
   const scopedRuns = tx`from allrice_d_entry_business_run_origins o
     join allrice_runs r on r.id=o.run_id
@@ -443,7 +482,7 @@ export async function hasUnsettledDEntryRootEffects(
   // still-authorized preview has a separate service lease. VM teardown and
   // unknown execution recovery still require physical cleanup.
   const continuing: string[] = [];
-  if (allowContinuingPreviews) {
+  if (purpose === 'success') {
     const runs = await tx<{ id: string }[]>`select r.id ${scopedRuns}
       and r.state='succeeded' and exists (
         select 1 from allrice_project_services s
@@ -453,6 +492,29 @@ export async function hasUnsettledDEntryRootEffects(
     for (const { id } of runs)
       continuing.push(...(await continuingProjectServiceIds(tx, id)));
   }
+  // A4 evaluates the entire root history with one browser eligibility set.
+  const browserSettlement = purpose === 'success';
+  const pinnedBrowsers = browserSettlement
+    ? await pinDEntryBrowserSettlement(tx, {
+        ...root,
+        runIds: tx`select r.id ${scopedRuns} and r.state='succeeded'`,
+      })
+    : [];
+  const continuingBrowsers = browserSettlement
+    ? tx`, scoped_runs as materialized (
+        select r.id,r.state,r.organization_id,r.owner_id ${scopedRuns}
+      ), continuing_browser as materialized (
+        ${dEntryBrowserContinuations(
+          tx,
+          {
+            ...root,
+            browserIds: pinnedBrowsers,
+            runIds: tx`select id from scoped_runs where state='succeeded'`,
+          },
+          'success',
+        )}
+      )`
+    : tx``;
   // Bound receipt reads by the application's recent dispatch range before
   // joining the root, so completed tasks do not drive a historical scan.
   const [pending] = await tx`
@@ -461,10 +523,17 @@ export async function hasUnsettledDEntryRootEffects(
       where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
         and person_id=${root.personId} and app_key=any(${McpServiceAppKeySchema.options}::text[])
         and outcome='dispatching' and created_at > ${mcpDispatchCutoff(tx)}
-    )
-    select r.id ${scopedRuns}
+    ) ${continuingBrowsers}
+    select r.id ${browserSettlement ? tx`from scoped_runs r where true` : scopedRuns}
       and (r.state in ('queued','running','waiting_approval','needs_attention')
-        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
+        or ${unsettledDEntryToolOperations(
+          tx,
+          { ...root, runId: tx`r.id` },
+          {
+            continuingServiceIds: continuing,
+            continuingBrowsers: browserSettlement ? 'scoped-runs' : undefined,
+          },
+        )}
         or exists (
         select 1 from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
@@ -1304,7 +1373,7 @@ export async function assertDEntryBusinessRunOrigin(
   scope: DEntryBusinessScope,
   runId: string,
   source: DEntryBusinessSource,
-  allowCompletedProjectService: boolean | 'succeeded' = false,
+  completedAuthority: boolean | 'succeeded' | 'continued-browser' = false,
   liveAttempt?: DEntryLiveModelAttempt &
     Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
@@ -1312,11 +1381,13 @@ export async function assertDEntryBusinessRunOrigin(
     tx,
     runId,
     scope.origin.session,
-    allowCompletedProjectService === true
+    completedAuthority === true
       ? 'recorded'
-      : allowCompletedProjectService === 'succeeded'
+      : completedAuthority === 'succeeded'
         ? 'succeeded-or-running'
-        : 'running',
+        : completedAuthority === 'continued-browser'
+          ? 'continued-browser'
+          : 'running',
     liveAttempt,
   );
   if (

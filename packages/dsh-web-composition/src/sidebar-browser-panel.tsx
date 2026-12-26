@@ -1,4 +1,10 @@
-import { useEffect, useRef, useState, useSyncExternalStore } from 'react';
+import {
+  useEffect,
+  useId,
+  useRef,
+  useState,
+  useSyncExternalStore,
+} from 'react';
 import {
   Button,
   Checkbox,
@@ -18,6 +24,7 @@ import {
   DialogBody,
   DialogClose,
   DialogContent,
+  DialogDescription,
   DialogFooter,
   DialogHeader,
   DialogTitle,
@@ -25,19 +32,20 @@ import {
   PopoverContent,
   PopoverTrigger,
 } from '@allrice/ui/workbench';
-import {
-  BrowserUrlSchema,
-  type SidebarBrowserControl,
-  type SidebarBrowserInput,
-  type SidebarBrowserView,
+import type {
+  SidebarBrowserControl,
+  SidebarBrowserInput,
+  SidebarBrowserView,
 } from '@allrice/contracts';
 import {
   connectSidebarBrowser,
   type sidebarBrowserStatus,
   sidebarBrowserUrl,
+  sidebarBrowserPoint,
   type SidebarSelection,
 } from './sidebar-browser-connection';
 import css from './sidebar-browser-panel.module.css';
+import { sidebarBrowserAddress } from './sidebar-browser-address';
 
 export type SidebarBrowserStatus = ReturnType<typeof sidebarBrowserStatus>;
 type Logins = Array<{ origin: string; lastUsedAt: string }>;
@@ -102,18 +110,32 @@ export function SidebarBrowserCard({
         >
           {detailOpen && (
             <div className={css.threadDetail}>
-              {mode === 'login'
-                ? '需要登录后继续 · 接管后可直接扫码或输入'
-                : mode === 'human'
-                  ? '隐私保护中 · 画面与输入不进入 AI'
-                  : waitingForCapacity
-                    ? '当前浏览结束后自动为你接力'
-                    : '可在右栏查看页面与当前进度'}
+              {mode === 'login' ? (
+                '需要登录后继续 · 接管后可直接扫码或输入'
+              ) : mode === 'human' ? (
+                '隐私保护中 · 画面与输入不进入 AI'
+              ) : waitingForCapacity ? (
+                '当前浏览结束后自动为你接力'
+              ) : (
+                <>
+                  <span className={css.desktopLabel}>
+                    可在右栏查看页面与当前进度
+                  </span>
+                  <span className={css.mobileLabel}>
+                    可在浏览器查看页面与当前进度
+                  </span>
+                </>
+              )}
             </div>
           )}
         </DisclosureRow>
         <Button variant="ghost" size="sm" onClick={open}>
-          {loginKey ? '前往右栏登录' : '查看右栏'}
+          <span className={css.desktopLabel}>
+            {loginKey ? '前往右栏登录' : '查看右栏'}
+          </span>
+          <span className={css.mobileLabel}>
+            {loginKey ? '前往浏览器登录' : '查看浏览器'}
+          </span>
         </Button>
       </div>
     </div>
@@ -129,7 +151,13 @@ export function SidebarBrowserPanel({
   selection: SidebarSelection;
   source: SidebarBrowserStatus;
   authority: AbortSignal;
-  requestOpen(url: string): boolean;
+  requestOpen(
+    url: string,
+    dismissUnknownRequestId?: string,
+  ): Promise<
+    | { kind: 'success' | 'error'; text?: string }
+    | { kind: 'pending' | 'unconfirmed-failure'; requestId: string }
+  >;
 }) {
   const { view, availability } = useSyncExternalStore(
     source.subscribe,
@@ -139,6 +167,8 @@ export function SidebarBrowserPanel({
   const [controlPending, setControlPending] = useState(false);
   const [ready, setReady] = useState(false);
   const [painted, setPainted] = useState(false);
+  const [inputAvailable, setInputAvailable] = useState(false);
+  const [zoomAvailable, setZoomAvailable] = useState(false);
   const [address, setAddress] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [handoff, setHandoff] = useState<'sent' | 'reconnecting' | null>(null);
@@ -147,6 +177,14 @@ export function SidebarBrowserPanel({
   const [zoom, setZoom] = useState(1);
   const [opening, setOpening] = useState(false);
   const [destination, setDestination] = useState('');
+  const [openError, setOpenError] = useState('');
+  const [unknownOpen, setUnknownOpen] = useState<{
+    requestId: string;
+    url: string;
+  }>();
+  const [submittingOpen, setSubmittingOpen] = useState(false);
+  const openInFlight = useRef(false);
+  const openForm = useId();
   const [loginDialog, setLoginDialog] = useState(false);
   const [logins, setLogins] = useState<Logins | null>(null);
   const [clearTarget, setClearTarget] = useState<string | null | undefined>(
@@ -154,6 +192,7 @@ export function SidebarBrowserPanel({
   );
   const [clearing, setClearing] = useState(false);
   const [loginError, setLoginError] = useState('');
+  const stage = useRef<HTMLDivElement>(null);
   const canvas = useRef<HTMLCanvasElement>(null);
   const takeoverButton = useRef<HTMLButtonElement>(null);
   const focus = useRef<HTMLInputElement>(null);
@@ -169,6 +208,7 @@ export function SidebarBrowserPanel({
   const id = view?.id;
   const fence = view?.fence;
   const human = mode === 'human';
+  const canOperate = human && inputAvailable && !controlPending;
   const replaced = Boolean(id && replacedId === id);
   const pending = availability === 'pending';
   const loginOrigin = loginSiteOrigin(address);
@@ -201,6 +241,8 @@ export function SidebarBrowserPanel({
       if (focus.current) focus.current.value = '';
       setPainted(false);
       setReady(false);
+      setInputAvailable(false);
+      setZoomAvailable(false);
       setControlPending(false);
       source.setViewerConnected(false);
       setAddress(null);
@@ -227,12 +269,33 @@ export function SidebarBrowserPanel({
                 pending === 'reconnecting' ? null : pending,
               );
           },
-          painted: () => setPainted(true),
+          viewport: (current) => setZoom(current.zoom),
+          inputAvailable: setInputAvailable,
+          zoomAvailable: setZoomAvailable,
+          painted: (current) => {
+            setPainted(current);
+            if (!current) {
+              pointer.current
+                ?.getAnimations()
+                .forEach((animation) => animation.cancel());
+              composition.current = false;
+              committed.current = null;
+              if (focus.current) focus.current.value = '';
+            }
+          },
           point: (x, y) => {
             const marker = pointer.current;
-            if (!marker || !Number.isFinite(x) || !Number.isFinite(y)) return;
-            marker.style.left = `${100 * x}%`;
-            marker.style.top = `${100 * y}%`;
+            const frame = connection?.paintedRect();
+            const area = stage.current?.getBoundingClientRect();
+            if (
+              !marker ||
+              !frame ||
+              !area ||
+              !(x >= 0 && x <= 1 && y >= 0 && y <= 1)
+            )
+              return;
+            marker.style.left = `${frame.left - area.left - (stage.current?.clientLeft ?? 0) + x * frame.width}px`;
+            marker.style.top = `${frame.top - area.top - (stage.current?.clientTop ?? 0) + y * frame.height}px`;
             marker.getAnimations().forEach((animation) => animation.cancel());
             marker.animate(
               [
@@ -283,16 +346,50 @@ export function SidebarBrowserPanel({
   }, [handoff, mode, ready]);
 
   useEffect(() => {
+    const surface = stage.current;
+    if (!surface || !ready || replaced) return;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    let targetWidth = 0;
+    let targetHeight = 0;
+    const observer = new ResizeObserver(([entry]) => {
+      if (!entry || document.hidden) return;
+      const width = Math.round(entry.contentRect.width);
+      const height = Math.round(entry.contentRect.height);
+      if (width === targetWidth && height === targetHeight) return;
+      clearTimeout(timer);
+      targetWidth = width;
+      targetHeight = height;
+      if (width < 1 || height < 1) return;
+      timer = setTimeout(() => {
+        if (document.hidden || !surface.getClientRects().length) {
+          targetWidth = targetHeight = 0;
+          return;
+        }
+        transport.current?.resize({ width, height });
+      }, 100);
+    });
+    observer.observe(surface);
+    return () => {
+      clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [id, fence, ready, replaced]);
+
+  useEffect(() => {
     const surface = canvas.current;
     if (!surface || !human || controlPending) return;
     const wheel = (event: WheelEvent) => {
       event.preventDefault();
-      const rect = surface.getBoundingClientRect();
-      if (!rect.width || !rect.height) return;
-      transport.current?.input({
+      const connection = transport.current;
+      const point = sidebarBrowserPoint(
+        connection?.paintedRect() ?? null,
+        event.clientX,
+        event.clientY,
+      );
+      if (!point) return;
+      connection?.input({
         type: 'wheel',
-        x: clamp((event.clientX - rect.left) / rect.width),
-        y: clamp((event.clientY - rect.top) / rect.height),
+        ...point,
         dx: Math.min(2000, Math.max(-2000, event.deltaX)),
         dy: Math.min(2000, Math.max(-2000, event.deltaY)),
       });
@@ -364,7 +461,44 @@ export function SidebarBrowserPanel({
     }
   }
   function sendInput(event: SidebarBrowserInput) {
-    if (human && ready && !controlPending) transport.current?.input(event);
+    if (!canOperate) return false;
+    return transport.current?.input(event) ?? false;
+  }
+  async function submitOpen(url: string, dismissUnknownRequestId?: string) {
+    if (openInFlight.current || authority.aborted) return;
+    openInFlight.current = true;
+    setSubmittingOpen(true);
+    setOpenError('');
+    try {
+      const result = await requestOpen(url, dismissUnknownRequestId);
+      if (authority.aborted) return;
+      if (result.kind === 'unconfirmed-failure') {
+        setUnknownOpen({ requestId: result.requestId, url });
+        setOpenError(
+          '原请求已结束，暂时无法确认是否受理。可结束核对后手动重新提交。',
+        );
+        return;
+      }
+      setUnknownOpen(undefined);
+      if (result.kind === 'pending') {
+        setOpenError('正在核对原打开请求。可在当前会话的任务队列查看状态。');
+        return;
+      }
+      if (result.kind === 'error') {
+        setOpenError(result.text || '未能提交打开请求，请重试。');
+        return;
+      }
+      setOpening(false);
+      setDestination('');
+      setNotice('打开请求已提交给当前员工。');
+      source.refresh();
+    } catch {
+      if (!authority.aborted)
+        setOpenError('暂未确认打开请求，请查看会话中的发送状态。');
+    } finally {
+      openInFlight.current = false;
+      if (!authority.aborted) setSubmittingOpen(false);
+    }
   }
   const shownAddress =
     address && address !== 'about:blank' ? address : view?.address;
@@ -395,7 +529,7 @@ export function SidebarBrowserPanel({
           size="sm"
           variant="ghost"
           aria-label="刷新网页"
-          disabled={!human || !ready || controlPending}
+          disabled={!canOperate}
           onClick={() => sendInput({ type: 'refresh' })}
         >
           <IconRefreshOutlineRegular size={16} />
@@ -448,24 +582,25 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="缩小"
-                  disabled={!ready || controlPending || zoom <= 0.75}
-                  onClick={() => {
-                    setZoom(zoom - 0.25);
-                    sendInput({ type: 'zoom', scale: zoom - 0.25 });
-                  }}
+                  disabled={!canOperate || !zoomAvailable || zoom <= 1}
+                  onClick={() =>
+                    sendInput({ type: 'zoom', scale: Math.max(1, zoom - 0.25) })
+                  }
                 >
                   −
                 </Button>
-                <span>{zoom * 100}%</span>
+                <span>{Math.round(zoom * 100)}%</span>
                 <Button
                   size="sm"
                   variant="ghost"
                   aria-label="放大"
-                  disabled={!ready || controlPending || zoom >= 1.5}
-                  onClick={() => {
-                    setZoom(zoom + 0.25);
-                    sendInput({ type: 'zoom', scale: zoom + 0.25 });
-                  }}
+                  disabled={!canOperate || !zoomAvailable || zoom >= 1.5}
+                  onClick={() =>
+                    sendInput({
+                      type: 'zoom',
+                      scale: Math.min(1.5, zoom + 0.25),
+                    })
+                  }
                 >
                   +
                 </Button>
@@ -528,20 +663,21 @@ export function SidebarBrowserPanel({
         </div>
       )}
       {canView && !replaced && (
-        <div className={css.stage} data-human={human || undefined}>
+        <div ref={stage} className={css.stage} data-human={human || undefined}>
           <canvas
             ref={canvas}
             className={css.canvas}
             aria-label="实时网页画面"
             onPointerMove={(event) => {
-              if (!human || performance.now() - lastMove.current < 50) return;
+              if (!canOperate || performance.now() - lastMove.current < 50)
+                return;
               lastMove.current = performance.now();
-              const rect = event.currentTarget.getBoundingClientRect();
-              sendInput({
-                type: 'move',
-                x: clamp((event.clientX - rect.left) / rect.width),
-                y: clamp((event.clientY - rect.top) / rect.height),
-              });
+              const point = sidebarBrowserPoint(
+                transport.current?.paintedRect() ?? null,
+                event.clientX,
+                event.clientY,
+              );
+              if (point) sendInput({ type: 'move', ...point });
             }}
             onPointerDown={(event) => {
               if (event.button !== 0) return;
@@ -553,16 +689,17 @@ export function SidebarBrowserPanel({
                 }
                 return;
               }
-              if (!ready) return;
+              if (!canOperate) return;
+              const point = sidebarBrowserPoint(
+                transport.current?.paintedRect() ?? null,
+                event.clientX,
+                event.clientY,
+              );
+              if (!point) return;
               // Prevent the compatibility mouse event from blurring the IME sink.
               event.preventDefault();
-              const rect = event.currentTarget.getBoundingClientRect();
               focus.current?.focus({ preventScroll: true });
-              sendInput({
-                type: 'click',
-                x: clamp((event.clientX - rect.left) / rect.width),
-                y: clamp((event.clientY - rect.top) / rect.height),
-              });
+              sendInput({ type: 'click', ...point });
             }}
           />
           <span ref={pointer} className={css.focusPoint} aria-hidden="true" />
@@ -576,6 +713,8 @@ export function SidebarBrowserPanel({
               ref={focus}
               className={css.inputSink}
               aria-label="网页键盘输入"
+              aria-disabled={!canOperate}
+              tabIndex={canOperate ? undefined : -1}
               autoComplete="off"
               spellCheck={false}
               onBlur={() => {
@@ -583,18 +722,20 @@ export function SidebarBrowserPanel({
                 sendInput({ type: 'blur' });
               }}
               onCompositionStart={() => {
-                composition.current = true;
+                composition.current = canOperate;
                 committed.current = null;
               }}
-              onCompositionUpdate={(event) =>
-                sendInput({ type: 'composition', text: event.data })
-              }
+              onCompositionUpdate={(event) => {
+                if (composition.current)
+                  sendInput({ type: 'composition', text: event.data });
+              }}
               onCompositionEnd={(event) => {
-                if (!composition.current) return;
+                const shouldCommit = composition.current;
                 composition.current = false;
                 const candidate = { text: event.data };
                 committed.current = candidate;
-                sendInput({ type: 'commit', text: event.data });
+                if (shouldCommit)
+                  sendInput({ type: 'commit', text: event.data });
                 const sink = event.currentTarget;
                 setTimeout(() => {
                   if (committed.current === candidate) committed.current = null;
@@ -644,6 +785,7 @@ export function SidebarBrowserPanel({
                   event.currentTarget.blur();
                   return;
                 }
+                if (!canOperate) return;
                 event.preventDefault();
                 sendInput({ type: 'key', key: key as RemoteKey });
               }}
@@ -707,7 +849,8 @@ export function SidebarBrowserPanel({
             icon={<IconPlusOutlineRegular size={14} />}
             onClick={() => {
               setOpening(true);
-              setNotice('');
+              setOpenError('');
+              setUnknownOpen(undefined);
             }}
           >
             手动打开浏览器
@@ -720,46 +863,109 @@ export function SidebarBrowserPanel({
         </div>
       )}
       <Dialog open={opening} onOpenChange={setOpening}>
-        <DialogContent>
-          <DialogHeader>
+        <DialogContent size="compact">
+          <DialogHeader
+            close={
+              <DialogClose
+                render={
+                  <Button
+                    type="button"
+                    variant="ghost"
+                    size="sm"
+                    aria-label="关闭"
+                  >
+                    <IconCloseOutlineRegular size={16} />
+                  </Button>
+                }
+              />
+            }
+          >
             <DialogTitle>打开云端浏览器</DialogTitle>
+            <DialogDescription>
+              地址会作为请求发送给当前员工，并显示在会话中。
+            </DialogDescription>
           </DialogHeader>
           <DialogBody>
             <form
+              id={openForm}
+              noValidate
               className={css.openSite}
               onSubmit={(event) => {
                 event.preventDefault();
-                const site = BrowserUrlSchema.safeParse(destination.trim());
-                if (!site.success || !requestOpen(site.data)) {
-                  setNotice('请检查网址和当前对话，再试一次。');
+                if (openInFlight.current || authority.aborted) return;
+                const site = sidebarBrowserAddress(destination);
+                if (!site) {
+                  setOpenError(
+                    destination.trim()
+                      ? '请输入有效的 HTTPS 网站地址，网址不能包含账号、密码或非 443 端口。'
+                      : '请输入网站地址。',
+                  );
                   return;
                 }
-                setOpening(false);
-                setDestination('');
+                void submitOpen(site);
               }}
             >
               <Input
-                type="url"
+                type="text"
+                inputMode="url"
+                autoCapitalize="none"
+                autoCorrect="off"
+                spellCheck={false}
+                autoComplete="off"
                 value={destination}
-                onChange={(event) => setDestination(event.currentTarget.value)}
-                placeholder="https://example.com"
+                onChange={(event) => {
+                  setDestination(event.currentTarget.value);
+                  setOpenError('');
+                }}
+                placeholder="例如 xiaohongshu.com"
                 aria-label="网站地址"
+                aria-invalid={Boolean(openError)}
+                aria-describedby={openError ? openForm + '-error' : undefined}
+                disabled={submittingOpen}
+                className={css.openSiteInput}
                 required
               />
-              <Button type="submit" size="sm" variant="primary">
-                由当前员工打开
-              </Button>
+              {openError && (
+                <span
+                  id={openForm + '-error'}
+                  className={css.openError}
+                  role="alert"
+                >
+                  {openError}
+                </span>
+              )}
+              {unknownOpen && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={submittingOpen}
+                  onClick={() =>
+                    void submitOpen(unknownOpen.url, unknownOpen.requestId)
+                  }
+                >
+                  结束核对原请求
+                </Button>
+              )}
             </form>
-            {notice && <p role="status">{notice}</p>}
           </DialogBody>
           <DialogFooter>
             <DialogClose
               render={
-                <Button variant="ghost" size="sm">
+                <Button type="button" variant="ghost" size="sm">
                   取消
                 </Button>
               }
             />
+            <Button
+              type="submit"
+              form={openForm}
+              size="sm"
+              variant="primary"
+              disabled={submittingOpen}
+            >
+              {submittingOpen ? '正在提交…' : '由当前员工打开'}
+            </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
@@ -864,4 +1070,3 @@ const remoteKeys = new Set([
   'ControlOrMeta+a',
 ] as const);
 type RemoteKey = Extract<SidebarBrowserInput, { type: 'key' }>['key'];
-const clamp = (value: number) => Math.min(1, Math.max(0, value));

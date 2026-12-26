@@ -64,6 +64,8 @@ const text = z
   .string()
   .max(512)
   .refine((value) => !value.includes('\0'));
+const zoomScale = z.number().min(0.75).max(1.5);
+
 export const sidebarBrowserInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('click'), ...position }),
   z.strictObject({ type: z.literal('move'), ...position }),
@@ -79,7 +81,7 @@ export const sidebarBrowserInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('commit'), text }),
   z.strictObject({
     type: z.literal('zoom'),
-    scale: z.number().min(0.75).max(1.5),
+    scale: zoomScale,
   }),
   z.strictObject({ type: z.literal('refresh') }),
   z.strictObject({ type: z.literal('blur') }),
@@ -92,6 +94,64 @@ export const sidebarBrowserControl = z.strictObject({
   saveLoginOrigin: z.string().max(512).url().nullable().default(null),
 });
 
+const frameRevision = z.int().positive().max(0xffffffff);
+const viewportRequestSize = z.strictObject({
+  width: z.int().positive().max(8192),
+  height: z.int().positive().max(8192),
+});
+
+export const sidebarBrowserViewport = z
+  .strictObject({
+    width: z.int().positive().max(1280),
+    height: z.int().positive().max(1280),
+    viewportRevision: frameRevision,
+    zoom: zoomScale.default(1),
+  })
+  .refine(({ width, height }) => width * height <= 1280 * 720);
+
+export type SidebarBrowserViewport = z.infer<typeof sidebarBrowserViewport>;
+export type SidebarBrowserViewportSize = Pick<
+  SidebarBrowserViewport,
+  'width' | 'height'
+>;
+
+function fitViewport(
+  { width, height }: SidebarBrowserViewportSize,
+  longestEdge: number,
+  pixels: number,
+): SidebarBrowserViewportSize {
+  const scale = Math.min(
+    1,
+    longestEdge / Math.max(width, height),
+    Math.sqrt(pixels / (width * height)),
+  );
+  return {
+    width: Math.max(1, Math.floor(width * scale)),
+    height: Math.max(1, Math.floor(height * scale)),
+  };
+}
+
+export const fitSidebarBrowserViewport = (size: SidebarBrowserViewportSize) =>
+  fitViewport(size, 1280, 1280 * 720);
+
+export const fitSidebarBrowserScreencast = (size: SidebarBrowserViewportSize) =>
+  fitViewport(size, 960, 960 * 540);
+
+export function sidebarBrowserScreencastMatches(
+  image: SidebarBrowserViewportSize,
+  viewport: SidebarBrowserViewportSize,
+) {
+  return (
+    image.width > 0 &&
+    image.height > 0 &&
+    image.width <= 960 &&
+    image.height <= 960 &&
+    image.width * image.height <= 960 * 540 &&
+    Math.abs(image.width * viewport.height - image.height * viewport.width) <=
+      2 * Math.max(viewport.width, viewport.height)
+  );
+}
+
 export const sidebarBrowserMessage = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('ready') }),
   z.strictObject({
@@ -100,8 +160,14 @@ export const sidebarBrowserMessage = z.discriminatedUnion('kind', [
   }),
   z.strictObject({
     kind: z.literal('input'),
-    seq: z.int().min(1).max(0xffffffff),
+    seq: frameRevision,
+    viewportRevision: frameRevision,
     input: sidebarBrowserInput,
+  }),
+  z.strictObject({
+    kind: z.literal('viewport'),
+    seq: frameRevision,
+    size: viewportRequestSize,
   }),
 ]);
 
@@ -109,6 +175,8 @@ export const sidebarBrowserViewerReplaced = 4409;
 export const sidebarBrowserHeartbeatMs = 15_000;
 export const sidebarBrowserPayloadBytes = 4096;
 export const sidebarBrowserFrameBytes = 192 * 1024;
+/** UInt32BE control fence, UInt32BE viewport revision, then JPEG bytes. */
+export const sidebarBrowserFrameHeaderBytes = 8;
 
 export function parseSidebarBrowserTarget(search: URLSearchParams) {
   const seen = new Set<string>();

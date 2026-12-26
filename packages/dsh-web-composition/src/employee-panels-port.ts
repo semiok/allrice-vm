@@ -1,5 +1,6 @@
 import type { ComponentProps } from 'react';
 import type {
+  DEntryPromptReceipt,
   EmployeeAccentColor,
   WorkbenchDeliverable,
 } from '@allrice/contracts';
@@ -25,6 +26,7 @@ export interface EmployeePanelsSnapshot {
   readonly scopeKey: string;
   /** Stable across presentation-only snapshots of this admitted root. */
   readonly dataAuthority?: AbortSignal;
+  readonly onBrowserOpenReceipt?: (receipt: DEntryPromptReceipt) => void;
   /** Existing files-unread semantics. null means unknown, not successful zero. */
   readonly filesUnread: number | null;
   /** Presentation updates may arrive while the authenticated data owner is held. */
