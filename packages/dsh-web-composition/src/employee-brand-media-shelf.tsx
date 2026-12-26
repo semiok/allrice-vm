@@ -1,8 +1,6 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
-import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
-  brandMediaModule,
   brandMediaRelease,
   EmployeeModuleBindingSchema,
   UuidSchema,
@@ -27,6 +25,7 @@ import {
   type EmployeeBindingReceipt,
 } from './employee-vocational-controls';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
+import { brandMediaDirectoryEntry } from './employee-vocational-plugin-catalog';
 import {
   panelReadAccessLoss,
   panelReadDenied,
@@ -652,12 +651,8 @@ export function useVocationalBrandMedia({
       entries.get(employeeId),
   );
   return {
-    id: brandMediaRelease.moduleId,
-    title: brandMediaModule.displayName,
-    description: '集中管理品牌内容的选题、稿件和发布排期。',
+    ...brandMediaDirectoryEntry,
     version: brandMediaRelease.contentVersion,
-    icon: <IconEditOutlineRegular size={16} />,
-    kind: 'panel',
     installed,
     revision: fingerprint(entries),
     choices: employees.map(({ id, name }) => ({

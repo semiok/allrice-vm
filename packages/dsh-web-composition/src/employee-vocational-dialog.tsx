@@ -21,6 +21,8 @@ import {
   type VocationalChoice,
 } from './employee-vocational-controls';
 import css from './employee-vocational-catalog.module.css';
+import type { VocationalIconInput } from './vocational-skill-icons/resolve-icon';
+import { VocationalSkillIcon } from './vocational-skill-icons/vocational-skill-icon';
 
 export function useVocationalEscapeGuard() {
   const composition = useRef<ReturnType<typeof observeComposition> | null>(
@@ -63,7 +65,7 @@ export function EmployeeVocationalDialog({
 }: {
   title: string;
   description?: string;
-  icon?: ReactNode;
+  icon?: VocationalIconInput;
   pluginDetail?: boolean;
   size?: ComponentProps<typeof DialogContent>['size'];
   onClose(): void;
@@ -100,11 +102,9 @@ export function EmployeeVocationalDialog({
       >
         <DialogHeader className={css.dialogHeading}>
           <div>
-            <DialogTitle
-              className={pluginDetail ? css.pluginDetailTitle : undefined}
-            >
-              {icon}
-              {title}
+            <DialogTitle className={icon ? css.detailTitle : undefined}>
+              {icon && <VocationalSkillIcon input={icon} size={40} />}
+              <span>{title}</span>
             </DialogTitle>
             {description && (
               <DialogDescription
@@ -142,6 +142,7 @@ export function EmployeeVocationalDialog({
 
 export function EmployeeVocationalQuickDialog({
   title,
+  icon,
   installing,
   choices,
   pending,
@@ -156,6 +157,7 @@ export function EmployeeVocationalQuickDialog({
   children,
 }: {
   title: string;
+  icon: VocationalIconInput;
   installing: boolean;
   choices: readonly VocationalChoice[];
   pending?: boolean;
@@ -173,6 +175,7 @@ export function EmployeeVocationalQuickDialog({
     <EmployeeVocationalDialog
       size="compact"
       title={installing ? `安装${title}` : title}
+      icon={icon}
       blocked={pending}
       onClose={onClose}
       returnFocus={returnFocus}

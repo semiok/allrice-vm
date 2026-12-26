@@ -5,10 +5,10 @@ import {
 } from '@allrice/contracts/employee-application-plugin';
 import subagentPackage from '@deepseek-ai/dsh-subagent/package.json';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
-import { IconAgentPresetOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import { useCallback, useLayoutEffect, useRef, useState } from 'react';
 import { subagentPluginClient } from './employee-subagent-plugin-http';
 import type { VocationalPlugin } from './employee-vocational-plugin-card';
+import { subagentDirectoryEntry } from './employee-vocational-plugin-catalog';
 import {
   panelReadDenied,
   panelReadRetryable,
@@ -381,15 +381,10 @@ export function useSubagentVocationalPlugin({
     }
   }
 
-  const Icon = IconAgentPresetOutlineRegular;
   const currentEnabled = view?.enabledEmployeeIds.includes(employeeInstanceId);
   const unconfirmedChange = pendingChanges.get(pendingKey);
   return {
-    id: plugin.id,
-    title: plugin.name,
-    description: plugin.description,
-    icon: <Icon size={16} />,
-    kind: 'conversation',
+    ...subagentDirectoryEntry,
     source: 'DSH 原生',
     version: subagentPackage.version,
     installed: view?.installed,

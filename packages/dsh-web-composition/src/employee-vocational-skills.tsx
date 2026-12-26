@@ -15,9 +15,6 @@ import {
   IconChevronRightOutlineRegular,
   IconChevronDownOutlineRegular,
   IconPlusOutlineRegular,
-  IconSearchOutlineRegular,
-  IconSkillOutlineRegular,
-  IconUsersOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaRelease,
@@ -116,6 +113,10 @@ import {
   EmployeeVocationalPluginDialog,
   type VocationalPlugin,
 } from './employee-vocational-plugin-card';
+import {
+  teamTaskDirectoryEntry,
+  vocationalApplicationPluginCatalog,
+} from './employee-vocational-plugin-catalog';
 import { EmployeeVocationalSkillLayer } from './employee-vocational-skill-layer';
 import {
   panelReadAccessLoss,
@@ -136,6 +137,14 @@ import {
   McpServiceDirectory,
   McpServiceFeedback,
 } from './employee-vocational-mcp/view';
+import type { VocationalIconInput } from './vocational-skill-icons/resolve-icon';
+
+const teamTaskIcon = {
+  kind: 'plugin',
+  moduleId: teamTaskDirectoryEntry.id,
+  title: teamTaskDirectoryEntry.title,
+  description: teamTaskDirectoryEntry.description,
+} as const;
 
 export const vocationalSkillsPanel = 'allrice.vocational-skills' as MainPanelId;
 
@@ -803,6 +812,25 @@ type CardDetail = Readonly<{
   official?: OfficialSkillView;
   examples?: string[];
 }>;
+
+function skillIcon(
+  item: CardDetail,
+): VocationalIconInput & { description: string } {
+  const metadata = {
+    title: item.title,
+    description: item.description,
+    category: item.category,
+  };
+  return item.official
+    ? {
+        ...metadata,
+        kind: 'official-skill',
+        skillId: item.official.id,
+        name: item.official.name,
+        tags: item.official.tags,
+      }
+    : { ...metadata, kind: 'skill', skillId: item.id };
+}
 
 function invocationRevision(
   item: ShelfSkill | VocationalCatalog['platform'][number],
@@ -1673,18 +1701,13 @@ function VocationalView({
 
   function cardFor(item: CardDetail) {
     const candidate = manageable.find(({ id }) => id === item.installationId);
-    // r1-exempt(own-text): 研究与证据是官方技能目录的固定分类，只选卡片图标。
-    const research = item.category === '研究与证据';
-    const Icon = research ? IconSearchOutlineRegular : IconSkillOutlineRegular;
     const state = candidate?.state ?? item.state;
     const meta = [item.source, item.version].filter(Boolean).join(' · ');
     return (
       <EmployeeVocationalCatalogCard
         key={item.id}
-        title={item.title}
-        description={item.description}
         meta={meta}
-        icon={<Icon size={16} />}
+        icon={skillIcon(item)}
         state={state === 'uninstalled' ? 'available' : state}
         busy={pending && candidate?.id === skill?.id}
         onDetails={(launcher) => selectDetails(item, launcher)}
@@ -1841,7 +1864,14 @@ function VocationalView({
           setEmployees={industry.setEmployees}
         />
       );
-    if (section === 'plugins')
+    if (section === 'plugins') {
+      const entries = vocationalApplicationPluginCatalog.flatMap<
+        typeof teamTaskDirectoryEntry | VocationalPlugin
+      >((entry) => {
+        if (entry.kind === 'built-in') return [entry];
+        const plugin = plugins.find(({ id }) => id === entry.id);
+        return plugin ? [plugin] : [];
+      });
       return (
         <>
           {!catalog && loadFailed && catalogFeedback()}
@@ -1849,24 +1879,14 @@ function VocationalView({
           {groupedDirectory(
             'plugins',
             '应用插件筛选',
-            independentVocationalEntries(
-              [
-                ...(brandEnabled ? [brand] : []),
-                { kind: 'built-in' as const, id: teamTaskPlugin.id },
-                subagent,
-              ],
-              industryPackages,
-              'plugins',
-            ),
+            independentVocationalEntries(entries, industryPackages, 'plugins'),
             (plugin) => plugin.kind === 'built-in' || plugin.installed === true,
             ({ kind }) => (kind === 'panel' ? '工作台面板' : '对话能力'),
             (plugin) =>
               plugin.kind === 'built-in' ? (
                 <div className={css.pluginCard} key={plugin.id}>
                   <EmployeeVocationalCatalogCard
-                    title={teamTaskPlugin.name}
-                    description={teamTaskPlugin.description}
-                    icon={<IconUsersOutlineRegular size={16} />}
+                    icon={teamTaskIcon}
                     state="builtin"
                     onDetails={(launcher) => {
                       rememberDialogOpener(launcher);
@@ -1883,6 +1903,7 @@ function VocationalView({
           )}
         </>
       );
+    }
     if (!catalog) return catalogFeedback();
     if (section === 'skills')
       return (
@@ -2481,7 +2502,7 @@ function VocationalView({
           title={teamTaskPlugin.name}
           description="内置对话能力"
           pluginDetail
-          icon={<IconUsersOutlineRegular size={16} />}
+          icon={teamTaskIcon}
           onClose={closePlugin}
           returnFocus={returnFocus}
         >
@@ -2648,13 +2669,14 @@ function VocationalView({
     );
   }
 
-  function manageQuick(item: ShelfSkill, title: string) {
+  function manageQuick(item: ShelfSkill, detail: CardDetail) {
     if (!skillEditing) return null;
     const editing = skillEditing;
     const changed = editing.revision !== item.revision;
     return (
       <EmployeeVocationalQuickDialog
-        title={title}
+        title={detail.title}
+        icon={skillIcon(detail)}
         installing={item.state === 'uninstalled'}
         choices={skillChoices(item, editing.employeeIds)}
         pending={pending}
@@ -2723,7 +2745,7 @@ function VocationalView({
   function details() {
     const detail = allSkills.find(({ id }) => id === selection?.id);
     if (!detail) return null;
-    if (skillEditing && skill) return manageQuick(skill, detail.title);
+    if (skillEditing && skill) return manageQuick(skill, detail);
     if (uninstallRevision !== undefined && skill) {
       const item = skill;
       const changed =
@@ -2732,6 +2754,7 @@ function VocationalView({
         <EmployeeVocationalDialog
           size="confirm"
           title={`卸载“${detail.title}”？`}
+          icon={skillIcon(detail)}
           blocked={pending}
           returnFocus={returnFocus}
           onClose={closeSkillDetails}
@@ -2806,6 +2829,7 @@ function VocationalView({
         blocked={pending}
         returnFocus={returnFocus}
         title={item.title}
+        icon={skillIcon(item)}
         description={['通用技能', source, item.version]
           .filter(Boolean)
           .join(' · ')}
@@ -2887,6 +2911,7 @@ function VocationalView({
         blocked={pending}
         returnFocus={returnFocus}
         title={item.title}
+        icon={skillIcon(detail)}
         description={`通用技能 · AllRice 官方 · ${item.version} · /${item.name}`}
         size="wide"
         onClose={closeSkillDetails}

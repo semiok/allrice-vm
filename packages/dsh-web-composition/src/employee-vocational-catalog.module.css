@@ -641,15 +641,16 @@
   font: var(--ar-font-heading);
 }
 
-.pluginDetailTitle {
+.detailTitle {
   display: flex;
   align-items: center;
   gap: var(--ar-space-2);
 }
 
-.pluginDetailTitle > svg {
-  flex: none;
-  color: var(--ar-text-secondary);
+.detailTitle > span,
+.industrySummaryHeader h2 {
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
 }
 
 .pluginDetailSource {

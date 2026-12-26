@@ -12,7 +12,7 @@ import {
 } from '../employee-vocational-category-sidebar';
 import css from '../employee-vocational-catalog.module.css';
 import {
-  McpServiceIcon,
+  mcpServiceIcon,
   mcpServiceCardMeta,
   type McpService,
 } from './presentation';
@@ -54,9 +54,7 @@ export function EmployeeVocationalMcpPanel({
     return (
       <EmployeeVocationalCatalogCard
         key={service.appKey}
-        title={service.name}
-        description={service.description}
-        icon={<McpServiceIcon appKey={service.appKey} />}
+        icon={mcpServiceIcon(service)}
         meta={mcpServiceCardMeta(service)}
         state={connected ? 'installed' : 'available'}
         actionLabel={

@@ -1,0 +1,360 @@
+{
+  "archiveSha256": "5b4aaba2790203ee53e2e8ad1f73e4c40b10a308bdff9523a04246c641d0cc6c",
+  "bindings": {
+    "official-skill:7f3d020e-0c92-4d3e-96f3-a8e1510bfaba": ["office", "blue"],
+    "official-skill:c037049c-4892-403e-84c5-cf14fe07805d": [
+      "web-research",
+      "blue"
+    ],
+    "official-skill:9de5cebd-f7f1-5031-8358-25e1a86bc409": [
+      "skill-creator",
+      "plum"
+    ],
+    "official-skill:8999f199-95b5-526d-bc6f-e4d82f3cdd6f": [
+      "doc-coauthoring",
+      "violet"
+    ],
+    "official-skill:8de2b7b4-dd0d-4ce3-a90d-44d9c2e576ca": [
+      "research-synthesis",
+      "violet"
+    ],
+    "official-skill:d4890c19-f73c-5875-83a3-13c09135e2df": [
+      "frontend-design",
+      "rose"
+    ],
+    "official-skill:173be25e-47b1-5fc8-b97e-5b1f1483fe16": [
+      "product-requirements",
+      "blue"
+    ],
+    "official-skill:31b1acde-0cee-5105-8ce1-a519d6922792": [
+      "competitive-landscape-deck",
+      "slate"
+    ],
+    "official-skill:1265247d-465b-5857-9fc4-2549bbc50cb4": [
+      "campaign-plan",
+      "orange"
+    ],
+    "official-skill:c962a688-8661-5e2f-b8d4-ef23381bfb26": [
+      "target-company-research",
+      "blue"
+    ],
+    "official-skill:20763a34-5574-55f5-89fa-e46cf45648cb": [
+      "chinese-typography",
+      "slate"
+    ],
+    "official-skill:2166d8c2-a88f-51cb-a0a0-e445e1b1eee8": [
+      "official-document",
+      "coral"
+    ],
+    "official-skill:9895d739-560d-5de3-8729-3c4bd6c66c71": [
+      "plain-language-revision",
+      "green"
+    ],
+    "official-skill:17ae980d-955c-5cbe-a50d-b95eb87fcc8f": [
+      "article-translation",
+      "blue"
+    ],
+    "official-skill:bdbd7bdb-b698-5e7f-87d4-0b8e51c6ab3f": [
+      "chinese-briefing",
+      "orange"
+    ],
+    "official-skill:079ad668-6476-5055-89a3-0c69b1e0dbc2": [
+      "antv-infographic",
+      "violet"
+    ],
+    "official-skill:a521471f-0df9-5f22-9cd1-dbcb386c04e8": [
+      "drawio-flowchart",
+      "teal"
+    ],
+    "official-skill:b1f7315e-38f6-57bb-8a55-2df1ec7e6b85": [
+      "typeset-pdf",
+      "coral"
+    ],
+    "official-skill:3b62465a-2dd5-5d4c-8df7-63dc6f40831e": [
+      "meeting-minutes",
+      "violet"
+    ],
+    "official-skill:96d7c250-cdd0-5229-8506-5b4cb3aeae8e": [
+      "weekly-review",
+      "blue"
+    ],
+    "official-skill:9b5250a3-419c-58d8-b640-74077454e7c6": [
+      "spreadsheet-delivery-check",
+      "green"
+    ],
+    "official-skill:f782a08c-b84b-5fee-b69e-341b52d06247": [
+      "ask-before-acting",
+      "amber"
+    ],
+    "official-skill:a3c737ce-56a5-5642-816c-d056b17f6299": [
+      "evidence-ledger-research",
+      "amber"
+    ],
+    "official-skill:80243689-106e-56ee-9119-6c84818a245b": [
+      "alphaear-stock",
+      "coral"
+    ],
+    "official-skill:33180eaf-3bdc-5806-ace9-89adc5d6ffd9": [
+      "brand-topic",
+      "amber"
+    ],
+    "official-skill:1684f720-b4d9-5dba-b5e9-c359bfac9158": [
+      "social-content-writing",
+      "rose"
+    ],
+    "official-skill:b3742b76-2576-5c7f-81b6-7e889b5d08db": [
+      "brand-positioning-pr",
+      "coral"
+    ],
+    "official-skill:cc4618f1-10a2-59bf-92e2-7702b0e3eda4": [
+      "growth-campaign-copy",
+      "orange"
+    ],
+    "official-skill:1e8628fa-6931-5457-9779-2a1acf01c4fe": [
+      "qa-blackbox-testing",
+      "gray"
+    ],
+    "official-skill:f5a5dc62-8209-4f76-9822-7a6157958722": [
+      "wechat-research",
+      "green"
+    ],
+    "official-skill:f23bc35e-2c1b-4aca-89e3-f6ca8e2b37e8": [
+      "browser-research",
+      "teal"
+    ],
+    "official-skill:b9a98b27-c04d-4d1d-a45d-c072fed4d6ca": [
+      "scientific-analysis",
+      "teal"
+    ],
+    "official-skill:023f6252-1ecc-54af-adcf-d0ea5e54e89d": [
+      "operations-review",
+      "lime"
+    ],
+    "official-skill:b04a0000-0019-4000-8000-000000000001": [
+      "business-reconciliation",
+      "green"
+    ],
+    "official-skill:63b0d77f-7356-4c1a-a6ae-682d7f58e429": [
+      "market-data",
+      "blue"
+    ],
+    "official-skill:cd2f1428-dba3-57ea-bb4d-d7296c678d1b": [
+      "project-development",
+      "teal"
+    ],
+    "plugin:allrice.brand-media": ["allrice.brand-media", "orange"],
+    "plugin:agent-team": ["agent-team", "blue"],
+    "plugin:subagent": ["subagent", "violet"],
+    "mcp:feishu": ["feishu", "teal"],
+    "mcp:notion": ["notion", "slate"],
+    "mcp:github": ["github", "gray"],
+    "mcp:linear": ["linear", "violet"],
+    "mcp:gmail": ["gmail", "coral"],
+    "pack:allrice.materials-science": ["allrice.materials-science", "teal"],
+    "member:allrice.materials-science/software:qe": ["qe", "blue"],
+    "member:allrice.materials-science/software:lammps": ["lammps", "green"],
+    "member:allrice.materials-science/software:pymatgen": [
+      "pymatgen",
+      "violet"
+    ],
+    "member:allrice.materials-science/software:gsas2": ["gsas2", "orange"],
+    "member:allrice.materials-science/software:spectra": ["spectra", "teal"],
+    "member:allrice.materials-science/software:pycalphad": [
+      "pycalphad",
+      "coral"
+    ],
+    "member:allrice.materials-science/software:impedance-py": [
+      "impedance-py",
+      "blue"
+    ],
+    "member:allrice.materials-science/dataset:sssp-ref": ["sssp-ref", "slate"],
+    "member:allrice.materials-science/dataset:cod-snapshot": [
+      "cod-snapshot",
+      "teal"
+    ],
+    "member:allrice.materials-science/dataset:oqmd-alexandria": [
+      "oqmd-alexandria",
+      "blue"
+    ],
+    "member:allrice.materials-science/dataset:materials-tdb": [
+      "materials-tdb",
+      "coral"
+    ],
+    "member:allrice.materials-science/dataset:mp-proxy": ["mp-proxy", "violet"],
+    "member:allrice.materials-science/model:mace-mp0-small": [
+      "mace-mp0-small",
+      "violet"
+    ],
+    "member:allrice.materials-science/model:mattersim-1m": [
+      "mattersim-1m",
+      "teal"
+    ],
+    "member:allrice.materials-science/model:chgnet": ["chgnet", "plum"],
+    "member:allrice.materials-science/skill:mat-qe-dft-convergence": [
+      "mat-qe-dft-convergence",
+      "blue"
+    ],
+    "member:allrice.materials-science/skill:mat-lammps-elastic-md": [
+      "mat-lammps-elastic-md",
+      "teal"
+    ],
+    "member:allrice.materials-science/skill:mat-mlip-mace-chgnet": [
+      "mat-mlip-mace-chgnet",
+      "violet"
+    ],
+    "member:allrice.materials-science/skill:mat-pymatgen-analysis": [
+      "mat-pymatgen-analysis",
+      "green"
+    ],
+    "member:allrice.materials-science/skill:mat-ase-structures": [
+      "mat-ase-structures",
+      "blue"
+    ],
+    "member:allrice.materials-science/skill:mat-offline-refdb-verify": [
+      "mat-offline-refdb-verify",
+      "amber"
+    ],
+    "member:allrice.materials-science/skill:mat-xrd-phase-rietveld": [
+      "mat-xrd-phase-rietveld",
+      "orange"
+    ],
+    "member:allrice.materials-science/skill:mat-raman-spectroscopy": [
+      "mat-raman-spectroscopy",
+      "teal"
+    ],
+    "member:allrice.materials-science/skill:mat-pycalphad-phase-diagram": [
+      "mat-pycalphad-phase-diagram",
+      "coral"
+    ],
+    "member:allrice.materials-science/skill:mat-eis-impedance-fit": [
+      "mat-eis-impedance-fit",
+      "blue"
+    ],
+    "member:allrice.materials-science/rule:citation-l1-doi": [
+      "citation-l1-doi",
+      "green"
+    ],
+    "member:allrice.materials-science/rule:numeric-recompute": [
+      "numeric-recompute",
+      "blue"
+    ],
+    "member:allrice.materials-science/rule:scientific-fidelity": [
+      "scientific-fidelity",
+      "plum"
+    ],
+    "member:allrice.materials-science/example:example-mat01-qe": [
+      "example-mat01-qe",
+      "blue"
+    ],
+    "member:allrice.materials-science/example:example-mat05-lammps": [
+      "example-mat05-lammps",
+      "green"
+    ],
+    "member:allrice.materials-science/example:example-mat11-pymatgen": [
+      "example-mat11-pymatgen",
+      "violet"
+    ],
+    "member:allrice.materials-science/example:example-mat18-xrd": [
+      "example-mat18-xrd",
+      "orange"
+    ],
+    "member:allrice.materials-science/example:example-mat20-raman": [
+      "example-mat20-raman",
+      "teal"
+    ],
+    "member:allrice.materials-science/example:example-mat08-mlip": [
+      "example-mat08-mlip",
+      "plum"
+    ]
+  },
+  "paletteSha256": "541c5c73197371b848b5fed43564b26698ce87b42bbb88b052d3644956445487",
+  "fallbackSha256": "d0ddafa494d2e2bcf2cb8052a77a1a1eadea51c69d3237279256418c31dbf029",
+  "glyphSha256": {
+    "office": "e29b5fc5b3a691249d078c33c6ae74f4a86c06e1b88f0524d74b50b69cb774b2",
+    "doc-coauthoring": "3131918c6d00c1a2ab0aba9bd9ef34a9942e3b97f05cf19be533ce48e0e78948",
+    "web-research": "a4f3b4951ff271a4ba43ae0b7052d1bfcf21329ba6b8f4dbbf111033414b5437",
+    "research-synthesis": "9b8fde14380f482b1bfffa602276b1153bbe221e17fe5ba5fb17fb26143e6375",
+    "evidence-ledger-research": "92688b13ef1b49dc2588594c61b4c43b69900e31d95ae373ae7c4d52b62ace5d",
+    "wechat-research": "070f54a72d6731c82b6c5fd2d5db5cd51208fa9894272a81b19ac4bea78746db",
+    "browser-research": "d02c8c0133fb891ce61167ca388ec3a76f899ca16e3dcd49f1690074dbfa0b0a",
+    "skill-creator": "ae0baa53dd809d2a89596384dc156a63304635309db1c932a09c57c5a8f51df8",
+    "frontend-design": "0619c8902bd293831a88f6a4e3eed8e65eae26a796b56a996f4986c4a09c11de",
+    "product-requirements": "ba1794b36eac25c0c3ad322be970f27dcd93e4161d787797fcdc886ede069680",
+    "project-development": "d345044a2c5fead8a51ade66e8ad8344fa80c63710d2454ec22c9f46b821972f",
+    "competitive-landscape-deck": "ef11ec2c9de3bddd52b366175f7e84469cd26192fec252b655b22c4c5779f0f0",
+    "target-company-research": "8220f12ec6c50fd771533c743613a9243e31fa0ad6701edc8e3150bcb96930e7",
+    "campaign-plan": "d1f6a1b7a3047c82570151066ac22b24c6f8f3f2575efe51843add07a55114d8",
+    "brand-topic": "cb147970b8f25e29d09c9da62aa96b9af1e6ab8f5e2e61d64752baac2ed08a42",
+    "social-content-writing": "f6a1721079e23b02fe25333ed8d6ebc356551db5eacd5ca49cec2d7d5f7dff70",
+    "brand-positioning-pr": "789bb10c0f1761db6b7dbce27db5605f5715ee0a561d6bd086619235f600b869",
+    "growth-campaign-copy": "d303033ee8f60c1157bd7242b3d0cd34b778105a53702a8cd5a417cc5c429710",
+    "chinese-typography": "9f8d8e6575f097ace23abb96962e1caf69e7c1f3fa37cec3b717437afc0ba715",
+    "official-document": "d997642b0f923d177efda3d0e6219bbc54b684fb84da07bf19591a389d8af6c1",
+    "plain-language-revision": "2ded148f28ccf2d778319d814acf2fcbe3c30cfdca2c437da796c72184b2d1ec",
+    "article-translation": "e1428b0efa944135a8cf604b01f6402fc2d4124bbb2f654f2b94738de265b5a5",
+    "chinese-briefing": "2d25e30e78f152333f0e01844a804871e3c26530b3efff9697caafe4aa8b46b2",
+    "antv-infographic": "9c9a72137c0ff1c58f6fe699c454344bc7b6cee6a6ffdcb885d59e2edc0444b8",
+    "drawio-flowchart": "36d477a1aff1e260d15b358a944e53c0ccd9a4d98b9d92c3e8cd9765d992d829",
+    "typeset-pdf": "9fa3f919dbe5e532c9f95c21748a74cccd68e9f2dcfd22079b6fbc17f7d8f97a",
+    "meeting-minutes": "3c1ea6b7353e2ebaf02469686a6e3a9a21444e3945697b20db58f4ca098f7c92",
+    "weekly-review": "35cae0b6e9ab5cb1fe8b0d59c74ea5f94eb909939e73385ea73b0c3a505c2aad",
+    "spreadsheet-delivery-check": "ac987797a9260ce655d0947246178b548043200ae17c34e231be743f1e4af28c",
+    "ask-before-acting": "711fd43f104f72d70ed548f94f38d10d6b000ffccd901807e950150aa2ffc12d",
+    "alphaear-stock": "26da167dad2a9ac2ca391f4c1205148d5107950a2d002ad3e1d124c76774072b",
+    "scientific-analysis": "87a64698c56771e7ba5f0111cc428fbf4fe52467d6c4415783d46d5619cf3959",
+    "market-data": "b5bbf9512c25fe9248ed80dab8086e6a22edf31e4709ee83461e984fedeb7d0a",
+    "qa-blackbox-testing": "4722421e3489c1cc3fd8f1939e70a3a84cc586c0c54c769e4533758f1892b1dd",
+    "operations-review": "ae8e3446295120b2f1ccda92eac3d34872c0a974471fccea0482e56b927741af",
+    "business-reconciliation": "643042e4d00a28e6e420358d8de4c88d9916db85bb4d482cbb677b55689d4628",
+    "allrice.brand-media": "f92475a3bed5f7fe657d394ba5d8bd9d9eb431ceb61a31f1191c3bde84b14bc3",
+    "agent-team": "cd923e0bbec58ac9380b660ef9b833aa82cb70bbf55153198b6c3bc25f915c0b",
+    "subagent": "4b2eec97966cff768801ec9f83adc9b64211438fded12780abbfb7448c2c0106",
+    "feishu": "3faec9a20db023f66e30f1b5011e76f17fc627919d32a0a1dc60c9443b926b38",
+    "notion": "6e23f70afb2be42edb8d16b796b14d8b2cd410b93adb4ea29fd799db5605fa17",
+    "github": "0e946d7b2c958716ce033f295dc73a37a42bbe2325c2878344f7b533e52fbef9",
+    "linear": "a9463dd727a2b7bc3ee03026ffb9230b27027662b4c17993e64fdb5931bc22c5",
+    "gmail": "eb70ee8d00572c185ff6398c27a57e0bc2de7bfd97d03552f7e0029a2524d2b5",
+    "allrice.materials-science": "e61b9cadb3e00dec600d553d3a4818a07e7c15e03aa616bfa6523be680233a24",
+    "qe": "54019d02351571f3b429c0c1823a28307ecb09acdc22394b931dac0f95a1f182",
+    "lammps": "04906adc55d0e0749745098a16ffa9323db43c3510db98465819f8dbd2061d63",
+    "pymatgen": "9556de332a51283d385433f8ca72bd96457ab227db61187cfa723f1a24566593",
+    "gsas2": "6ba22aed40b3f6090d3edabb0d7dee2a0c88266fb9efc74309ecd608c44e2671",
+    "spectra": "e39af24b0446fd443326245a4e5a081c87f11ed7426e4b8ff60b7bc3cd353ffc",
+    "pycalphad": "bd9a2adb086b71c27ab955d8f0b7cdb2291606a29f2477f30ddd51f4191b1383",
+    "impedance-py": "d7df691cc50a114e68edb56276477946899ea6b84e85adf9acc3cc2a66c051f0",
+    "sssp-ref": "bab61b158f3f428e620d5784806ca3a66edecb630ef455bd80d8e9a47c5bad15",
+    "cod-snapshot": "aa9f5bdb49d504e078e8df4254ca20cf58cf871ac16d5061e9aa8d7df19d70a0",
+    "oqmd-alexandria": "bec94272b7aa8cf58b0670f69e3f378af210aac4727a2af4eb4d7cafddad515c",
+    "materials-tdb": "5ee4a99a316fed508aceaa350fb24ea45631f195475ff935540cdf1f34fedace",
+    "mp-proxy": "4ae171ee58bf04e8864258cc798ed5525f431f66d0beb9d0089e287253cdd96c",
+    "mace-mp0-small": "402e11c96f31eca12bc0f53adaae7a8b2e0f9c695ccf2bb882b85426dea981da",
+    "mattersim-1m": "fed87eb5a66fb9ee5119dc16f7bb1f111ad8e218f026258c2e6fa8be728ab55e",
+    "chgnet": "ac73274945bd573720b37a7c4cf0dc520886e60e76cd0c993d9005739bb239e1",
+    "mat-qe-dft-convergence": "8979e46a06be450ea5f3f3422338535ab22c6574455e0c543ea00d4a2300fb9c",
+    "mat-lammps-elastic-md": "6df52d5283275989aed0a9acaf966ef335d854ba8251c9c97ded3e3b871ca904",
+    "mat-mlip-mace-chgnet": "12cfe41270716c8595eab388fbb084e8c65c0337859a5e112be0056b0c873798",
+    "mat-pymatgen-analysis": "065fbd6cf28fff07df88468a615311428e3f31f1e355d94b437b1ed1c03d3d5e",
+    "mat-ase-structures": "3803acc9909a84df07dcfda3fad08c79555b48577c0e2e2acf1dbaa545ce2037",
+    "mat-offline-refdb-verify": "47eaec684005f96e0d8110251dcd99d86acd85b467d882206b230d30d3756d8e",
+    "mat-xrd-phase-rietveld": "a3cadba743d2616acaf876df1ff2fff9f6b08d09e13f3f02fc0d9933ffa801cb",
+    "mat-raman-spectroscopy": "9cffd7b3c14fea6d7ac980cb22eb2048178e4fd2e392130a9bbf920cb199902e",
+    "mat-pycalphad-phase-diagram": "f7d53cba826a801b413d1cff1b0bf151dd755c0eb05e3dd93fa49b87aa1eaa78",
+    "mat-eis-impedance-fit": "573dcfb2175af4311d9a29e66fd2b3d40774725a956a1edf5e2e533e5fc02f16",
+    "citation-l1-doi": "7725f6e747777323bbde3d32c25b916460187467ac6d25e37326c69d9d744158",
+    "numeric-recompute": "11d3b9fbe6d25bca4cae37fc671a9951117290a3c2ba66117ccee740077e1420",
+    "scientific-fidelity": "199a9dc62b0371d66f497f1d12998ef510a0e3ffbe67b5283e8925226e5d04cc",
+    "example-mat01-qe": "54019d02351571f3b429c0c1823a28307ecb09acdc22394b931dac0f95a1f182",
+    "example-mat05-lammps": "04906adc55d0e0749745098a16ffa9323db43c3510db98465819f8dbd2061d63",
+    "example-mat11-pymatgen": "9556de332a51283d385433f8ca72bd96457ab227db61187cfa723f1a24566593",
+    "example-mat18-xrd": "6ba22aed40b3f6090d3edabb0d7dee2a0c88266fb9efc74309ecd608c44e2671",
+    "example-mat20-raman": "9cffd7b3c14fea6d7ac980cb22eb2048178e4fd2e392130a9bbf920cb199902e",
+    "example-mat08-mlip": "402e11c96f31eca12bc0f53adaae7a8b2e0f9c695ccf2bb882b85426dea981da",
+    "_puzzle": "2fb6c074ed55fd9f7a4a2f86b5dc5978c52613e10360f052365b8ea7c33d477c",
+    "_compass": "0fd8a076bbde76b4146965e17527c7f2bdc8d0b75e4503c739f92e5805451a6d",
+    "_gem": "23927e4a04d92b44de5783e75b770b370fe7de06222160422c30fe7457898f6e",
+    "_pin": "f5e25aefcf124e0d685c75998a78796b6488e45bad7da8ce44c39c436bf5231f",
+    "_branch": "cd47103272d4b6084d8d49364535b22106c14db578347306b9b31fbdebd4f5ac",
+    "_mail": "d408762a0b4637358699a4ed1df2b5780d5a96352ed9529daed74bcc87d36080",
+    "_flag": "0b67c12e535bd5dc4f6e3b83a04bba0d0b7fdfc3a3859f598d05b0ced5938c9f"
+  }
+}

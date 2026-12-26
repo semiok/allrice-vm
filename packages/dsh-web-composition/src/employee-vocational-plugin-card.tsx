@@ -17,7 +17,6 @@ export type VocationalPlugin = Readonly<{
   id: string;
   title: string;
   description: string;
-  icon: ReactNode;
   kind: 'panel' | 'conversation';
   source?: string;
   version?: string;
@@ -48,6 +47,16 @@ export type VocationalPlugin = Readonly<{
   cancelEntry(): void;
 }>;
 
+function pluginIcon({ id, kind, title, description }: VocationalPlugin) {
+  return {
+    kind: 'plugin' as const,
+    moduleId: id,
+    title,
+    description,
+    category: kind === 'panel' ? '工作台面板' : '对话能力',
+  };
+}
+
 export function EmployeeVocationalPluginCard({
   plugin,
   loading,
@@ -67,9 +76,7 @@ export function EmployeeVocationalPluginCard({
   return (
     <div className={css.pluginCard} aria-busy={waiting || undefined}>
       <EmployeeVocationalCatalogCard
-        title={plugin.title}
-        description={plugin.description}
-        icon={plugin.icon}
+        icon={pluginIcon(plugin)}
         meta={
           <>
             {meta}
@@ -143,6 +150,7 @@ export function EmployeeVocationalPluginDialog({
     return (
       <EmployeeVocationalQuickDialog
         title={plugin.title}
+        icon={pluginIcon(plugin)}
         installing={installing}
         choices={plugin.choices.map((choice) => ({
           ...choice,
@@ -201,7 +209,7 @@ export function EmployeeVocationalPluginDialog({
         removing ? 'confirm' : plugin.kind === 'panel' ? 'compact' : 'default'
       }
       pluginDetail={!removing}
-      icon={removing ? undefined : plugin.icon}
+      icon={pluginIcon(plugin)}
       onClose={close}
       blocked={plugin.saving && !plugin.opening}
       returnFocus={returnFocus}

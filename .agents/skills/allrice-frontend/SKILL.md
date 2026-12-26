@@ -30,6 +30,7 @@ description: 用于任何改动 AllRice 用户可见界面的 PR，包括插件�
 - AllRice 新增颜色、字号、间距、圆角、阴影使用所属区域现有 token。查 `packages/ui/src/tokens.css`、DSH 的 `design-platform.css` 与 `ui-*-tokens.css`；管理页另遵守 [管理端设计规范](../../../docs/development/admin-design-system.md)。缺 token 先列缺口，不任意造数值或修改上游同步文件，不宣称旧硬编码已清零。
 - 浮层及 portal 验证实际主题作用域：弹框、下拉、提示必须与所在区域一致；同时检查文字、边框、遮罩、焦点和禁用态。
 - 4.0 使用 [DSH 原生前端规范](../../../docs/development/allrice-4.0-dsh-ui.md) 和 `node scripts/dsh-ui-style-gate.mjs` 检查公开原语、CSS Modules 键与新增视觉值。继续保留真实宿主的视觉验收。
+- 职业技能、应用插件、MCP 服务及行业能力的卡片与详情统一使用 [AllRice Icon Engine](../../../docs/development/allrice-vocational-skill-icons.md)。以稳定标识选图，亮暗主题优先核对真实弹层，严禁硬编码单色灰底占位图标。
 
 ## AllRice 审美与交互品味红线（配合已装全局前端 Skills）
 
