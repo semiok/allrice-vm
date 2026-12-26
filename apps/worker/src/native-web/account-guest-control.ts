@@ -229,7 +229,7 @@ type Configuration = {
   host: DEntryAccountHostKey;
   employees: readonly AccountWorkspaceIdentity[];
   presets: readonly DEntryEmployeePresetSnapshot[];
-  seal: { runtimeDigest: string; bwrapSha256: string };
+  seal: { runtimeDigest: string; bwrapSha256: string; namespace?: true };
   plugins: PresetDefinition['plugins'];
   cliPath: string;
   reverseOrigin: string;

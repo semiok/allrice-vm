@@ -1,3 +1,5 @@
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
+import { verifySingleCompanyDatabase } from '@allrice/database/single-company';
 import { createProductionNativeModelExecution } from './person-vm/production-native-model-execution.js';
 import { createProductionPersonVmSources } from './person-vm/production-sources.js';
 import { createProductionPersonVmDeleteHttp } from './person-vm/production-delete-http.js';
@@ -226,6 +228,13 @@ const codexAuthorizationBroker = new CodexAuthorizationBroker(
 const serviceBuildIdentity = await startup.run('service_identity', (observe) =>
   readServiceBuildIdentity('worker', { bootId: startup.bootId, observe }),
 );
+if (singleCompanyAccountGuest()) {
+  if (process.platform !== 'linux' || serviceBuildIdentity?.version !== 2)
+    throw Error('OPS_SINGLE_COMPANY_INSTALLATION_REQUIRED');
+  await startup.run('single_company', () =>
+    verifySingleCompanyDatabase(AbortSignal.timeout(5_000)),
+  );
+}
 // The expected content ID comes from the reviewed deployment/image release,
 // not the manifest's own claim. Verify before any producer can consume work.
 const nativeArtifact = await startup.run('native_primary', (observe) =>

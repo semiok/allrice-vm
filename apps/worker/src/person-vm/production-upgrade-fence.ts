@@ -5,6 +5,8 @@ import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, join } from 'node:path';
 import { promisify } from 'node:util';
 import { PersonVmError, readLinuxProcesses } from '@allrice/person-vm';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
+import { verifyNamespaceGuestAbsent } from '@allrice/person-vm/namespace-runtime';
 
 const execute = promisify(execFile);
 
@@ -63,6 +65,8 @@ async function assertNoLinuxWorker(
   signal: AbortSignal,
   offlineVm?: OfflineVm,
 ) {
+  if (offlineVm && singleCompanyAccountGuest())
+    await verifyNamespaceGuestAbsent(offlineVm.vmId, signal);
   const expectedRoot = await realpath(diskRoot);
   for (const row of await readLinuxProcesses(signal, { environment: true })) {
     if (!row.live || row.pid === process.pid) continue;

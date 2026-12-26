@@ -264,7 +264,8 @@ export async function createStageAAccountGuest(
   const workspaces = createAccountEmployeeWorkspaces({
     lifetime,
     layout: linuxAccountEmployeeLayout,
-    provision: provisionLinuxAccountGuest,
+    provision: (employees, signal) =>
+      provisionLinuxAccountGuest(employees, signal, input.seal.namespace),
     register: (path) => ctx.workspaceRegistry.create(path),
     read: () => ctx.workspaceRegistry.list(),
   });

@@ -1,0 +1,553 @@
+#!/usr/bin/python3 -I
+"""Privileged launcher for one sealed Linux Account Guest.
+
+The Worker can select an account and a sealed launch plan. The operator
+owns the executable, artifact roots, subordinate IDs and the transient
+service. Guest programs never invoke this helper.
+"""
+from contextlib import contextmanager
+import fcntl
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import sys
+
+PATH = '/usr/sbin:/usr/bin:/sbin:/bin'
+POLICY = Path('/etc/allrice/storage.json')
+RUNTIME = Path('/run/allrice-account-namespaces')
+VM = re.compile(r'allrice-([a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12})(?:-web)?')
+DIGEST = r'[a-f0-9]{64}'
+BOOT = re.compile(r'[a-f0-9]{8}(?:-[a-f0-9]{4}){3}-[a-f0-9]{12}')
+UID_COUNT = 262144
+GUEST_ADDRESS = '127.0.0.1'
+RUNC = '/usr/sbin/runc'
+HELPER = '/usr/local/libexec/allrice-account-namespace'
+
+
+def require(condition):
+    if not condition:
+        raise ValueError('OPS_ACCOUNT_NAMESPACE_PROOF_FAILED')
+
+
+def run(*args, timeout=30, fds=()):
+    return subprocess.run(
+        list(map(str, args)), stdin=subprocess.DEVNULL,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, check=True,
+        env={'PATH': PATH, 'LANG': 'C.UTF-8'}, timeout=timeout, pass_fds=fds,
+    ).stdout.decode().strip()
+
+
+def trusted(path, directory):
+    candidate = Path(path)
+    require(candidate.is_absolute() and candidate.resolve(strict=True) == candidate)
+    for parent in (candidate, *candidate.parents):
+        found = parent.lstat()
+        require(found.st_uid == 0 and not found.st_mode & 0o022)
+    require(candidate.is_dir() if directory else candidate.is_file())
+    return candidate
+
+
+def policy(*, require_worker=True):
+    require(os.geteuid() == 0)
+    cfg = json.loads(trusted(POLICY, False).read_text())
+    if require_worker:
+        require(os.environ.get('SUDO_UID') == str(cfg['workerUid']))
+    isolation = cfg['accountGuestNamespace']
+    maximum_memory = isolation['maximumMemoryMiB']
+    roots = isolation['artifactRoots']
+    require(type(maximum_memory) is int and maximum_memory >= 512 and
+            isinstance(roots, list) and len(roots) > 0)
+    for root in roots:
+        trusted(root, True)
+    base = isolation['uidBase']
+    require(type(base) is int and 262144 <= base < (2**32 - UID_COUNT))
+    return cfg, isolation, base
+
+
+def create_runtime():
+    RUNTIME.mkdir(mode=0o711, exist_ok=True)
+    trusted(RUNTIME, True)
+    RUNTIME.chmod(0o711)
+
+
+@contextmanager
+def vm_lock(name):
+    create_runtime()
+    path = RUNTIME / (name + '.lock')
+    fd = os.open(path, os.O_CREAT | os.O_NOFOLLOW | os.O_RDWR, 0o600)
+    try:
+        info = os.fstat(fd)
+        require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
+def unit(name):
+    return 'allrice-account-namespace-' + name + '.service'
+
+
+def unit_state(name):
+    result = run('/usr/bin/systemctl', 'show', '--property=LoadState,ActiveState,SubState,MainPID,ControlGroup',
+                 '--', unit(name))
+    fields = dict(row.split('=', 1) for row in result.splitlines())
+    require(fields['LoadState'] in ('loaded', 'not-found'))
+    require(fields['MainPID'].isdigit())
+    return fields
+
+
+def is_running(fields):
+    return fields['ActiveState'] == 'active' and int(fields['MainPID']) > 1
+
+
+def prove_running(name, fields):
+    require(is_running(fields))
+    directory = RUNTIME / name
+    state = json.loads(run(RUNC, '--root', directory / 'runc', 'state', name))
+    require(state['id'] == name and state['status'] == 'running' and
+            Path(state['bundle']) == directory)
+    process = Path('/proc') / str(state['pid'])
+    parent_cgroup = fields['ControlGroup']
+    require(parent_cgroup == '/system.slice/' + unit(name))
+    require(any(line.startswith('0::' + parent_cgroup + '/guest/')
+                for line in (process / 'cgroup').read_text().splitlines()))
+    require((process / 'ns/net').stat().st_ino != Path('/proc/self/ns/net').stat().st_ino and
+            (process / 'ns/user').stat().st_ino != Path('/proc/self/ns/user').stat().st_ino)
+    return process
+
+
+def prove_stopped(name):
+    fields = unit_state(name)
+    require(fields['ActiveState'] in ('inactive', 'failed') and fields['MainPID'] == '0')
+    cgroup = fields['ControlGroup']
+    if cgroup:
+        require(cgroup == '/system.slice/' + unit(name))
+        events = Path('/sys/fs/cgroup' + cgroup) / 'cgroup.events'
+        require(not events.exists() or 'populated 0' in events.read_text().splitlines())
+
+
+def guest_mounts(plan, vm_id, cfg, isolation):
+    root = Path(cfg['diskRoot'])
+    account = root / 'mounts' / vm_id
+    require(account == account.resolve(strict=True))
+    work = [m for m in plan['mounts'] if m['guest'] == '/work']
+    require(len(work) == 1)
+    artifact_roots = [trusted(path, True) for path in isolation['artifactRoots']]
+    mount = {
+        'root': trusted(plan['rootImage'], False),
+        'agent': trusted(plan['agent'], False),
+    }
+    require(any(mount['root'].is_relative_to(root) for root in artifact_roots))
+    require(mount['agent'].name == 'allrice-namespace-agentd' and
+            any(mount['agent'].is_relative_to(root) for root in artifact_roots))
+    require(re.fullmatch(r'sha256_' + DIGEST + r'\.raw', mount['root'].name) is not None)
+    targets = set()
+    sources = set()
+    volumes = []
+    for item in plan['mounts']:
+        target = item['guest']
+        source = Path(item['host'])
+        require(re.fullmatch(r'/[A-Za-z0-9_./-]{1,200}', target) is not None and
+                str(Path(target)) == target and '..' not in Path(target).parts and
+                target not in targets and source not in sources)
+        targets.add(target)
+        sources.add(source)
+        if target == '/work':
+            require(item['type'] == 'DiskImage' and item['readonly'] is False)
+            require(source == account / 'work-4.1.ext4' and plan['workDisk']['hostPath'] == str(source))
+        else:
+            require(item['readonly'] is True and any(source.is_relative_to(root) for root in artifact_roots))
+            source = trusted(source, item['type'] == 'Bind')
+            require(re.fullmatch(
+                r'/opt/(?:allrice/(?:dsh/' + DIGEST + r'|command-memory/' + DIGEST +
+                r'|readonly-volume-probe)|(?:science|refdata)/[A-Za-z0-9_-]+)', target
+            ) is not None)
+        require(item['type'] in ('Bind', 'DiskImage') and
+                type(item['noexec']) is bool)
+        volumes.append((target, source, item))
+    return mount, volumes
+
+
+def device_number(device):
+    return f'{os.major(device)}:{os.minor(device)}'
+
+
+def same_loop_backing(loop, identity):
+    rows = json.loads(run('/usr/sbin/losetup', '--list', '--json', '--output',
+                          'NAME,BACK-INO,BACK-MAJ:MIN', '--', loop))['loopdevices']
+    return len(rows) == 1 and rows[0]['name'] == loop and (
+        str(rows[0]['back-ino']), rows[0]['back-maj:min']
+    ) == identity
+
+
+def image_mount(fd, target, *, readonly, noexec):
+    target.mkdir()
+    backing = os.fstat(fd)
+    identity = (str(backing.st_ino), device_number(backing.st_dev))
+    loop = run('/usr/sbin/losetup', '--find', '--show',
+               *(['--read-only'] if readonly else []), f'/proc/self/fd/{fd}', fds=(fd,))
+    require(re.fullmatch(r'/dev/loop[0-9]+', loop) is not None and same_loop_backing(loop, identity))
+    flags = ['nosuid', 'nodev', 'ro,noload' if readonly else 'rw']
+    if noexec:
+        flags.append('noexec')
+    try:
+        run('/usr/bin/mount', '-i', '-t', 'ext4', '-o', ','.join(flags), '--', loop, target)
+        require(os.stat(loop).st_rdev == target.stat().st_dev)
+        run('/usr/bin/mount', '--make-private', '--', target)
+        return {'device': device_number(target.stat().st_dev), 'loop': loop, 'backing': list(identity)}
+    finally:
+        require(same_loop_backing(loop, identity))
+        # While mounted, detach marks this exact loop for autoclear after umount.
+        run('/usr/sbin/losetup', '--detach', loop)
+
+
+def mount_work_disk(source, target, *, uid, expected, noexec):
+    anchor = os.open(source.parent, os.O_PATH | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        require(Path(os.readlink(f'/proc/self/fd/{anchor}')) == source.parent)
+        fd = os.open(source.name, os.O_RDWR | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=anchor)
+        try:
+            info = os.fstat(fd)
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == uid and info.st_nlink == 1 and
+                    stat.S_IMODE(info.st_mode) == 0o600 and info.st_dev == os.fstat(anchor).st_dev and
+                    str(info.st_dev) == expected['device'] and str(info.st_ino) == expected['inode'])
+            mount_ids = [
+                re.search(r'^mnt_id:\s*(\d+)$', Path(f'/proc/self/fdinfo/{entry}').read_text(), re.M)
+                for entry in (anchor, fd)
+            ]
+            require(all(mount_ids) and mount_ids[0][1] == mount_ids[1][1])
+            return image_mount(fd, target, readonly=False, noexec=noexec)
+        finally:
+            os.close(fd)
+    finally:
+        os.close(anchor)
+
+
+def verify_guest_mounts(name, boot):
+    directory = trusted(RUNTIME / name, True)
+    require(trusted(directory / 'boot', False).read_text() == boot)
+    process = prove_running(name, unit_state(name))
+    expected = json.loads(trusted(directory / 'mounts', False).read_text())
+    actual = {}
+    for row in (process / 'mountinfo').read_text().splitlines():
+        fields = row.split(' - ', 1)[0].split()
+        if fields[4] in expected:
+            require(fields[4] not in actual)
+            actual[fields[4]] = fields[2]
+    require(actual.keys() == expected.keys())
+    for guest, proof in expected.items():
+        require(actual[guest] == proof['device'] and
+                same_loop_backing(proof['loop'], tuple(proof['backing'])))
+
+
+def sockets(directory, cfg, base):
+    host = directory / 'host'
+    host.mkdir(mode=0o700)
+    os.chown(host, cfg['workerUid'], cfg['workerGid'])
+    run('/usr/bin/setfacl', '-m', f'u:{base}:x', host)
+    guest = directory / 'guest'
+    guest.mkdir(mode=0o700)
+    os.chown(guest, base, base)
+    run('/usr/bin/setfacl', '-m', f'u:{cfg["workerUid"]}:x', guest)
+
+
+def bind(source, target, flags, *, idmap=False):
+    return {'destination': target, 'type': 'bind', 'source': str(source),
+            'options': ['bind', 'nosuid', 'nodev', *flags, *(['idmap'] if idmap else [])]}
+
+
+def runc_configuration(name, directory, base, isolation, mounts, options, memory):
+    mapping = [{'containerID': 0, 'hostID': base, 'size': UID_COUNT}]
+    caps = [
+        'CAP_SYS_ADMIN', 'CAP_SETUID', 'CAP_SETGID', 'CAP_CHOWN', 'CAP_DAC_OVERRIDE',
+        'CAP_FOWNER', 'CAP_SYS_CHROOT', 'CAP_KILL', 'CAP_SETFCAP', 'CAP_NET_ADMIN',
+    ]
+    return {
+        'ociVersion': '1.2.0',
+        'root': {'path': str(directory / 'rootfs'), 'readonly': False},
+        'hostname': 'allrice-account',
+        'process': {
+            'terminal': False, 'user': {'uid': 0, 'gid': 0},
+            'cwd': '/', 'args': ['/run/allrice-namespace-agentd'],
+            'env': [
+                'ALLRICE_CARRIER_PORTS=' + json.dumps(options, separators=(',', ':')),
+                'PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin',
+                'HOME=/root', 'LANG=C.UTF-8',
+            ],
+            'noNewPrivileges': True,
+            'capabilities': {k: caps for k in ('bounding', 'effective', 'permitted')},
+            'apparmorProfile': isolation['apparmorProfile'],
+        },
+        'mounts': mounts,
+        'hooks': {'createRuntime': [{
+            'path': HELPER, 'args': [HELPER, 'delegate', name], 'timeout': 5,
+        }]},
+        'linux': {
+            'uidMappings': mapping, 'gidMappings': mapping,
+            'cgroupsPath': '/system.slice/' + unit(name) + '/guest',
+            'namespaces': [{'type': ns} for ns in ('pid', 'network', 'ipc', 'uts', 'mount', 'user', 'cgroup')],
+            'rootfsPropagation': 'rprivate',
+            'seccomp': {
+                'defaultAction': 'SCMP_ACT_ALLOW',
+                'architectures': ['SCMP_ARCH_AARCH64'],
+                'syscalls': [{'action': 'SCMP_ACT_ERRNO', 'names': [
+                    'bpf', 'io_uring_setup', 'perf_event_open', 'userfaultfd',
+                    'keyctl', 'add_key', 'request_key', 'swapon', 'swapoff',
+                ]}],
+            },
+            'resources': {
+                'devices': [{'allow': False, 'access': 'rwm'}],
+                'memory': {'limit': memory * 1024**2, 'swap': memory * 1024**2},
+            },
+        },
+    }
+
+
+def delegate_cgroup(name, base):
+    # runc executes this hook before launching the payload. Only the cgroup
+    # directory and kernel-defined delegation files pass to the mapped root.
+    path = Path('/sys/fs/cgroup/system.slice') / unit(name) / 'guest'
+    require(path == path.resolve(strict=True))
+    for entry in ('', 'cgroup.procs', 'cgroup.subtree_control', 'cgroup.threads'):
+        os.chown(path / entry, base, base, follow_symlinks=False)
+
+
+def setup(name, vm_id, plan, cfg, isolation, base):
+    prove_stopped(name)
+    paths, volumes = guest_mounts(plan, vm_id, cfg, isolation)
+    require(plan['gateway'] in (None, '127.0.0.1'))
+    memory = plan['memoryMiB']
+    require(type(memory) is int and 512 <= memory <= isolation['maximumMemoryMiB'])
+    ports = plan['webPorts']
+    require(isinstance(ports, list) and len(ports) <= 256 and
+            all(type(port) is int and 1024 <= port <= 65535 for port in ports) and
+            len(ports) == len(set(ports)))
+    gateway_port = plan['gatewayPort']
+    require(gateway_port is None or (type(gateway_port) is int and 1024 <= gateway_port <= 65535))
+    require((gateway_port is None) == (plan['gateway'] is None))
+    directory = RUNTIME / name
+    boot = plan['bootId']
+    require(BOOT.fullmatch(boot) is not None)
+    if directory.exists():
+        # The previous PID namespace is proven empty under the same lock.
+        stop(name)
+    directory.mkdir(mode=0o711)
+    directory.chmod(0o711)
+    (directory / 'boot').write_text(boot)
+    # Each boot gets a fresh writable system image. All account state
+    # remains on the independently sealed, encrypted work image.
+    account = Path(cfg['diskRoot']) / 'mounts' / vm_id
+    image = account / ('.namespace-system-' + boot + '.ext4')
+    fd = os.open(image, os.O_RDWR | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        info = os.fstat(fd)
+        (directory / 'system-image').write_text(json.dumps([str(image), info.st_dev, info.st_ino]))
+        run('/usr/bin/cp', '--reflink=auto', '--sparse=always', '--', paths['root'],
+            f'/proc/self/fd/{fd}', timeout=90, fds=(fd,))
+        require(os.stat(image, follow_symlinks=False) == os.fstat(fd))
+        system = image_mount(fd, directory / 'system', readonly=False, noexec=False)
+        # The loop device holds this inode until unmount. A host crash then
+        # reclaims it without depending on markers under /run.
+        image.unlink()
+    finally:
+        os.close(fd)
+    old_mask = os.umask(0o022)
+    try:
+        for target, _, _ in volumes:
+            path = directory / 'system' / target[1:]
+            require(path == path.resolve())
+            path.mkdir(mode=0o755, parents=True, exist_ok=True)
+    finally:
+        os.umask(old_mask)
+    rootfs = directory / 'rootfs'
+    rootfs.mkdir()
+    run('/usr/bin/mount', '--bind', '-o', f'X-mount.idmap=b:0:{base}:{UID_COUNT}',
+        '--', directory / 'system', rootfs)
+    owner = rootfs.stat()
+    require(owner.st_uid == base and owner.st_gid == base)
+    run('/usr/bin/mount', '--make-private', '--', rootfs)
+    mounts = [
+        {'destination': '/proc', 'type': 'proc', 'source': 'proc',
+         'options': ['nosuid', 'nodev', 'noexec']},
+        {'destination': '/dev', 'type': 'tmpfs', 'source': 'tmpfs',
+         'options': ['nosuid', 'strictatime', 'mode=755']},
+        {'destination': '/dev/pts', 'type': 'devpts', 'source': 'devpts',
+         'options': ['nosuid', 'noexec', 'newinstance', 'ptmxmode=0666', 'mode=0620', 'gid=5']},
+        {'destination': '/dev/shm', 'type': 'tmpfs', 'source': 'tmpfs',
+         'options': ['nosuid', 'nodev', 'noexec', 'mode=1777', 'size=64m']},
+        {'destination': '/sys', 'type': 'tmpfs', 'source': 'tmpfs',
+         'options': ['nosuid', 'nodev', 'noexec', 'mode=755']},
+        {'destination': '/sys/fs/cgroup', 'type': 'cgroup', 'source': 'cgroup',
+         'options': ['nosuid', 'nodev', 'noexec', 'rw']},
+        {'destination': '/run', 'type': 'tmpfs', 'source': 'tmpfs',
+         'options': ['nosuid', 'nodev', 'mode=755']},
+        {'destination': '/tmp', 'type': 'tmpfs', 'source': 'tmpfs',
+         'options': ['nosuid', 'nodev', 'mode=1777']},
+    ]
+    mounted_images = {'/': system}
+    for index, (target, source, item) in enumerate(volumes):
+        if item['type'] == 'DiskImage':
+            volume = directory / ('volume-' + str(index))
+            if target == '/work':
+                mounted_images[target] = mount_work_disk(
+                    source, volume, uid=cfg['workerUid'], expected=plan['workDisk'], noexec=item['noexec'])
+            else:
+                fd = os.open(source, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+                try:
+                    mounted_images[target] = image_mount(fd, volume, readonly=True, noexec=item['noexec'])
+                finally:
+                    os.close(fd)
+            source = volume
+        flags = ['ro' if item['readonly'] else 'rw']
+        if item['noexec']:
+            flags.append('noexec')
+        # Signed directory trees are already publicly readable inside the
+        # guest and immutable. Only ext4 images need mapped inode owners.
+        mounts.append(bind(source, target, flags, idmap=item['type'] == 'DiskImage'))
+    sockets(directory, cfg, base)
+    mounts += [
+        bind(paths['agent'], '/run/allrice-namespace-agentd', ['ro']),
+        bind(directory / 'host', '/run/allrice-carrier/host', ['ro']),
+        bind(directory / 'guest', '/run/allrice-carrier/guest', ['rw']),
+    ]
+    (directory / 'mounts').write_text(json.dumps(mounted_images))
+    options = {
+        'guest_address': GUEST_ADDRESS,
+        'gateway': f"127.0.0.1:{gateway_port}" if gateway_port else None,
+        'web': ports,
+    }
+    spec = directory / 'config.json'
+    with spec.open('x') as out:
+        json.dump(runc_configuration(name, directory, base, isolation, mounts, options, memory), out)
+    (directory / 'memory').write_text(str(memory))
+    return str(directory)
+
+
+def stop(name, boot=None):
+    directory = RUNTIME / name
+    if boot is not None:
+        if not directory.exists():
+            prove_stopped(name)
+            return
+        require(trusted(directory / 'boot', False).read_text() == boot)
+    fields = unit_state(name)
+    if fields['LoadState'] == 'loaded':
+        run('/usr/bin/systemctl', 'stop', '--', unit(name))
+        if unit_state(name)['ActiveState'] == 'failed':
+            run('/usr/bin/systemctl', 'reset-failed', '--', unit(name))
+    prove_stopped(name)
+    if not directory.exists():
+        return
+    trusted(directory, True)
+    state = directory / 'runc' / name
+    if state.exists():
+        run(RUNC, '--root', directory / 'runc', 'delete', '--force', name)
+    for path in sorted(directory.glob('volume-*'), reverse=True) + [directory / 'rootfs', directory / 'system']:
+        if os.path.ismount(path):
+            run('/usr/bin/umount', '-i', '--', path)
+    for path in directory.iterdir():
+        require(not os.path.ismount(path))
+    marker = directory / 'system-image'
+    if marker.exists():
+        path, device, inode = json.loads(trusted(marker, False).read_text())
+        image = Path(path)
+        if image.exists():
+            info = image.lstat()
+            require(stat.S_ISREG(info.st_mode) and info.st_uid == 0 and info.st_nlink == 1 and
+                    (info.st_dev, info.st_ino) == (device, inode))
+            image.unlink()
+    shutil.rmtree(directory)
+
+
+def read_plan():
+    data = sys.stdin.buffer.read(64 * 1024 + 1)
+    require(0 < len(data) <= 64 * 1024)
+    return json.loads(data)
+
+
+def main():
+    action, *args = sys.argv[1:]
+    cfg, isolation, base = policy(require_worker=action != 'delegate')
+    if action == 'delegate':
+        require('SUDO_UID' not in os.environ)
+        require(len(args) == 1 and VM.fullmatch(args[0]) is not None)
+        delegate_cgroup(args[0], base)
+        return
+    if action == 'preflight':
+        require(not args)
+        require(os.uname().machine == 'aarch64')
+        for candidate in (RUNC, '/usr/bin/bwrap', '/usr/bin/setfacl', '/usr/sbin/losetup'):
+            trusted(candidate, False)
+        require(re.fullmatch(r'allrice-account-namespace(?:-[a-z0-9-]+)?', isolation['apparmorProfile']))
+        require(isolation['apparmorProfile'] + ' (enforce)' in
+                Path('/sys/kernel/security/apparmor/profiles').read_text().splitlines())
+        features = json.loads(run(RUNC, 'features'))
+        require(features['linux']['seccomp']['enabled'] and
+                features['linux']['mountExtensions']['idmap']['enabled'])
+        require('memory' in Path('/sys/fs/cgroup/cgroup.controllers').read_text().split())
+        require(int(Path('/proc/sys/user/max_user_namespaces').read_text()) > 0)
+        print(json.dumps({'protocol': 'allrice-account-namespace-v1'}))
+        return
+    if action == 'inventory':
+        require(not args)
+        create_runtime()
+        active = {path.name for path in RUNTIME.iterdir() if VM.fullmatch(path.name)}
+        units = run('/usr/bin/systemctl', 'list-units', '--all', '--no-legend', '--plain',
+                    'allrice-account-namespace-*.service')
+        for row in units.splitlines():
+            label = row.split()[0]
+            name = label.removeprefix('allrice-account-namespace-').removesuffix('.service')
+            if VM.fullmatch(name) and is_running(unit_state(name)):
+                active.add(name)
+        print(json.dumps(sorted(active)))
+        return
+    require(len(args) == 1 and VM.fullmatch(args[0]) is not None)
+    name = args[0]
+    vm_id = VM.fullmatch(name)[1]
+    with vm_lock(name):
+        if action == 'setup':
+            print(setup(name, vm_id, read_plan(), cfg, isolation, base))
+        elif action == 'start':
+            directory = trusted(RUNTIME / name, True)
+            require(trusted(directory / 'boot', False).read_text() == read_plan()['bootId'])
+            trusted(directory / 'config.json', False)
+            memory = int(trusted(directory / 'memory', False).read_text())
+            require(512 <= memory <= isolation['maximumMemoryMiB'])
+            prove_stopped(name)
+            run('/usr/bin/systemd-run', '--quiet', '--collect', '--unit=' + unit(name),
+                '--property=Type=exec', '--property=Delegate=yes',
+                '--property=DelegateSubgroup=supervisor', '--property=KillMode=control-group',
+                '--property=TimeoutStopSec=15s', '--property=CPUQuota=200%',
+                '--property=MemoryMax=' + str(memory) + 'M',
+                RUNC, '--root', directory / 'runc', 'run', '--bundle', directory, name)
+        elif action == 'status':
+            state = unit_state(name)
+            if is_running(state):
+                prove_running(name, state)
+                print('running')
+            else:
+                prove_stopped(name)
+                print('stopped')
+        elif action == 'verify-mounts':
+            verify_guest_mounts(name, read_plan()['bootId'])
+        elif action == 'stop-owned':
+            stop(name, read_plan()['bootId'])
+        elif action == 'reap':
+            prove_stopped(name)
+            stop(name)
+        else:
+            raise ValueError('OPS_ACCOUNT_NAMESPACE_ACTION_INVALID')
+
+
+if __name__ == '__main__':
+    os.umask(0o077)
+    try:
+        main()
+    except (OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError, IndexError):
+        print('OPS_ACCOUNT_NAMESPACE_PROOF_FAILED', file=sys.stderr)
+        sys.exit(1)

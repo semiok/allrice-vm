@@ -13,6 +13,7 @@ import {
   linuxAccountWorkspaceUid,
   provisionLinuxEmployeeHostLayout,
   provisionLinuxEmployeeLayout,
+  type LinuxEmployeeRuntimeSeal,
 } from './linux-employee-layout.ts';
 
 /** The roster supplies UUIDs from PG. Stable IDs keep retained workspace
@@ -37,17 +38,21 @@ export function linuxAccountEmployeeLayout(employeeId: string) {
 export async function provisionLinuxAccountGuest(
   employeeIds: readonly string[],
   signal?: AbortSignal,
+  namespace = false,
 ) {
   const layouts = employeeIds.map(linuxAccountEmployeeLayout);
   if (!layouts.length)
-    provisionLinuxEmployeeHostLayout(signal ?? new AbortController().signal);
+    provisionLinuxEmployeeHostLayout(
+      signal ?? new AbortController().signal,
+      namespace,
+    );
   if (
     new Set(layouts.map(({ previousAccountUid }) => previousAccountUid))
       .size !== layouts.length
   )
     throw Error('ACCOUNT_GUEST_EMPLOYEE_UID_CONFLICT');
   for (const layout of layouts)
-    await provisionLinuxEmployeeLayout(layout, signal);
+    await provisionLinuxEmployeeLayout(layout, signal, namespace);
 }
 
 type CurrentSession = Readonly<{
@@ -123,7 +128,7 @@ async function confirmPageTerminalAuthority(
  * its principal revocation signal and namespace until actual join. */
 export function createLinuxAccountGuest(input: {
   binding: PersonVmBinding;
-  seal: { runtimeDigest: string; bwrapSha256: string };
+  seal: LinuxEmployeeRuntimeSeal;
   authority: AccountGuestAuthority;
   lifetime: AbortSignal;
 }) {

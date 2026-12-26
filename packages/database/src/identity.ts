@@ -1,3 +1,9 @@
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
+import {
+  existingSingleCompanyForBootstrap,
+  isSingleCompanyLimitViolation,
+  SingleCompanyLimitError,
+} from './single-company.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import type postgres from 'postgres';
 import {
@@ -262,6 +268,7 @@ export async function ensureBootstrapPortalPrincipal(
     organizationName: string;
     workspaceSlug: string;
     workspaceName: string;
+    managedCompany?: true;
     email: string;
     displayName: string;
     role: Role;
@@ -277,50 +284,70 @@ export async function ensureBootstrapPortalPrincipal(
   const passwordHash = await hashPassword(
     input.login?.password ?? randomBytes(32).toString('base64url'),
   );
-  return sql.begin(async (transaction) => {
-    await transaction`select pg_advisory_xact_lock(hashtext(${`portal-principal:${email}`}))`;
-    const organizations = await transaction<{ id: string }[]>`
-      insert into allrice_organizations (slug, name)
-      values (${input.organizationSlug}, ${input.organizationName})
-      on conflict (slug) do nothing
+  return sql
+    .begin(async (transaction) => {
+      await transaction`select pg_advisory_xact_lock(hashtext(${`portal-principal:${email}`}))`;
+      const singleCompany = singleCompanyAccountGuest();
+      if (
+        singleCompany &&
+        (input.organizationSlug === 'allrice-platform' ||
+          input.workspaceSlug !== 'default')
+      )
+        throw Error('OPS_SINGLE_COMPANY_BOOTSTRAP_CONFLICT');
+      const existing = singleCompany
+        ? await existingSingleCompanyForBootstrap(
+            transaction,
+            input.organizationSlug,
+          )
+        : undefined;
+      const managed = singleCompany || input.managedCompany;
+      const organizations = existing
+        ? []
+        : await transaction<{ id: string }[]>`
+      insert into allrice_organizations (slug, name${managed ? transaction`, managed_employee_roster` : transaction``})
+      values (${input.organizationSlug}, ${input.organizationName}${managed ? transaction`, true` : transaction``})
+      ${singleCompany ? transaction`on conflict do nothing` : transaction`on conflict (slug) do nothing`}
       returning id
     `;
-    const [organization] = await transaction<{ id: string }[]>`
+      const [organization] = await transaction<{ id: string }[]>`
       select id from allrice_organizations where slug=${input.organizationSlug} and archived_at is null`;
-    if (!organization) throw new IdentityError('authorization_denied');
+      if (!organization) throw new IdentityError('authorization_denied');
 
-    await transaction<{ id: string }[]>`
+      await transaction<{ id: string }[]>`
       insert into allrice_workspaces (organization_id, slug, name)
       values (${organization.id}, ${input.workspaceSlug}, ${input.workspaceName})
       on conflict (organization_id, slug) do nothing
       returning id
     `;
-    const [workspace] = await transaction<{ id: string }[]>`
+      const [workspace] = await transaction<{ id: string }[]>`
       select id from allrice_workspaces where organization_id=${organization.id}
         and slug=${input.workspaceSlug} and archived_at is null`;
-    if (!workspace) throw new IdentityError('authorization_denied');
+      if (!workspace) throw new IdentityError('authorization_denied');
+      if (managed && organizations.length > 0)
+        await transaction`update allrice_organizations
+        set default_workspace_id=${workspace.id} where id=${organization.id}`;
 
-    const existingUsers = await transaction<UserRow[]>`
+      const existingUsers = await transaction<UserRow[]>`
       select id, email, display_name, password_hash, status
       from allrice_users where email = ${email}
       for share
     `;
-    let user = existingUsers[0];
-    if (!user) {
-      const users = await transaction<UserRow[]>`
+      let user = existingUsers[0];
+      if (!user) {
+        const users = await transaction<UserRow[]>`
         insert into allrice_users (email, username, display_name, password_hash, status)
         values (${email}, ${username}, ${input.displayName}, ${passwordHash}, 'active')
         returning id, email, display_name, password_hash, status
       `;
-      user = users[0];
-    } else if (user.status !== 'active')
-      throw new IdentityError('authentication_failed');
-    if (!user) throw new Error('portal user provisioning failed');
+        user = users[0];
+      } else if (user.status !== 'active')
+        throw new IdentityError('authentication_failed');
+      if (!user) throw new Error('portal user provisioning failed');
 
-    // Provision only a new principal / new tenant. Existing member removal,
-    // deactivation and role changes are authoritative, including across login.
-    if (!existingUsers.length || organizations.length)
-      await transaction`
+      // Provision only a new principal / new tenant. Existing member removal,
+      // deactivation and role changes are authoritative, including across login.
+      if (!existingUsers.length || organizations.length)
+        await transaction`
       insert into allrice_memberships (
         organization_id, workspace_id, user_id, role, active
       ) values (
@@ -330,30 +357,35 @@ export async function ensureBootstrapPortalPrincipal(
       do nothing
     `;
 
-    const [membership] = await transaction`
+      const [membership] = await transaction`
       select id from allrice_memberships where organization_id=${organization.id}
         and user_id=${user.id} and active
         and (workspace_id is null or workspace_id=${workspace.id}) limit 1`;
-    if (!membership) throw new IdentityError('authorization_denied');
-    // Only bootstrap events provision inheritance; repeat login is not a grant writer.
-    if (!existingUsers.length || organizations.length)
-      await synchronizeTenantMembershipAccess(transaction, {
-        organizationId: organization.id,
-        workspaceId: null,
-        personIds: [user.id],
-      });
+      if (!membership) throw new IdentityError('authorization_denied');
+      // Only bootstrap events provision inheritance; repeat login is not a grant writer.
+      if (!existingUsers.length || organizations.length)
+        await synchronizeTenantMembershipAccess(transaction, {
+          organizationId: organization.id,
+          workspaceId: null,
+          personIds: [user.id],
+        });
 
-    return {
-      user: {
-        id: user.id,
-        email: user.email,
-        displayName: user.display_name,
-      },
-      organizationId: organization.id,
-      workspaceId: workspace.id,
-      created: existingUsers.length === 0,
-    };
-  });
+      return {
+        user: {
+          id: user.id,
+          email: user.email,
+          displayName: user.display_name,
+        },
+        organizationId: organization.id,
+        workspaceId: workspace.id,
+        created: existingUsers.length === 0,
+      };
+    })
+    .catch((error: unknown) => {
+      if (isSingleCompanyLimitViolation(error))
+        throw new SingleCompanyLimitError();
+      throw error;
+    });
 }
 
 export async function login(
@@ -475,7 +507,7 @@ export async function getLegacyPortalAccount(input: {
 type PlatformSessionSql =
   ReturnType<typeof getDatabase> | postgres.TransactionSql;
 
-/** Server-owned control-plane scope, without granting any company membership. */
+/** Server-owned scope for the installation's configured administrators. */
 export async function getPlatformPortalAccount(input: { email: string }) {
   return readPlatformPortalAccount(input, getDatabase());
 }
@@ -496,8 +528,14 @@ async function readPlatformPortalAccount(
     cross join allrice_organizations o
     join allrice_workspaces w on w.organization_id=o.id
     where lower(u.email)=${EmailSchema.parse(input.email)} and u.status='active'
-      and o.slug='allrice-platform' and o.archived_at is null
-      and w.slug='control-plane' and w.archived_at is null`;
+      and o.archived_at is null and w.archived_at is null
+      ${
+        singleCompanyAccountGuest()
+          ? sql`and w.id=o.default_workspace_id and not exists (
+            select 1 from allrice_organizations other where other.id<>o.id
+          )`
+          : sql`and o.slug='allrice-platform' and w.slug='control-plane'`
+      }`;
   if (
     !row ||
     !(await isPlatformAdmin({ actor: { type: 'user', id: row.id } }, sql))
@@ -506,7 +544,7 @@ async function readPlatformPortalAccount(
   return row;
 }
 
-/** Admin sessions always use the hidden control plane, never a company selector. */
+/** The installation chooses the admin scope. The login grants no tenant role. */
 export async function authenticatePlatformSession(
   token: string,
   signal?: AbortSignal,

@@ -1458,6 +1458,7 @@ async function readCandidateVmHost(
   artifactId: string,
   release: ReleaseSource,
   lane: Awaited<ReturnType<typeof readDEntryCutoverState>>,
+  forResign = false,
 ) {
   const requiresAccountLaunch = lane !== 'legacy';
   const approved = currentDshNativeControlArtifact();
@@ -1478,6 +1479,8 @@ async function readCandidateVmHost(
     if (requiresAccountLaunch) throw Error('vm_candidate_host_configuration');
     return null;
   }
+  if (forResign && sealed.configuration.native.namespaceAgentd)
+    throw Error('DSH_NATIVE_RESIGN_ACCOUNT_NAMESPACE_UNAVAILABLE');
   const host = makeReleaseVmHost(sealed.configuration, lane);
   const { native, lifecycle, profiles, verifyAccountLaunch } = host;
   await verifyProductionPersonVmHostArtifacts(
@@ -1601,6 +1604,7 @@ function retainedVmHost(host: CandidateVmHost, dshVersion?: string) {
     ) {
       return {
         ...native,
+        ...(native.namespaceAgentd && { namespace: true as const }),
         memoryMiB:
           session.lane === 'account'
             ? profiles.resolve(session.organizationId).memoryMiB
@@ -1878,6 +1882,27 @@ function assertForwardResign(
     throw Error('DSH_NATIVE_RESIGN_GENERATION');
 }
 
+async function readHardwareResignHosts(
+  options: ManagedResignOptions,
+  primary?: ReleasePrimary,
+) {
+  const old = await readPreviousResignHost(
+    options.previous,
+    options.previousGeneration,
+    AbortSignal.timeout(120_000),
+  );
+  if (old.configuration.native.namespaceAgentd)
+    throw Error('DSH_NATIVE_RESIGN_ACCOUNT_NAMESPACE_UNAVAILABLE');
+  const lane = await readDEntryCutoverState(options.sql ?? getDatabase());
+  const previous = makeReleaseVmHost(old.configuration, lane);
+  const current = primary ?? options.committedPrimary;
+  const host = current
+    ? await readCandidateVmHost(current.artifactId, options.release, lane, true)
+    : previous;
+  if (!host) throw Error('DSH_NATIVE_RESIGN_HOST_REQUIRED');
+  return { old, previous, current, host };
+}
+
 /** This is eligibility for an explicit stop, never a release verification. */
 export async function planPersonVmReleaseResign(
   primary: ReleasePrimary,
@@ -1885,20 +1910,12 @@ export async function planPersonVmReleaseResign(
 ) {
   assertForwardResign(primary, options.previousGeneration);
   const sql = options.sql ?? getDatabase();
+  const { old: previous, host } = await readHardwareResignHosts(
+    options,
+    primary,
+  );
   const inventory = options.dEntryRetention ?? dEntryNativeRetentionManifest;
   const roster = await readResignRoster(sql, inventory, false);
-  const previous = await readPreviousResignHost(
-    options.previous,
-    options.previousGeneration,
-    AbortSignal.timeout(120_000),
-  );
-  const lane = await readDEntryCutoverState(sql);
-  const host = await readCandidateVmHost(
-    primary.artifactId,
-    options.release,
-    lane,
-  );
-  if (!host) throw Error('DSH_NATIVE_RESIGN_HOST_REQUIRED');
   assertResignStorageCustody(
     previous.configuration.disk,
     host.configuration.disk,
@@ -2596,15 +2613,12 @@ async function runStoppedResign(
   action: 'apply' | 'rollback' | 'inspect-rollback',
   primary?: ReleasePrimary,
   preparedGroups?: Awaited<ReturnType<typeof readResignInventory>>,
+  verifiedHosts?: Awaited<ReturnType<typeof readHardwareResignHosts>>,
 ) {
   const sql = options.sql ?? getDatabase();
   const inventory = options.dEntryRetention ?? dEntryNativeRetentionManifest;
-  const lane = await readDEntryCutoverState(sql);
-  const old = await readPreviousResignHost(
-    options.previous,
-    options.previousGeneration,
-    AbortSignal.timeout(120_000),
-  );
+  const { old, previous, current, host } =
+    verifiedHosts ?? (await readHardwareResignHosts(options, primary));
   const assertPreviousJournal = async () => {
     assertNativeJournalContractCovers(
       old.journalContract,
@@ -2612,12 +2626,6 @@ async function runStoppedResign(
     );
   };
   await assertPreviousJournal();
-  const previous = makeReleaseVmHost(old.configuration, lane);
-  const current = primary ?? options.committedPrimary;
-  const host = current
-    ? await readCandidateVmHost(current.artifactId, options.release, lane)
-    : previous;
-  if (!host) throw Error('DSH_NATIVE_RESIGN_HOST_REQUIRED');
   if (current)
     assertResignStorageCustody(
       previous.configuration.disk,
@@ -2941,6 +2949,7 @@ export async function applyPersonVmReleaseResign(
   options: ManagedResignOptions,
 ) {
   assertForwardResign(primary, options.previousGeneration);
+  const verifiedHosts = await readHardwareResignHosts(options, primary);
   const prepared = await readResignInventory(
     primary.generation,
     options.sql ?? getDatabase(),
@@ -2960,6 +2969,7 @@ export async function applyPersonVmReleaseResign(
     'apply',
     primary,
     prepared,
+    verifiedHosts,
   );
   const checked = await checkRelease(
     primary,

@@ -1,4 +1,6 @@
 import { makeHealthResponse } from '@allrice/contracts';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
+import { verifySingleCompanyDatabase } from '@allrice/database/single-company';
 import {
   pingDatabase,
   readServiceBuildIdentity,
@@ -12,8 +14,14 @@ export const runtime = 'nodejs';
 
 export async function GET() {
   try {
-    await pingDatabase();
+    const singleCompany = singleCompanyAccountGuest();
+    if (!singleCompany) await pingDatabase();
     const identity = await readServiceBuildIdentity('web');
+    if (singleCompany) {
+      if (process.platform !== 'linux' || identity?.version !== 2)
+        throw Error('OPS_SINGLE_COMPANY_INSTALLATION_REQUIRED');
+      await verifySingleCompanyDatabase(AbortSignal.timeout(5_000));
+    }
     const maintenance = await readDevMaintenance();
     return Response.json(
       {

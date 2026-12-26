@@ -52,31 +52,45 @@ function initialize(config, io = fs, run = cp.execFileSync) {
       .split('\n')
       .slice(1)
       .some((line) => line.split(/\s+/)[0] === swapFile);
-  io.mkdirSync(path.dirname(swapFile), { recursive: true, mode: 0o700 });
-  if (
-    config.protectedCommandMemory === true &&
-    io.realpathSync(path.dirname(swapFile)) !== path.dirname(swapFile)
-  )
-    throw Error('invalid_memory_swap_directory');
-  let stat;
-  try {
-    stat = io.lstatSync(swapFile);
-  } catch (error) {
-    if (error.code !== 'ENOENT') throw error;
-  }
-  if (
-    stat &&
-    (!stat.isFile() || stat.isSymbolicLink() || stat.size !== policy.swapBytes)
-  )
-    throw Error('existing_swap_file_invalid');
-  if (!stat) {
-    run('fallocate', ['-l', String(policy.swapBytes), swapFile]);
+  const namespaceMemory = config.namespaceMemory === true;
+  if (namespaceMemory) {
+    // The dedicated host cgroup owns the hard limit. There is no per-guest
+    // kernel swap device in a Linux process namespace.
+    if (
+      read(path.join(cgroupRoot, 'memory.max')) !==
+        String(config.platformPhysicalBytes) ||
+      read(path.join(cgroupRoot, 'memory.swap.max')) !== '0'
+    )
+      throw Error('namespace_memory_limit_not_observed');
+  } else {
+    io.mkdirSync(path.dirname(swapFile), { recursive: true, mode: 0o700 });
+    if (
+      config.protectedCommandMemory === true &&
+      io.realpathSync(path.dirname(swapFile)) !== path.dirname(swapFile)
+    )
+      throw Error('invalid_memory_swap_directory');
+    let stat;
+    try {
+      stat = io.lstatSync(swapFile);
+    } catch (error) {
+      if (error.code !== 'ENOENT') throw error;
+    }
+    if (
+      stat &&
+      (!stat.isFile() ||
+        stat.isSymbolicLink() ||
+        stat.size !== policy.swapBytes)
+    )
+      throw Error('existing_swap_file_invalid');
+    if (!stat) {
+      run('fallocate', ['-l', String(policy.swapBytes), swapFile]);
+      io.chmodSync(swapFile, 0o600);
+      run('mkswap', [swapFile]);
+    }
     io.chmodSync(swapFile, 0o600);
-    run('mkswap', [swapFile]);
+    if (!activeSwap()) run('swapon', [swapFile]);
+    if (!activeSwap()) throw Error('swap_activation_not_observed');
   }
-  io.chmodSync(swapFile, 0o600);
-  if (!activeSwap()) run('swapon', [swapFile]);
-  if (!activeSwap()) throw Error('swap_activation_not_observed');
   write(path.join(cgroupRoot, 'cgroup.subtree_control'), '+memory');
   const groups = {
     [dshGroup]: {
@@ -174,10 +188,12 @@ function initialize(config, io = fs, run = cp.execFileSync) {
   return {
     contractVersion: 1,
     policyRef: config.policyRef,
-    swapFileBytes: io.statSync(swapFile).size,
-    swaps: read(path.join(procRoot, 'swaps')),
+    swapFileBytes: namespaceMemory ? 0 : io.statSync(swapFile).size,
+    swaps: namespaceMemory ? '' : read(path.join(procRoot, 'swaps')),
     groups: observed,
-    boundary: 'guest-root-cooperative-not-security-isolation',
+    boundary: namespaceMemory
+      ? 'host-cgroup-with-guest-cooperative-controls'
+      : 'guest-root-cooperative-not-security-isolation',
   };
 }
 module.exports = { initialize };

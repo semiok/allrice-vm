@@ -43,6 +43,12 @@ export default defineConfig({
         '@allrice/person-vm/admission': fileURLToPath(
           new URL('./packages/person-vm/src/admission.ts', import.meta.url),
         ),
+        '@allrice/person-vm/namespace-runtime': fileURLToPath(
+          new URL(
+            './packages/person-vm/src/namespace-runtime.ts',
+            import.meta.url,
+          ),
+        ),
         '@allrice/person-vm': fileURLToPath(
           new URL('./packages/person-vm/src/index.ts', import.meta.url),
         ),
@@ -130,6 +136,12 @@ export default defineConfig({
         '@allrice/contracts/mcp-services': fileURLToPath(
           new URL('./packages/contracts/src/mcp-services.ts', import.meta.url),
         ),
+        '@allrice/contracts/account-guest-runtime': fileURLToPath(
+          new URL(
+            './packages/contracts/src/account-guest-runtime.ts',
+            import.meta.url,
+          ),
+        ),
         '@allrice/contracts/deployment': fileURLToPath(
           new URL('./packages/contracts/src/deployment.ts', import.meta.url),
         ),
@@ -156,6 +168,9 @@ export default defineConfig({
             './packages/database/src/subagent-plugin.ts',
             import.meta.url,
           ),
+        ),
+        '@allrice/database/single-company': fileURLToPath(
+          new URL('./packages/database/src/single-company.ts', import.meta.url),
         ),
         '@allrice/database/mcp-services': fileURLToPath(
           new URL(

@@ -1,4 +1,6 @@
 import { platformAdminLoginPath } from '@allrice/contracts/deployment';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
+import { verifySingleCompanyDatabase } from '@allrice/database/single-company';
 import { accountDisabledReply } from './lib/api-problem.ts';
 import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
@@ -750,6 +752,17 @@ export async function startAllRiceWeb({
   // host list stops startup here (requests refuse it too, in any start mode).
   server.formalPortal = deploymentPortal();
   if (!server.formalPortal) portalEntries();
+  if (singleCompanyAccountGuest()) {
+    try {
+      const identity = await readServiceBuildIdentity('web');
+      if (process.platform !== 'linux' || identity?.version !== 2)
+        throw Error('OPS_SINGLE_COMPANY_INSTALLATION_REQUIRED');
+      await verifySingleCompanyDatabase(globalThis.AbortSignal.timeout(5_000));
+    } catch (error) {
+      await Promise.allSettled([app.close(), closeDatabase()]);
+      throw error;
+    }
+  }
   if (verifyManagedResignStartup) {
     try {
       await pingDatabase();

@@ -472,6 +472,7 @@ export async function bootstrapMicrosandbox(input: {
     guestDirectory: string;
     sha256: string;
     cliSha256?: string;
+    namespace?: true;
   }>;
   command: NativeCommand;
   employee?: Parameters<PersonVmGuestBootstrapPort['bootstrap']>[2];
@@ -654,6 +655,7 @@ export async function bootstrapMicrosandbox(input: {
               ...plan.initialize.args,
               verifyDshRuntimeDisk,
               ...diskProof,
+              ...(sandbox?.namespace ? ['namespace'] : []),
             ],
           });
         else if (!employee)
@@ -711,6 +713,7 @@ export function microsandboxWebProbes(input: {
   command: NativeCommand;
   cleanupTimeoutMs: number;
   onStartupTiming?: PersonVmStartupTimingObserver;
+  namespace?: true;
 }) {
   const { scope, name, command, cleanupTimeoutMs } = input;
   return Object.freeze({
@@ -726,7 +729,15 @@ export function microsandboxWebProbes(input: {
         },
         {
           executable: '/usr/local/bin/node',
-          args: ['-e', readEthernetAddresses],
+          args: input.namespace
+            ? [
+                '-e',
+                `const { lo, ...others } = require('node:os').networkInterfaces();
+              if (Object.keys(others).length || !lo?.some(a => a.address === '127.0.0.1' && a.internal))
+                process.exit(1);
+              process.stdout.write('127.0.0.1');`,
+              ]
+            : ['-e', readEthernetAddresses],
         },
       ).catch((error: unknown) => {
         if (
@@ -742,7 +753,10 @@ export function microsandboxWebProbes(input: {
         joined = true;
         if (result.exitCode !== 0 || result.timedOut)
           throw new PersonVmError('PROVIDER_FAILED');
-        return parseNativeWebGuestAddress(await job.stdout(active));
+        const output = await job.stdout(active);
+        if (!input.namespace) return parseNativeWebGuestAddress(output);
+        if (output !== '127.0.0.1') throw new PersonVmError('PROVIDER_FAILED');
+        return output as PersonVmNativeWebGuestAddress;
       } catch (cause) {
         if (!joined) {
           try {

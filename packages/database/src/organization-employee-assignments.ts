@@ -1,4 +1,5 @@
 import type postgres from 'postgres';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
 import {
   OrganizationAiChangeSchema,
   OrganizationAiTargetSchema,
@@ -10,6 +11,7 @@ import {
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data.ts';
+import { requireCurrentPlatformAdmin } from './platform-authority.ts';
 import {
   requireTenantAdministrationAuthority,
   requireTenantAdministrationTarget,
@@ -107,6 +109,7 @@ export async function changeOrganizationAiAssignments(
 ) {
   const organizationId = UuidSchema.parse(organizationInput),
     change = OrganizationAiChangeSchema.parse(input);
+  const singleCompany = singleCompanyAccountGuest();
   return employeeAccessTransaction(getDatabase(), async (tx) => {
     await requireTenantAdministrationAuthority(context, tx);
     await requireTenantAdministrationTarget(
@@ -119,6 +122,7 @@ export async function changeOrganizationAiAssignments(
       where id=${change.employeeId} for update`;
     if (!platform) throw new DataAccessError('not_found');
     await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${organizationId}:${change.workspaceId}`},0))`;
+    if (singleCompany) await tx`set local lock_timeout='500ms'`;
     const [existing] =
       await tx`select d.*,md5(to_jsonb(d)::text) as version from allrice_platform_employee_tenant_assignments d
       where employee_id=${change.employeeId} and organization_id=${organizationId} and workspace_id=${change.workspaceId} for update`;
@@ -194,6 +198,9 @@ export async function changeOrganizationAiAssignments(
           { lockBeforeRead: true, whenEnabled: true },
         )
       : undefined;
+    // The workspace lock can outlive the administrator's login. Pin the
+    // current issuer and session after the lock and before changing a roster.
+    if (singleCompany) await requireCurrentPlatformAdmin(context, tx);
     // An explicit per-person addition to a withdrawn company deployment must
     // not implicitly restore the other people's old personal additions.
     if (existing && !existing.active && change.action === 'include') {

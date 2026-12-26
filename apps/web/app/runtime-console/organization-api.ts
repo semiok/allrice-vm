@@ -25,6 +25,7 @@ const messages: Record<string, string> = {
   employee_access_busy: '员工任务正在退出，请稍后重试停用。',
   account_conflict: '员工信息已被其他操作修改，请刷新后重试。',
   organization_conflict: '公司信息已更新，请刷新后重试。',
+  single_company_limit: '当前实例仅允许一家企业。',
   username_taken: '英文账号已被使用，请换一个昵称；现有账号的密码不会被覆盖。',
   email_taken: '邮箱已关联其他账号。',
   reserved_username: '这个账号名称用于平台管理，请换一个英文昵称。',

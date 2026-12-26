@@ -136,6 +136,9 @@ const configuration = z
         binary: absolute,
         libkrunfw: absolute,
         agentd: absolute,
+        namespaceAgentd: z
+          .strictObject({ binary: absolute, checksum })
+          .optional(),
         artifactChecksums: z
           .object({ binary: checksum, libkrunfw: checksum, agentd: checksum })
           .strict(),

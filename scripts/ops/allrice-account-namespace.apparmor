@@ -1,0 +1,16 @@
+# Attached by runc only to the mapped, private Account Guest.
+profile allrice-account-namespace flags=(attach_disconnected,mediate_deleted) {
+  userns,
+  capability,
+  file,
+  network,
+  unix,
+  mount,
+  umount,
+  pivot_root,
+  signal,
+  deny /proc/kcore rw,
+  deny /proc/kmsg rw,
+  deny /proc/sysrq-trigger rw,
+  deny /sys/kernel/** w,
+}

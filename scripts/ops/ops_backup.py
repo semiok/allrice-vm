@@ -194,6 +194,8 @@ def backup(install, env, release, operation_id, destination, quiet, target_insta
         'version': 2, 'kind': 'allrice-backup', 'operationId': operation_id,
         'installationId': release['installation']['installationId'],
         'releaseDigest': release['manifestDigest'], 'host': release['manifest']['target'],
+        **({'accountGuestRuntime': release['installation']['accountGuestRuntime']}
+           if 'accountGuestRuntime' in release['installation'] else {}),
         'createdAt': datetime.now(timezone.utc).isoformat(timespec='seconds').replace('+00:00', 'Z'),
         'sourceRetired': target_installation is not None,
         **({'restoreTarget': target_installation} if target_installation else {}),

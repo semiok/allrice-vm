@@ -3,6 +3,7 @@ import {
   employeeAccessTransaction,
 } from './employees/employee-access-cancellation.ts';
 import type { TransactionSql } from 'postgres';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
 import {
   PlatformEmployeeDefinitionSchema,
   PlatformEmployeeRuntimeProfileSchema,
@@ -17,6 +18,7 @@ import {
   withDEntryA2RevocationDrain,
 } from './d-entry-a2-write-revocation.ts';
 import { DataAccessError } from './data.ts';
+import { requireCurrentPlatformAdmin } from './platform-authority.ts';
 import {
   requireTenantAdministrationAuthority,
   requireTenantAdministrationTarget,
@@ -143,6 +145,10 @@ export async function changeAdminTenantEmployee(
       await tx`select id,status,current_published_revision_id from allrice_platform_employees where id=${change.employeeId} for update`;
     if (!employee) throw new DataAccessError('not_found');
     await tx`select pg_advisory_xact_lock(hashtextextended(${`employee-deployments:${organizationId}:${change.workspaceId}`},0))`;
+    if (singleCompanyAccountGuest()) {
+      await tx`set local lock_timeout='500ms'`;
+      await requireCurrentPlatformAdmin(context, tx);
+    }
     // Deployment advisory lock already serializes all writers for this workspace;
     // avoid locking D before E so withdraw keeps canonical E -> D -> A order.
     const [existing] =

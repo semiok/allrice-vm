@@ -27,7 +27,19 @@ node scripts/ops/release.mjs verify /absolute/new-bundle /absolute/manufacturing
 
 `environmentFile` 是管理员私有 JSON 键值表。配置专属 PG 连接、Web 与 Worker 端口、对象存储、DSH 运行目录以及执行目录。首次安装每个发布时，运维工具把环境和配置保存在该发布的实例目录，回滚使用对应发布保存的值。发版前核对数据库和持久数据根属于同一安装。初始化使用 `ALLRICE_BOOTSTRAP_ADMIN_USERNAME`、`ALLRICE_BOOTSTRAP_ADMIN_EMAIL`、`ALLRICE_BOOTSTRAP_ADMIN_PASSWORD_FILE` 创建控制面账号。配置 TLS 反代，保留外部 Host 和 WebSocket 升级头，关闭 SSE 缓冲。Worker 和 Web 对反代仅监听 loopback。启用项目预览时需要独立预览域。
 
-Linux 需 ARM64 KVM、cryptsetup、XFS、e2fsprogs、sudo 和已安装的 PostgreSQL 17 + pgvector。安装管理员所有的 `/usr/local/libexec/allrice-storage-linux`，在管理员所有的 `/etc/allrice/storage.json` 配置 `diskRoot`、`workerUid`、`workerGid`、`capacityGiB`，只授权 Worker 用户以 sudo 调用该程序。服务用户需能打开 KVM。存储辅助进程与 VM 运行在同一 mount namespace。Worker 的同一 sudo 辅助程序也用于只读核验本机 PostgreSQL 的监听与 postmaster 身份。该动作只返回与已认证 backend 匹配的进程身份，不读取或返回进程环境和数据库内容。
+默认 Linux 安装需 ARM64 KVM、cryptsetup、XFS、e2fsprogs、sudo 和已安装的 PostgreSQL 17 + pgvector。安装管理员所有的 `/usr/local/libexec/allrice-storage-linux`，在管理员所有的 `/etc/allrice/storage.json` 配置 `diskRoot`、`workerUid`、`workerGid`、`capacityGiB`，只授权 Worker 用户以 sudo 调用该程序。服务用户需能打开 KVM。存储辅助进程与 VM 运行在同一 mount namespace。Worker 的同一 sudo 辅助程序也用于只读核验本机 PostgreSQL 的监听与 postmaster 身份。该动作只返回与已认证 backend 匹配的进程身份，不读取或返回进程环境和数据库内容。
+
+## Linux ARM64 单公司免 KVM
+
+在 `site.json` 的 `installation` 中显式配置 `"accountGuestRuntime": "single-company-namespaces"`。安装签名覆盖该字段，默认值为 `hardware-virtualization`。本模式使用 Ubuntu 24.04 的 cgroup v2、支持 idmapped mount 和 seccomp 的 runc 1.3，以及 AppArmor、bubblewrap、ACL 和常规 LUKS/XFS 工具。每个账号独享 mount、user、PID、IPC、UTS、network 和 cgroup namespace。Guest 网络只有 loopback，Worker 通过受管 Unix socket 提供出口，并在宿主 loopback 暴露受管端口。
+
+在 Linux ARM64 发布构建机运行 `bash scripts/person-vm-image/build-namespace-agentd.sh <新目录>`，将产出的 `allrice-namespace-agentd` 放入发布资产的 `native/bin/`。在 Host 配置的 `native.namespaceAgentd` 中填写已签名发布里的可执行文件路径和 `sha256:` 校验和。继续配置签名的 OCI flat cache、DSH ext4 运行盘和账号 work disk。免 KVM 的 `egress.guestGatewayAddress` 为 `127.0.0.1`，`egress.listenAddress` 指向宿主现有受管出口监听地址。
+
+按现有存储辅助程序的方式安装发布内 `scripts/ops/allrice-account-namespace` 至 `/usr/local/libexec/allrice-account-namespace`，只授权 Worker 账号以 sudo 调用。将发布中的同名 `.apparmor` 安装至 `/etc/apparmor.d/allrice-account-namespace`，以管理员身份加载 `apparmor_parser -r /etc/apparmor.d/allrice-account-namespace`。在管理员持有的 `/etc/allrice/storage.json` 内增加 `accountGuestNamespace` 对象，其中 `apparmorProfile` 取 `allrice-account-namespace`，`uidBase` 起算的 262144 个 UID/GID 须由该安装预留，`artifactRoots` 列出本安装的管理员所有发布目录、保留 Guest 制品目录及行业制品目录，`maximumMemoryMiB` 取该安装允许的单 Guest 上限。系统盘临时副本随账号加密盘挂载，停止 Guest 后回收。
+
+首次初始化需要在私有 `environmentFile` 提供 `ALLRICE_BOOTSTRAP_ORG_SLUG` 和 `ALLRICE_BOOTSTRAP_ORG_NAME`。该公司与默认工作区承载已配置平台管理员的控制台登录。数据库用唯一索引将所有企业记录限制为一行，包含归档记录。Worker 和 `doctor` 分别验证企业数量与索引状态。已有两条企业记录的数据库返回 `OPS_SINGLE_COMPANY_MULTIPLE_ORGANIZATIONS`，缺少约束返回 `OPS_SINGLE_COMPANY_DATABASE_LOCK_MISSING`。安装模式随磁盘格式和数据库锁固定，常规发版或回滚要求同一模式。
+
+免 KVM 初版支持沿用同一组签名 Guest 制品的本机发版、回滚与普通备份。DSH 运行盘换代需要适配免 KVM 重签流程。异机接管需要适配免 KVM 的保留磁盘格式，`restore` 和 `backup --retire-source` 会在接管或退役前返回 `OPS_ACCOUNT_NAMESPACE_DISASTER_RECOVERY_UNAVAILABLE`。
 
 ## 六个动作
 

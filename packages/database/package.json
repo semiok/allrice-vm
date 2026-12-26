@@ -8,6 +8,10 @@
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
     },
+    "./single-company": {
+      "types": "./dist/single-company.d.ts",
+      "default": "./dist/single-company.js"
+    },
     "./mcp-services": {
       "types": "./dist/mcp-services/index.d.ts",
       "default": "./dist/mcp-services/index.js"

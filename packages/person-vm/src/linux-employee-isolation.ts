@@ -21,6 +21,7 @@ import {
   checkLinuxEmployeeSources,
   denyLinuxEmployee,
   LINUX_EMPLOYEE_GUEST,
+  type LinuxEmployeeRuntimeSeal,
   linuxAccountAttachmentView,
   LinuxEmployeeAuditJoinUnconfirmed,
   openLinuxEmployeeBwrap,
@@ -886,7 +887,7 @@ async function waitForOperation<T>(
  * subprocess, file providers and MCP transports are never fallback paths. */
 export function createLinuxEmployeeIsolation(
   authority: LinuxEmployeeAuthority,
-  seal: Readonly<{ runtimeDigest: string; bwrapSha256: string }>,
+  seal: LinuxEmployeeRuntimeSeal,
 ) {
   const layout = Object.freeze({ ...authority.layout });
   const sealed = Object.freeze({ ...seal });

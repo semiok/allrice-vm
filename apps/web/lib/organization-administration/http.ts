@@ -1,3 +1,4 @@
+import { SingleCompanyLimitError } from '@allrice/database/single-company';
 import { accountEntrySessionHeader } from '@allrice/contracts';
 import {
   bindDEntryAdminHttpPublication,
@@ -150,6 +151,11 @@ export async function organizationAdministrationHttp(
     } else if (error instanceof IdentityError) {
       status = 403;
       code = 'AUTHORIZATION_DENIED';
+    } else if (error instanceof SingleCompanyLimitError) {
+      return Response.json(
+        { code: error.code, message: error.message },
+        { status: 409, headers },
+      );
     } else if (error instanceof EmployeeAccessBusyError) {
       status = 409;
       code = 'employee_access_busy';

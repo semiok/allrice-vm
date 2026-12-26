@@ -670,6 +670,7 @@ export async function readPublicImageFlatRoot(
   await verifyFile(source, proof, signal, true, undefined, undefined, uid);
   return {
     ...proof,
+    source,
     copyTo(destination: string, active: AbortSignal) {
       return verifyFile(
         source,

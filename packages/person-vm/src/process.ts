@@ -1,11 +1,18 @@
 import { spawn } from 'node:child_process';
 import { PersonVmError } from './contract.ts';
 
+export type CommandWorkDisk = Readonly<{
+  hostPath: string;
+  device: string;
+  inode: string;
+}>;
+
 export type Command = {
   executable: string;
   args: readonly string[];
   env: Record<string, string>;
   input?: Uint8Array;
+  workDisk?: CommandWorkDisk;
   /** Additional exit codes that the executable defines as success. */
   additionalSuccessExitCodes?: readonly number[];
   /** Native job wait prints a confirmed guest exit before exiting nonzero.

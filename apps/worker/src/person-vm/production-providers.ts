@@ -1,4 +1,5 @@
 import { deploymentProfile } from '@allrice/contracts/deployment';
+import { singleCompanyAccountGuest } from '@allrice/contracts/account-guest-runtime';
 import { createProductionIndustryLaunch } from './production-industry-launch.js';
 import { withDEntryAccountWorkDisk, type getDatabase } from '@allrice/database';
 import {
@@ -13,7 +14,12 @@ import {
   type PersonVmLaunchProfile,
   type PersonVmWorkDiskOwner,
   type PersonVmDiskPoolOptions,
+  readPublicImageFlatRoot,
 } from '@allrice/person-vm';
+import {
+  createNamespaceCommandRunner,
+  verifyNamespaceHost,
+} from '@allrice/person-vm/namespace-runtime';
 import { readVerifiedProductionPersonVmInputs } from './production-artifacts.js';
 import { createProductionEgressInstallation } from './production-egress.js';
 import {
@@ -199,8 +205,39 @@ export async function createProductionPersonVmProviders(
       workDisk,
     };
   }
+  const namespace = singleCompanyAccountGuest();
+  const namespaceAgent = nativeConfiguration.namespaceAgentd;
+  if (namespace !== Boolean(namespaceAgent))
+    throw new ProductionHostConfigurationUnavailable();
+  let namespaceRunner:
+    ReturnType<typeof createNamespaceCommandRunner> | undefined;
+  if (namespaceAgent) {
+    const egress = loaded.configuration.egress;
+    if (
+      !account ||
+      !imageCache ||
+      !nativeConfiguration.readonlyDshRuntimeDisk ||
+      nativeConfiguration.readonlyDshRuntimeDisk.provision !== 'disk' ||
+      configuration.platform !== 'linux-luks-xfs' ||
+      egress?.guestGatewayAddress !== '127.0.0.1'
+    )
+      throw new ProductionHostConfigurationUnavailable();
+    await verifyNamespaceHost(signal);
+    const { source } = await readPublicImageFlatRoot(
+      imageCache,
+      platformLaunch.imageRef,
+      signal,
+    );
+    namespaceRunner = createNamespaceCommandRunner({
+      rootImage: source,
+      agent: namespaceAgent.binary,
+      listenAddress: egress.listenAddress,
+      startupTimeoutMs: loaded.configuration.web.startupTimeoutMs,
+    });
+  }
   const native = new MicrosandboxPersonVm({
     ...nativeConfiguration,
+    ...(namespaceRunner && { runner: namespaceRunner, namespace: true }),
     ...(launch && { launch }),
     ...(account?.finalizedJournalHighWater && {
       finalizedJournalHighWater: account.finalizedJournalHighWater,
