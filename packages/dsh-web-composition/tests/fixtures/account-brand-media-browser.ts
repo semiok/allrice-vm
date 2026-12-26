@@ -240,10 +240,10 @@ export async function expectPluginCardLayout(
   // Compare resting controls after the previous click leaves the pointer over
   // the newly rendered action.
   await shelf.page().mouse.move(0, 0);
-  const titles = ['品牌自媒体', '团队任务', '子智能体'] as const;
+  const titles = ['品牌自媒体', '团队协作', '子智能体'] as const;
   const controls = titles.map((title, index) => {
     const card = shelf.getByRole('article', { name: title, exact: true });
-    const action = title === '团队任务' ? null : labels[index === 0 ? 0 : 1]!;
+    const action = title === '团队协作' ? null : labels[index === 0 ? 0 : 1]!;
     return {
       title,
       card,
@@ -516,7 +516,7 @@ export async function exerciseAccountBrandMedia({
     exact: true,
   });
   const teamCard = shelf.getByRole('article', {
-    name: '团队任务',
+    name: '团队协作',
     exact: true,
   });
   const pluginDetails = page.getByRole('dialog', {
@@ -551,10 +551,10 @@ export async function exerciseAccountBrandMedia({
   await brandMetadata.waitFor();
   await capture('empty');
   await teamCard
-    .getByRole('button', { name: '查看团队任务详情', exact: true })
+    .getByRole('button', { name: '查看团队协作详情', exact: true })
     .click();
   const teamDetails = page.getByRole('dialog', {
-    name: '团队任务',
+    name: '团队协作',
     exact: true,
   });
   await teamDetails.getByText('内置对话能力', { exact: true }).waitFor();

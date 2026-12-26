@@ -1316,7 +1316,7 @@ export function registerVocationalCatalogTests() {
           await updateGuide('allrice:industry-pack-changed');
           await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           await welcome.getByRole('button', { name: /^应用插件/ }).click();
-          await welcome.getByRole('button', { name: /^团队任务/ }).waitFor();
+          await welcome.getByRole('button', { name: /^团队协作/ }).waitFor();
           subagentEmployees = [target.employeeInstanceId];
           await updateGuide(subagentChanged);
           await welcome.getByRole('button', { name: /^子智能体/ }).click();
@@ -1412,7 +1412,7 @@ export function registerVocationalCatalogTests() {
           await updateGuide('allrice.employee-plugin-directory-changed');
           await expect.poll(cardOrder).toEqual(['apps', 'guide']);
           await welcome.getByRole('button', { name: /^应用插件/ }).click();
-          await welcome.getByRole('button', { name: /^团队任务/ }).waitFor();
+          await welcome.getByRole('button', { name: /^团队协作/ }).waitFor();
           expect(
             await welcome.getByRole('button', { name: /^子智能体/ }).count(),
           ).toBe(0);
@@ -1672,7 +1672,7 @@ export function registerVocationalCatalogTests() {
           await card('品牌自媒体')
             .getByRole('button', { name: '安装', exact: true })
             .waitFor();
-          await card('团队任务').getByText('已内置', { exact: true }).waitFor();
+          await card('团队协作').getByText('已内置', { exact: true }).waitFor();
           await card('子智能体')
             .getByRole('button', { name: '已安装', exact: true })
             .waitFor();
@@ -2324,7 +2324,7 @@ export function registerVocationalCatalogTests() {
               .getByRole('button', { name: '打开面板', exact: true })
               .count(),
           ).toBe(0);
-          const configure = dialog('团队任务');
+          const configure = dialog('团队协作');
           const child = card('子智能体');
           await child.getByText(/^DSH 原生 · \d/).waitFor();
           await child
@@ -2341,7 +2341,7 @@ export function registerVocationalCatalogTests() {
             .getByRole('button', { name: '关闭', exact: true })
             .click();
           await childManage.waitFor({ state: 'hidden' });
-          await detail('团队任务').click();
+          await detail('团队协作').click();
           await configure.getByText('委派进度', { exact: true }).waitFor();
           expect(await configure.getByRole('switch').count()).toBe(0);
           expect(
@@ -2850,7 +2850,7 @@ export function registerVocationalCatalogTests() {
             expect(subagentEmployees).toEqual([peer]);
             expect(
               await peerRow
-                .getByRole('switch', { name: '产品策划 · 团队任务' })
+                .getByRole('switch', { name: '产品策划 · 团队协作' })
                 .count(),
             ).toBe(0);
             await shelf
@@ -3198,7 +3198,7 @@ export function registerVocationalCatalogTests() {
             await card('子智能体').getByText('已安装', { exact: true }).count(),
           ).toBe(0);
           expect(
-            await card('团队任务').getByText('已安装', { exact: true }).count(),
+            await card('团队协作').getByText('已安装', { exact: true }).count(),
           ).toBe(0);
           expect(pluginStatusReads()).toEqual([
             beforeReadOnly[0]! + 1,

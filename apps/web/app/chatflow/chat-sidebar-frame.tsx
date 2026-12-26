@@ -21,6 +21,7 @@ import employeeSidebarCss from './employee-sidebar.module.css';
 import frameUi from './dsh-upstream/AppFrame.module.css';
 import sidebarUi from './dsh-upstream/SidebarRoot.module.css';
 import styles from './chat-sidebar-frame.module.css';
+import { SidebarWorkspaceBrand } from './sidebar-workspace-brand';
 
 export interface ChatSidebarFrameProps {
   archive?: ReturnType<typeof useSessionArchive>;
@@ -32,7 +33,7 @@ export interface ChatSidebarFrameProps {
   employeeTree: ReactNode;
   settings: ReactNode;
   onCollapsedChange: (collapsed: boolean) => void;
-  onCreateEmployee: () => void;
+  onCreateEmployee?: () => void;
   onOpenAutomations?: () => void;
   automationsActive?: boolean;
   onOpenVocationalSkills?: () => void;
@@ -40,8 +41,9 @@ export interface ChatSidebarFrameProps {
   vocationalSkillsActive?: boolean;
   onOpenEmployeeMarket?: () => void;
   employeeMarketActive?: boolean;
-  employeeCount?: number;
+  onPrefetchEmployeeMarket?: () => void;
   onOpenArchive?: () => void;
+  archiveInSettings?: boolean;
   employeeArchiveOpen?: boolean;
 }
 
@@ -82,28 +84,40 @@ export function ChatSidebarFrame({
   vocationalSkillsActive = false,
   onOpenEmployeeMarket,
   employeeMarketActive = false,
-  employeeCount,
+  onPrefetchEmployeeMarket,
   onOpenArchive,
+  archiveInSettings = false,
   employeeArchiveOpen = false,
 }: ChatSidebarFrameProps) {
   const sidebar = useRef<HTMLElement>(null);
   const showingArchive = archive?.filter === 'only';
-  const skillsPrefetchTimer = useRef<number | undefined>(undefined);
-  const cancelSkillsPrefetch = () => {
-    if (skillsPrefetchTimer.current !== undefined) {
-      window.clearTimeout(skillsPrefetchTimer.current);
-      skillsPrefetchTimer.current = undefined;
+  const prefetchTimer = useRef<number | undefined>(undefined);
+  const cancelPrefetch = () => window.clearTimeout(prefetchTimer.current);
+  const schedulePrefetch = (prefetch?: () => void) => {
+    cancelPrefetch();
+    if (prefetch) prefetchTimer.current = window.setTimeout(prefetch, 80);
+  };
+  const scheduleSkillsPrefetch = () =>
+    schedulePrefetch(
+      vocationalSkillsActive ? undefined : onPrefetchVocationalSkills,
+    );
+  const scheduleMarketPrefetch = () =>
+    schedulePrefetch(
+      employeeMarketActive ? undefined : onPrefetchEmployeeMarket,
+    );
+  useEffect(
+    () => cancelPrefetch,
+    [onPrefetchVocationalSkills, onPrefetchEmployeeMarket],
+  );
+  useEffect(() => {
+    if (!onPrefetchEmployeeMarket) return;
+    if (typeof window.requestIdleCallback === 'function') {
+      const idle = window.requestIdleCallback(onPrefetchEmployeeMarket);
+      return () => window.cancelIdleCallback(idle);
     }
-  };
-  const scheduleSkillsPrefetch = () => {
-    cancelSkillsPrefetch();
-    if (!onPrefetchVocationalSkills || vocationalSkillsActive) return;
-    skillsPrefetchTimer.current = window.setTimeout(() => {
-      skillsPrefetchTimer.current = undefined;
-      onPrefetchVocationalSkills();
-    }, 80);
-  };
-  useEffect(() => cancelSkillsPrefetch, [onPrefetchVocationalSkills]);
+    const timer = window.setTimeout(onPrefetchEmployeeMarket, 250);
+    return () => window.clearTimeout(timer);
+  }, [onPrefetchEmployeeMarket]);
   useEffect(() => {
     if (!overlay || mobileHidden) return;
     const previous =
@@ -125,6 +139,52 @@ export function ChatSidebarFrame({
 
   const activeOverlay = overlay && !mobileHidden;
   const activeMobilePage = mobilePage && !mobileHidden;
+  const hasMarket = Boolean(onOpenEmployeeMarket);
+  const headerBrand = (
+    <div
+      className={
+        hasMarket ? `${sidebarUi.brand} ${styles.headerBrand}` : sidebarUi.brand
+      }
+    >
+      {hasMarket ? (
+        <SidebarWorkspaceBrand
+          mobile={activeMobilePage}
+          onCreateEmployee={onCreateEmployee}
+        />
+      ) : (
+        <AllriceBrand />
+      )}
+    </div>
+  );
+
+  const archiveButton = (placement: 'header' | 'legacy' | 'footer') =>
+    !archiveInSettings &&
+    (archive || onOpenArchive) && (
+      <Tooltip
+        label="查看归档"
+        side={placement === 'footer' ? 'top' : 'bottom'}
+        align="end"
+      >
+        <Button
+          size={placement === 'legacy' ? 'sm' : 'md'}
+          variant={placement === 'legacy' ? undefined : 'ghost'}
+          className={
+            placement === 'legacy'
+              ? archiveCss.archiveButton
+              : styles.mobileHeaderButton
+          }
+          type="button"
+          aria-label="查看归档"
+          aria-pressed={employeeArchiveOpen || showingArchive}
+          onClick={() => {
+            if (onOpenArchive) onOpenArchive();
+            else archive?.setFilter(showingArchive ? 'default' : 'only');
+          }}
+        >
+          <IconArchiveOutlineRegular size={18} />
+        </Button>
+      </Tooltip>
+    );
 
   const archiveBanners = (
     <>
@@ -264,31 +324,9 @@ export function ChatSidebarFrame({
         {mobileHidden ? null : activeMobilePage ? (
           <>
             <div className={styles.mobileHeader}>
-              <div className={sidebarUi.brand}>
-                <AllriceBrand />
-              </div>
+              {headerBrand}
               <div className={styles.mobileHeaderActions}>
-                {archive && (
-                  <Tooltip label="查看归档" side="bottom" align="end">
-                    <Button
-                      size="md"
-                      variant="ghost"
-                      className={styles.mobileHeaderButton}
-                      type="button"
-                      aria-label="查看归档"
-                      aria-pressed={employeeArchiveOpen || showingArchive}
-                      onClick={() =>
-                        onOpenArchive
-                          ? onOpenArchive()
-                          : archive.setFilter(
-                              showingArchive ? 'default' : 'only',
-                            )
-                      }
-                    >
-                      <IconArchiveOutlineRegular size={18} />
-                    </Button>
-                  </Tooltip>
-                )}
+                {!onOpenEmployeeMarket && archiveButton('header')}
                 <Button
                   size="md"
                   variant="ghost"
@@ -329,12 +367,12 @@ export function ChatSidebarFrame({
                     title="职业技能"
                     aria-current={vocationalSkillsActive ? 'page' : undefined}
                     onPointerEnter={scheduleSkillsPrefetch}
-                    onPointerLeave={cancelSkillsPrefetch}
+                    onPointerLeave={cancelPrefetch}
                     onFocus={scheduleSkillsPrefetch}
-                    onBlur={cancelSkillsPrefetch}
-                    onPointerDown={cancelSkillsPrefetch}
+                    onBlur={cancelPrefetch}
+                    onPointerDown={cancelPrefetch}
                     onClick={() => {
-                      cancelSkillsPrefetch();
+                      cancelPrefetch();
                       onOpenVocationalSkills();
                     }}
                   >
@@ -349,31 +387,39 @@ export function ChatSidebarFrame({
                     className={styles.mobileActionRow}
                     aria-label="员工市场"
                     aria-current={employeeMarketActive ? 'page' : undefined}
-                    onClick={onOpenEmployeeMarket}
+                    onPointerEnter={scheduleMarketPrefetch}
+                    onPointerLeave={cancelPrefetch}
+                    onFocus={scheduleMarketPrefetch}
+                    onBlur={cancelPrefetch}
+                    onPointerDown={cancelPrefetch}
+                    onClick={() => {
+                      cancelPrefetch();
+                      onOpenEmployeeMarket();
+                    }}
                   >
                     <EmployeeMarketIcon />
                     <span>员工市场</span>
                   </Button>
                 )}
-                <Button
-                  size="md"
-                  variant="ghost"
-                  className={styles.mobileActionRow}
-                  type="button"
-                  aria-label="创建员工"
-                  onClick={onCreateEmployee}
-                >
-                  <IconPlusOutlineRegular size={18} />
-                  <span>创建员工</span>
-                </Button>
+                {!onOpenEmployeeMarket && onCreateEmployee && (
+                  <Button
+                    size="md"
+                    variant="ghost"
+                    className={styles.mobileActionRow}
+                    type="button"
+                    aria-label="创建员工"
+                    onClick={onCreateEmployee}
+                  >
+                    <IconPlusOutlineRegular size={18} />
+                    <span>创建员工</span>
+                  </Button>
+                )}
               </div>
 
               <div className={styles.mobileSectionDivider} aria-hidden="true" />
-              <p className={styles.mobileSectionLabel}>
-                {onOpenEmployeeMarket
-                  ? `我的员工 ${employeeCount ?? 0}`
-                  : 'AI 员工与会话'}
-              </p>
+              {!onOpenEmployeeMarket && (
+                <p className={styles.mobileSectionLabel}>AI 员工与会话</p>
+              )}
 
               {archiveBanners}
               <div className={styles.mobileTreeArea}>{employeeTree}</div>
@@ -381,12 +427,14 @@ export function ChatSidebarFrame({
           </>
         ) : (
           <>
-            <div className={sidebarUi.logoRow}>
-              {!collapsed ? (
-                <div className={sidebarUi.brand}>
-                  <AllriceBrand />
-                </div>
-              ) : null}
+            <div
+              className={
+                hasMarket && !collapsed
+                  ? `${sidebarUi.logoRow} ${styles.workspaceHeader}`
+                  : sidebarUi.logoRow
+              }
+            >
+              {!collapsed && headerBrand}
               <Button
                 size="sm"
                 aria-label={collapsed ? '展开侧边栏' : '收起侧边栏'}
@@ -416,36 +464,25 @@ export function ChatSidebarFrame({
               </Button>
             </div>
 
-            <div className={!collapsed ? archiveCss.newWorkActions : undefined}>
-              <Button
-                size="sm"
-                className={`${sidebarUi.newSession} ${!collapsed ? archiveCss.newWorkButton : ''}`}
-                onClick={onCreateEmployee}
-                type="button"
-                aria-label="创建员工"
+            {!onOpenEmployeeMarket && (
+              <div
+                className={!collapsed ? archiveCss.newWorkActions : undefined}
               >
-                <IconPlusOutlineRegular size={16} aria-hidden="true" />
-                <span className={sidebarUi.newSessionLabel}>创建员工</span>
-              </Button>
-              {archive && !collapsed && (
-                <Tooltip label="查看归档" side="bottom" align="end">
+                {onCreateEmployee && (
                   <Button
                     size="sm"
-                    className={archiveCss.archiveButton}
+                    className={`${sidebarUi.newSession} ${!collapsed ? archiveCss.newWorkButton : ''}`}
+                    onClick={onCreateEmployee}
                     type="button"
-                    aria-label="查看归档"
-                    aria-pressed={employeeArchiveOpen || showingArchive}
-                    onClick={() =>
-                      onOpenArchive
-                        ? onOpenArchive()
-                        : archive.setFilter(showingArchive ? 'default' : 'only')
-                    }
+                    aria-label="创建员工"
                   >
-                    <IconArchiveOutlineRegular size={18} />
+                    <IconPlusOutlineRegular size={16} aria-hidden="true" />
+                    <span className={sidebarUi.newSessionLabel}>创建员工</span>
                   </Button>
-                </Tooltip>
-              )}
-            </div>
+                )}
+                {!collapsed && archiveButton('legacy')}
+              </div>
+            )}
             {onOpenAutomations && (
               <Button
                 className={`${styles.automationNavigation} ${collapsed && onOpenVocationalSkills ? styles.catalogNavigationCollapsed : ''}`}
@@ -467,12 +504,12 @@ export function ChatSidebarFrame({
                 title="职业技能"
                 aria-current={vocationalSkillsActive ? 'page' : undefined}
                 onPointerEnter={scheduleSkillsPrefetch}
-                onPointerLeave={cancelSkillsPrefetch}
+                onPointerLeave={cancelPrefetch}
                 onFocus={scheduleSkillsPrefetch}
-                onBlur={cancelSkillsPrefetch}
-                onPointerDown={cancelSkillsPrefetch}
+                onBlur={cancelPrefetch}
+                onPointerDown={cancelPrefetch}
                 onClick={() => {
-                  cancelSkillsPrefetch();
+                  cancelPrefetch();
                   onOpenVocationalSkills();
                 }}
               >
@@ -487,20 +524,25 @@ export function ChatSidebarFrame({
                 aria-label="员工市场"
                 title="员工市场"
                 aria-current={employeeMarketActive ? 'page' : undefined}
-                onClick={onOpenEmployeeMarket}
+                onPointerEnter={scheduleMarketPrefetch}
+                onPointerLeave={cancelPrefetch}
+                onFocus={scheduleMarketPrefetch}
+                onBlur={cancelPrefetch}
+                onPointerDown={cancelPrefetch}
+                onClick={() => {
+                  cancelPrefetch();
+                  onOpenEmployeeMarket();
+                }}
               >
                 <EmployeeMarketIcon />
                 <span className={sidebarUi.newSessionLabel}>员工市场</span>
               </Button>
             )}
+            {onOpenEmployeeMarket && !collapsed && (
+              <div className={styles.employeeDivider} aria-hidden="true" />
+            )}
             {archiveBanners}
             <div className={sidebarUi.regionArea}>
-              {!collapsed && onOpenEmployeeMarket && (
-                <p className={styles.employeeHeading}>
-                  <span>我的员工</span>
-                  <span>{employeeCount ?? 0}</span>
-                </p>
-              )}
               {!collapsed &&
                 !onOpenVocationalSkills &&
                 !onOpenEmployeeMarket && (
@@ -515,7 +557,18 @@ export function ChatSidebarFrame({
             activeMobilePage ? styles.mobileFooter : sidebarUi.footArea
           }
         >
-          {settings}
+          {onOpenEmployeeMarket ? (
+            <div
+              className={styles.footerActions}
+              data-sidebar-footer
+              data-rail={collapsed || undefined}
+            >
+              <div className={styles.settingsSeat}>{settings}</div>
+              {archiveButton('footer')}
+            </div>
+          ) : (
+            settings
+          )}
         </div>
       </div>
     </aside>

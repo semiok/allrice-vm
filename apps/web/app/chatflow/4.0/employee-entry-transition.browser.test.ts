@@ -204,6 +204,68 @@ suite('4.1 single-document workbench entry', () => {
   afterAll(() => browser?.close());
 
   it.each([
+    ['light', '', 'rgb(255, 255, 255)'],
+    ['dark', ' data-ds-dark-theme', 'rgb(21, 21, 23)'],
+  ] as const)(
+    'defers the raw workbench illustration over the %s canvas',
+    async (scheme, body, color) => {
+      const page = await browser.newPage({ colorScheme: scheme });
+      try {
+        for (const mountEarly of [false, true]) {
+          await page.setContent(
+            `<!doctype html>${accountWorkbenchLoading.styles}<body${body}><div id="app"></div>${accountWorkbenchLoading.overlay}`,
+          );
+          const paint = await page
+            .locator('#allrice-workbench-loading')
+            .evaluate((surface, mount) => {
+              const panel = surface.querySelector('section')!;
+              const animation = panel.getAnimations()[0]!;
+              animation.pause();
+              animation.currentTime = 359;
+              const before = {
+                canvas: getComputedStyle(surface).backgroundColor,
+                visibility: getComputedStyle(panel).visibility,
+              };
+              if (mount) {
+                const workbench = document.createElement('main');
+                workbench.textContent = '员工工作台';
+                document.getElementById('app')!.replaceChildren(workbench);
+              }
+              animation.currentTime = 360;
+              const revealOpacity = getComputedStyle(panel).opacity;
+              animation.currentTime = 480;
+              return {
+                before,
+                revealOpacity,
+                visibility: getComputedStyle(panel).visibility,
+                opacity: getComputedStyle(panel).opacity,
+                display: getComputedStyle(surface).display,
+              };
+            }, mountEarly);
+          expect(paint.before).toEqual({ canvas: color, visibility: 'hidden' });
+          if (mountEarly) {
+            expect(paint.display).toBe('none');
+            expect(
+              await page
+                .getByRole('heading', { name: '正在加载工作台' })
+                .count(),
+            ).toBe(0);
+          } else {
+            expect(paint).toMatchObject({
+              display: 'grid',
+              revealOpacity: '0',
+              visibility: 'visible',
+              opacity: '1',
+            });
+          }
+        }
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
+  it.each([
     ['entry', 401],
     ['entry', 403],
     ['entry', 404],
@@ -786,6 +848,12 @@ suite('4.1 single-document workbench entry', () => {
             expect(viewport.width).toBe(width);
             expect(page.frames()).toHaveLength(1);
             if (stage === 'before-hydration') {
+              expect(
+                await heading.evaluate(
+                  (node) =>
+                    getComputedStyle(node.closest('section')!).animationDelay,
+                ),
+              ).toBe('0.36s');
               expect(errors).toEqual([]);
               expect(
                 await page.locator('html').getAttribute('data-appearance'),
@@ -1090,7 +1158,13 @@ suite('4.1 single-document workbench entry', () => {
                     box.bottom > root.clientHeight
                   );
                 }),
-                animations: element.getAnimations({ subtree: true }).length,
+                // Reduced motion keeps the waiting delay and skips the fade.
+                animations: element
+                  .getAnimations({ subtree: true })
+                  .filter(
+                    ({ effect }) =>
+                      effect?.getComputedTiming().activeDuration !== 0,
+                  ).length,
               };
             });
             expect(viewport, `${status} (${theme}, ${width}px)`).toEqual({

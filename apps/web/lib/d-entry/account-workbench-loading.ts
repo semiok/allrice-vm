@@ -9,6 +9,7 @@ import {
 // This response bypasses the Next shell and must paint while the managed entry
 // is still downloading. Inline the approved CSS module with the account
 // class namespace and keep its animation names private to the account document.
+// The shared workbench-load reveal runs before the managed bundle arrives.
 function inlineEntryStyles() {
   return readFileSync(
     new URL(

@@ -955,6 +955,9 @@ it('requires the current login scope and sealed assets before publishing the top
   expect(html).not.toMatch(/HARNESS|Loading plugins/);
   const head = html.split('</head>')[0];
   expect(head).toContain(accountWorkbenchLoading.styles);
+  expect(head).toContain(
+    'animation: allrice-entry-workbenchReveal var(--ar-entry-load-fade) ease-out 360ms forwards;',
+  );
   expect(head).toContain(`<script>${loginLandingScript}</script>`);
   expect(html).toContain(
     accountWorkbenchEntryScript(

@@ -6,13 +6,19 @@ export function SidebarSettingsTrigger({
   collapsed,
   expanded,
   onOpen,
+  fallback = false,
 }: {
   collapsed: boolean;
   expanded: boolean;
-  onOpen: () => void;
+  onOpen?: () => void;
+  fallback?: boolean;
 }) {
   return (
-    <div className={`${native.triggerRow} ${collapsed ? native.railRow : ''}`}>
+    <div
+      className={`${native.triggerRow} ${collapsed ? native.railRow : ''}`}
+      data-sidebar-settings-fallback={fallback || undefined}
+      inert={fallback || undefined}
+    >
       <SidebarSettingsButton
         collapsed={collapsed}
         expanded={expanded}
@@ -31,7 +37,7 @@ export function SidebarSettingsButton({
 }: {
   collapsed: boolean;
   expanded?: boolean;
-  onOpen: () => void;
+  onOpen?: () => void;
   dialog?: boolean;
 }) {
   return (

@@ -50,6 +50,7 @@ export function apply(
   } = {},
 ) {
   const isolationRuns = new Map();
+  let sidebarFailureSessionId;
   ctx.on(
     'session/event',
     (session, event) => {
@@ -359,7 +360,20 @@ export function apply(
         return;
       }
       const historyIndex = historyBySession.get(sessionId);
-      if (historyIndex === 4) {
+      const sidebarFailure =
+        sidebarFailureSessionId && sessionId === sidebarFailureSessionId;
+      if (sidebarFailure) {
+        for (;;) {
+          try {
+            await access(join(fixture, 'release-sidebar-status-failure'));
+            break;
+          } catch (error) {
+            if (error.code !== 'ENOENT') throw error;
+          }
+          await setTimeout(25, undefined, { signal });
+        }
+      }
+      if (historyIndex === 4 || sidebarFailure) {
         yield {
           type: 'finish',
           reason: {
@@ -507,7 +521,7 @@ export function apply(
           workspaceId: workspace.id,
           agentPreset: 'standard',
         });
-        if (firstPromptLifecycle)
+        if (firstPromptLifecycle || (sidebarSchedules && employee === 'b'))
           employeeBySession.set(reference.sessionId, employee);
         if (firstPromptLifecycle && employee === 'a') {
           const followup = await ctx.sessionController.create({
@@ -539,6 +553,7 @@ export function apply(
             schedules[sessionId] = task.id;
           }
         } else if (sidebarSchedules && employee === 'b') {
+          sidebarFailureSessionId = reference.sessionId;
           await ctx.schedule.create({
             title: '后台定时投递',
             prompt: '生成后台员工的工作摘要',

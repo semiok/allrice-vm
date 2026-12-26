@@ -73,7 +73,7 @@ const brand = {
 } as const;
 const team = {
   id: teamTaskPlugin.id,
-  name: '团队任务',
+  name: '团队协作',
   Icon: IconUsersOutlineRegular,
 } as const;
 const teamExample =

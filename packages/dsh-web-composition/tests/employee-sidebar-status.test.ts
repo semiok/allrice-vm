@@ -53,7 +53,10 @@ function source<T>(snapshot: T) {
   };
 }
 
-function fixture(refreshCompletion?: () => Promise<void>) {
+function fixture(
+  refreshCompletion?: () => Promise<void>,
+  accountReading = false,
+) {
   const a1 = { ...makeRow('a1', 'a'), pinnedAt: '2026-12-02T00:00:00.000Z' };
   const a2 = makeRow('a2', 'a');
   const b1 = makeRow('b1', 'b');
@@ -93,12 +96,19 @@ function fixture(refreshCompletion?: () => Promise<void>) {
     'sidebar-test',
     new AbortController().signal,
   );
+  let viewed: string | undefined;
   const sidebar = createEmployeeSidebarStatus(
     { list, activity },
     principal,
     () => directory,
     firstPrompt,
     refreshCompletion,
+    undefined,
+    undefined,
+    undefined,
+    accountReading
+      ? () => directory.roots.find(({ target }) => target.threadId === viewed)
+      : undefined,
   );
   return {
     sidebar,
@@ -106,6 +116,9 @@ function fixture(refreshCompletion?: () => Promise<void>) {
     list,
     activity,
     revoke,
+    view(threadId?: string) {
+      viewed = threadId;
+    },
     getDirectory: () => directory,
     setDirectory: (next: AccountWorkbenchDirectory) => {
       directory = next;
@@ -197,7 +210,7 @@ it('projects live native status by account root and retains it through the nativ
       id: 'b1',
       running: false,
       pinned: false,
-      completed: false,
+      completed: true,
       runningSubagentCount: 1,
     },
   ]);
@@ -205,7 +218,7 @@ it('projects live native status by account root and retains it through the nativ
     f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1'),
   ).toMatchObject({
     completionOutcome: 'unknown',
-    completed: false,
+    completed: true,
   });
   f.activity.publish(
     new Map([
@@ -238,7 +251,7 @@ it('projects live native status by account root and retains it through the nativ
   );
   f.list.publish({ ...f.list.getSnapshot(), ids: [], byId: {} });
   expect(derived()).toMatchObject([
-    { id: 'a1', completed: false, running: false, pinned: true },
+    { id: 'a1', completed: true, running: false, pinned: true },
     { id: 'a2', completed: false },
     { id: 'b1', completed: false, runningSubagentCount: 0 },
   ]);
@@ -493,7 +506,7 @@ it.each([
   },
 );
 
-it('does not reuse an earlier green result when an evicted session starts and stops again', () => {
+it('does not reuse an earlier execution receipt when an evicted session starts and stops again', () => {
   const f = fixture();
   const initial = f.getDirectory();
   const root = initial.roots[0]!;
@@ -545,6 +558,121 @@ it('does not reuse an earlier green result when an evicted session starts and st
     vi.fn(),
   );
   expect(outcome()).toBe('succeeded');
+});
+
+it('projects a background terminal receipt and native unread independently of an open binding', () => {
+  const f = fixture();
+  const id = nativeId('b1');
+  const directory = f.getDirectory();
+  const background = directory.workspace.sessions.find(
+    (row) => row.id === 'b1',
+  )!;
+  const row = () =>
+    f.sidebar.getSnapshot().sessions.find((row) => row.id === 'b1');
+  const withTask = {
+    ...directory,
+    workspace: {
+      ...directory.workspace,
+      sessions: directory.workspace.sessions.map((row) =>
+        row === background
+          ? {
+              ...row,
+              nativeTask: { state: 'succeeded' as const, terminalTurn: 3 },
+            }
+          : row,
+      ),
+    },
+  };
+  const publishReadState = (
+    completionUnread: boolean,
+    completionFailed = false,
+  ) =>
+    f.activity.publish(
+      new Map([
+        [
+          id,
+          {
+            running: false,
+            pendingInteraction: undefined,
+            completionUnread,
+            completionFailed,
+          },
+        ],
+      ]),
+    );
+  f.setDirectory(withTask);
+  publishReadState(true);
+  expect(row()).toMatchObject({
+    completed: true,
+    completionOutcome: 'succeeded',
+  });
+  publishReadState(false);
+  expect(row()).toMatchObject({
+    completed: false,
+    completionOutcome: undefined,
+  });
+  f.setDirectory(directory);
+  publishReadState(true, true);
+  expect(row()).toMatchObject({
+    completed: false,
+    completionOutcome: 'failed',
+  });
+
+  f.setDirectory({
+    ...withTask,
+    roots: withTask.roots.filter(({ target }) => target.threadId !== 'b1'),
+  });
+  expect(row()).toMatchObject({
+    completed: false,
+    completionOutcome: undefined,
+  });
+  expect(f.sidebar.markReading('b1', true)).toBe(false);
+});
+
+it('reads and marks only locally authorized account turns without a Host reading feed', () => {
+  const f = fixture(undefined, true);
+  const row = () =>
+    f.sidebar.getSnapshot().sessions.find(({ id }) => id === 'b1');
+  const initial = f.getDirectory();
+  const root = initial.roots.find(({ target }) => target.threadId === 'b1')!;
+  expect(row()?.completed).toBe(false);
+  f.setDirectory({
+    ...initial,
+    workspace: {
+      ...initial.workspace,
+      sessions: initial.workspace.sessions.map((thread) =>
+        thread.id === 'b1'
+          ? { ...thread, nativeTask: { state: 'succeeded', terminalTurn: 3 } }
+          : thread,
+      ),
+    },
+  });
+  expect(row()?.completed).toBe(true);
+  f.view('b1');
+  const binding = {
+    session: source({ openState: 'open' }),
+    eventSource: source({
+      entries: [
+        {
+          type: 'event',
+          event: {
+            type: 'turn/end',
+            seq: 10,
+            data: { turn: 3, reason: { kind: 'completed' } },
+          },
+        },
+      ],
+    }),
+  } as unknown as Parameters<typeof f.sidebar.observeOutcome>[1];
+  f.sidebar.observeOutcome(root, binding, new AbortController().signal, row);
+  expect(row()?.completed).toBe(false);
+  f.view();
+  expect(row()?.completed).toBe(false);
+  expect(f.sidebar.markReading('b1', true)).toBe(true);
+  expect(row()?.completed).toBe(true);
+  f.revoke.abort();
+  expect(row()?.readingUnread).toBeUndefined();
+  expect(f.sidebar.markReading('b1', true)).toBe(false);
 });
 
 it.each(['failed', 'cancelled'] as const)(
@@ -625,16 +753,14 @@ it('rejects a late end event for the outline already present before a new run', 
       },
     },
   } as SessionListState);
-  const activity = (running: boolean) =>
-    f.activity.publish(
-      new Map([[id, { running, completionUnread: !running }]]),
-    );
+  const activity = (running: boolean, completionUnread = !running) =>
+    f.activity.publish(new Map([[id, { running, completionUnread }]]));
   const row = () => f.sidebar.getSnapshot().sessions[0];
   activity(false);
   expect(row()?.completionOutcome).toBe('unknown');
   activity(true);
   expect(row()?.completionOutcome).toBeUndefined();
-  activity(false);
+  activity(false, false);
   expect(row()?.completed).toBe(false);
   const end = (turn: number) => ({
     type: 'event',
@@ -654,6 +780,8 @@ it('rejects a late end event for the outline already present before a new run', 
     view.signal,
     () => f.sidebar.getSnapshot(),
   );
+  expect(row()?.completionOutcome).toBeUndefined();
+  activity(false);
   expect(row()?.completionOutcome).toBe('unknown');
   entries.publish({ entries: [end(2)] });
   expect(row()?.completionOutcome).toBe('succeeded');

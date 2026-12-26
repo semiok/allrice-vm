@@ -1,4 +1,9 @@
-import { brandMediaRelease, type IndustryPackId } from '@allrice/contracts';
+import {
+  brandMediaRelease,
+  type IndustryPackId,
+  type MeIndustryPackView,
+} from '@allrice/contracts';
+import type { WorkbenchQueryScope } from '@allrice/ui/workbench';
 import {
   scienceGuideEntries,
   type ScienceGuideEntry,
@@ -18,7 +23,8 @@ import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
 import {
   readIndustryPackCatalog,
   readScopedIndustryPacks,
-  subscribeIndustryPackChanges,
+  type ConfirmedIndustryPackChange,
+  type SciencePackWorkspaceScope,
 } from './employee-science-pack-http';
 import {
   VocationalSkillRequestError,
@@ -60,21 +66,13 @@ export interface IndustryPackGuide {
   confirmEntry(id: string, signal: AbortSignal): Promise<string | undefined>;
 }
 
-type WatchCapability<T> = (
-  scope: VocationalSkillScope,
-  signal: AbortSignal,
-  publish: (value: T, status?: GuideReadStatus) => void,
-) => void;
 export type GuideReadStatus = 'ready' | 'denied' | 'unavailable';
 
-/** Provider values represent only confirmed grants for this exact scope.
- * A provider clears a revoked or uncertain grant before rereading. */
 export interface NewSessionGuideSources {
   readonly brandEmployees?: {
     getIds(scope: VocationalSkillScope): readonly string[];
     subscribe(listener: () => void): () => void;
   };
-  readonly watchIndustry: WatchCapability<readonly IndustryPackGuide[]>;
   readonly loginSessionId: string;
 }
 
@@ -303,117 +301,212 @@ export function watchGuidePluginInstallation(
   void refresh();
 }
 
-export function watchGuideIndustry(
+export interface GuideIndustryWorkspace {
+  readonly scope: SciencePackWorkspaceScope;
+  readonly query: WorkbenchQueryScope;
+  readonly versions: ReadonlyMap<string, string>;
+  readonly rosterKey: string;
+}
+
+type WorkspacePacks = {
+  readonly versions: ReadonlyMap<string, string>;
+  readonly packs: readonly MeIndustryPackView[];
+};
+
+/** One read of the employee enablement matrix for the admitted workspace. */
+export function createGuideIndustryCatalog() {
+  const resource = 'catalog';
+  let workspace: GuideIndustryWorkspace | undefined;
+  let unsubscribe: (() => void) | undefined;
+  let readRevision = 0;
+  let refreshNeeded = false;
+  let refreshing: Promise<WorkspacePacks | undefined> | undefined;
+  const listeners = new Set<() => void>();
+  const notify = () => listeners.forEach((listener) => listener());
+
+  function fetchCatalog() {
+    if (!workspace || workspace.query.signal.aborted) return;
+    const { query, scope, versions } = workspace;
+    return query.fetch<WorkspacePacks>({
+      resource,
+      staleTime: Infinity,
+      gcTime: Infinity,
+      async read(signal) {
+        try {
+          const { packs } = await readIndustryPackCatalog(
+            scope,
+            signal,
+            undefined,
+            false,
+          );
+          return { versions, packs };
+        } catch (error) {
+          if (panelReadDenied(error) && !signal.aborted)
+            return { versions, packs: [] };
+          throw error;
+        }
+      },
+    });
+  }
+
+  function ensure() {
+    const query = workspace?.query;
+    if (!query || query.signal.aborted) return;
+    if (!refreshNeeded) return fetchCatalog();
+    if (refreshing) return refreshing;
+    const revision = readRevision;
+    const read = (async () => {
+      await query.revalidateResource(resource, { refetchType: 'none' });
+      if (revision !== readRevision || query.signal.aborted) return;
+      const data = await fetchCatalog();
+      if (revision === readRevision && data) refreshNeeded = false;
+      return data;
+    })().finally(() => {
+      if (refreshing === read) refreshing = undefined;
+    });
+    refreshing = read;
+    return read;
+  }
+
+  function invalidate(change?: ConfirmedIndustryPackChange) {
+    if (!workspace || workspace.query.signal.aborted) return;
+    const { query, scope } = workspace;
+    if (
+      change &&
+      (change.scope.loginSessionId !== scope.loginSessionId ||
+        change.scope.workspaceId !== scope.workspaceId ||
+        change.scope.organizationId !== scope.organizationId ||
+        change.scope.personId !== scope.personId)
+    )
+      return;
+    readRevision++;
+    refreshNeeded = true;
+    refreshing = undefined;
+    void query.cancel(resource).catch(() => {});
+    const current = query.getData<WorkspacePacks>(resource);
+    if (!change || !current) {
+      query.clearData(resource);
+      return;
+    }
+    const { receipt } = change;
+    // The confirmed write carries the complete matrix for this pack. Keep
+    // unrelated packs visible while the workspace directory is revalidated.
+    const packs = current.packs.flatMap((pack) => {
+      if (pack.packId !== receipt.packId) return [pack];
+      if (pack.revision !== receipt.revision) return [];
+      const previous = new Map(
+        pack.employees.map((employee) => [employee.instanceId, employee]),
+      );
+      return [
+        {
+          ...pack,
+          employees: receipt.employees.map((employee) => {
+            const before = previous.get(employee.instanceId);
+            return before &&
+              (before.bindingRevision ?? 0) > (employee.bindingRevision ?? 0)
+              ? before
+              : employee;
+          }),
+        },
+      ];
+    });
+    void query.setData(resource, { ...current, packs }).catch(() => {});
+  }
+
+  function refresh(clear = false) {
+    if (clear) invalidate();
+    else refreshNeeded = true;
+    return ensure();
+  }
+
+  return {
+    setWorkspace(next: GuideIndustryWorkspace | undefined) {
+      if (
+        next?.query === workspace?.query &&
+        next?.rosterKey === workspace?.rosterKey
+      )
+        return;
+      const sameWorkspace = next?.query === workspace?.query;
+      readRevision++;
+      refreshing = undefined;
+      refreshNeeded = sameWorkspace;
+      unsubscribe?.();
+      workspace = next;
+      unsubscribe = next?.query.subscribe(notify);
+      notify();
+      void ensure()?.catch(() => {});
+    },
+    ensure,
+    refresh,
+    invalidate,
+    markStale() {
+      refreshNeeded = true;
+    },
+    refreshPending() {
+      if (refreshNeeded) return ensure();
+    },
+    subscribe(listener: () => void) {
+      listeners.add(listener);
+      return () => listeners.delete(listener);
+    },
+    get(
+      target: Pick<VocationalSkillScope, 'workspaceId' | 'employeeInstanceId'>,
+      version: string,
+    ) {
+      if (
+        workspace?.scope.workspaceId !== target.workspaceId ||
+        workspace.versions.get(target.employeeInstanceId) !== version
+      )
+        return;
+      const data = workspace.query.getData<WorkspacePacks>(resource);
+      if (data?.versions.get(target.employeeInstanceId) === version)
+        return data.packs;
+    },
+  };
+}
+
+export function employeeGuideIndustry(
   scope: VocationalSkillScope,
+  packs: readonly MeIndustryPackView[],
   signal: AbortSignal,
-  publish: (
-    packs: readonly IndustryPackGuide[],
-    status?: GuideReadStatus,
-  ) => void,
-  view: GuideVisibility,
-) {
-  let reading: AbortController | undefined;
-  let stale = true;
-  function readEnabled(
-    packs: Awaited<ReturnType<typeof readScopedIndustryPacks>>['packs'],
-  ) {
-    return packs.filter(({ employees }) =>
+  refresh: () => void,
+): readonly IndustryPackGuide[] {
+  const enabled = (value: readonly MeIndustryPackView[]) =>
+    value.filter(({ employees }) =>
       employees.some(
         (employee) =>
           employee.instanceId.toLowerCase() ===
             scope.employeeInstanceId.toLowerCase() && employee.enabled,
       ),
     );
-  }
-  async function refresh() {
-    if (signal.aborted || !view.current()) return;
-    stale = false;
-    reading?.abort();
-    const controller = new AbortController();
-    reading = controller;
-    const attempt = AbortSignal.any([signal, controller.signal]);
-    try {
-      const { packs } = await readIndustryPackCatalog(scope, attempt);
-      if (attempt.aborted) return;
-      if (!view.current()) {
-        stale = true;
-        return;
+  return enabled(packs).map((pack) => ({
+    id: pack.packId,
+    releaseRevision: pack.releaseDigest,
+    title: pack.displayName,
+    description: pack.description,
+    entries: () => scienceGuideEntries(pack, scope.employeeInstanceId),
+    async confirmEntry(id, caller) {
+      const active = AbortSignal.any([signal, caller]);
+      try {
+        const { packs: latest } = await readScopedIndustryPacks(scope, active, {
+          bypassCache: true,
+        });
+        if (active.aborted) return;
+        const admitted = enabled(latest).find(
+          (item) =>
+            item.packId === pack.packId &&
+            item.releaseDigest === pack.releaseDigest,
+        );
+        if (admitted)
+          return scienceGuideEntries(admitted, scope.employeeInstanceId).find(
+            (entry) => entry.id === id,
+          )?.prompt;
+        refresh();
+      } catch (error) {
+        if (!active.aborted && panelReadDenied(error)) refresh();
       }
-      publish(
-        readEnabled(packs).map((pack) => ({
-          id: pack.packId,
-          releaseRevision: pack.releaseDigest,
-          title: pack.displayName,
-          description: pack.description,
-          entries: () => scienceGuideEntries(pack, scope.employeeInstanceId),
-          async confirmEntry(id, caller) {
-            const active = AbortSignal.any([signal, caller]);
-            try {
-              const { packs: latest } = await readScopedIndustryPacks(
-                scope,
-                active,
-                { bypassCache: true },
-              );
-              const enabled = readEnabled(latest).find(
-                (item) =>
-                  item.packId === pack.packId &&
-                  item.releaseDigest === pack.releaseDigest,
-              );
-              if (active.aborted) return;
-              if (enabled)
-                return scienceGuideEntries(
-                  enabled,
-                  scope.employeeInstanceId,
-                ).find((entry) => entry.id === id)?.prompt;
-              if (!active.aborted) {
-                publish([]);
-                void refresh();
-              }
-            } catch {
-              if (!active.aborted) publish([]);
-            }
-            return undefined;
-          },
-        })),
-        'ready',
-      );
-    } catch (error) {
-      if (!attempt.aborted) {
-        if (panelReadDenied(error)) {
-          publish([], 'denied');
-        } else {
-          stale = true;
-          publish([], 'unavailable');
-        }
-      }
-    } finally {
-      if (reading === controller) reading = undefined;
-    }
-  }
-  subscribeIndustryPackChanges(() => {
-    reading?.abort();
-    stale = true;
-    publish([]);
-    // The existing document listeners invalidate the shared cache in this event.
-    queueMicrotask(refresh);
-  }, signal);
-  document.addEventListener(
-    'visibilitychange',
-    () => {
-      if (!document.hidden) void refresh();
     },
-    { signal },
-  );
-  const off = view.subscribe(() => {
-    if (stale && view.current()) void refresh();
-    else if (!view.current() && reading) {
-      stale = true;
-      reading.abort();
-      reading = undefined;
-    }
-  });
-  signal.addEventListener('abort', off, { once: true });
-  void refresh();
+  }));
 }
 
 export type GuideCatalog = Readonly<{
@@ -443,6 +536,7 @@ export function createGuideCatalogCache(
     update: (patch: Partial<GuideCatalog>) => void,
     visibility: GuideVisibility,
   ) => void,
+  industry?: ReturnType<typeof createGuideIndustryCatalog>,
 ) {
   type Entry = {
     authority: AbortSignal;
@@ -454,16 +548,48 @@ export function createGuideCatalogCache(
   const entries = new Map<string, Entry>();
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach((listener) => listener());
+  const unsubscribeIndustry = industry?.subscribe(notify);
+  const projected = new WeakMap<
+    AbortSignal,
+    {
+      readonly key: string;
+      readonly packs: readonly MeIndustryPackView[];
+      readonly plugins: GuideCatalog;
+      readonly catalog: GuideCatalog;
+    }
+  >();
   function enter(entry: Entry) {
     if (++entry.views === 1)
       entry.visibilityListeners.forEach((listener) => listener());
   }
   return {
-    get(key: string | undefined, authority: AbortSignal | undefined) {
-      const entry = key && entries.get(key);
-      return entry && entry.authority === authority && !entry.authority.aborted
-        ? entry.catalog
-        : emptyGuideCatalog;
+    get(
+      key: string | undefined,
+      authority: AbortSignal | undefined,
+      target?: VocationalSkillScope & { employeeVersionId: string },
+    ) {
+      if (!key || !authority || authority.aborted) return emptyGuideCatalog;
+      const entry = entries.get(key);
+      const plugins =
+        entry?.authority === authority ? entry.catalog : emptyGuideCatalog;
+      const packs = target && industry?.get(target, target.employeeVersionId);
+      if (!target || !packs) return plugins;
+      const previous = projected.get(authority);
+      if (
+        previous?.key === key &&
+        previous.packs === packs &&
+        previous.plugins === plugins
+      )
+        return previous.catalog;
+      const catalog: GuideCatalog = {
+        ...plugins,
+        industry: employeeGuideIndustry(target, packs, authority, () => {
+          void industry?.refresh(true)?.catch(() => {});
+        }),
+        industryStatus: 'ready',
+      };
+      projected.set(authority, { key, packs, plugins, catalog });
+      return catalog;
     },
     subscribe(listener: () => void) {
       listeners.add(listener);
@@ -521,6 +647,7 @@ export function createGuideCatalogCache(
       };
     },
     dispose() {
+      unsubscribeIndustry?.();
       for (const entry of entries.values()) entry.stop.abort();
       listeners.clear();
     },

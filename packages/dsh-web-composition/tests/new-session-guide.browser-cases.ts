@@ -46,6 +46,74 @@ export const nativeConversation = (page: Page) =>
     '[data-conversation-content][data-conversation-variant="main"][data-conversation-session]',
   );
 
+async function expectShortGuideCard(card: Locator, draft: string) {
+  const geometry = await card.evaluate((button) => {
+    const scroll = button.closest<HTMLElement>('[data-allrice-guide-scroll]')!;
+    const area = scroll.getBoundingClientRect();
+    const before = button.getBoundingClientRect();
+    if (area.height > 0) {
+      scroll.scrollBy({
+        top: before.y + before.height / 2 - area.y - area.height / 2,
+        behavior: 'instant',
+      });
+    }
+    const rect = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      rect.x + rect.width / 2,
+      rect.y + rect.height / 2,
+    );
+    const usableHeight = area.height > 0;
+    const clickable = button.contains(hit);
+    const chain = [];
+    if (!usableHeight || !clickable) {
+      for (
+        let node: HTMLElement | null = scroll;
+        node;
+        node = node.parentElement
+      ) {
+        const style = getComputedStyle(node);
+        chain.push({
+          element:
+            node.getAttribute('data-slot') || node.className || node.tagName,
+          box: node.getBoundingClientRect().toJSON(),
+          display: style.display,
+          flex: style.flex,
+          minHeight: style.minHeight,
+          overflowY: style.overflowY,
+          scrollHeight: node.scrollHeight,
+          scrollTop: node.scrollTop,
+        });
+      }
+    }
+    const composer = button
+      .closest('[data-conversation-content]')!
+      .querySelector('[data-composer-card]')!;
+    const inputScroll = composer.querySelector('[data-input-scroll]')!;
+    return {
+      usableHeight,
+      clickable,
+      area: area.toJSON(),
+      card: rect.toJSON(),
+      hit: hit
+        ? { tag: hit.tagName.toLowerCase(), class: hit.getAttribute('class') }
+        : null,
+      composer: composer.getBoundingClientRect().toJSON(),
+      inputScroll: {
+        clientHeight: inputScroll.clientHeight,
+        scrollHeight: inputScroll.scrollHeight,
+        maxHeight: getComputedStyle(inputScroll).maxHeight,
+      },
+      chain,
+    };
+  });
+  const { usableHeight, clickable } = geometry;
+  expect(
+    { usableHeight, clickable },
+    `${draft} ${JSON.stringify(geometry)}`,
+  ).toEqual({ usableHeight: true, clickable: true });
+  return geometry;
+}
+
 export async function verifyDraftComposerParity(
   page: Page,
   options: {
@@ -68,7 +136,7 @@ export async function verifyDraftComposerParity(
   const draft = nativeConversation(page).locator(
     '[data-composer-card]:visible',
   );
-  const switchName = '当前会话的团队任务';
+  const switchName = '当前会话的团队协作';
   const states = [
     { text: '' },
     { text: '核对目录\n保留上下文\n记录结果' },
@@ -322,7 +390,7 @@ export async function verifyDraftComposerParity(
               animations: 'disabled',
             });
         }
-        await editor.fill('');
+        await clearGuideDraft(editor);
         if (width === 390 && theme === 'light') {
           const model = draft.locator('[aria-haspopup="menu"]');
           await model.hover();
@@ -348,21 +416,41 @@ export async function verifyDraftComposerParity(
             name: '展开侧边栏',
             exact: true,
           });
-          const [backBox, menuBox] = await Promise.all([
-            back.boundingBox(),
-            menu.boundingBox(),
-          ]);
-          expect(backBox!.x).toBeGreaterThanOrEqual(
-            menuBox!.x + menuBox!.width,
-          );
+          await expectGuideBackButton(page);
           await back.click();
+          await menu.waitFor();
           const mobile = page.viewportSize()!;
           await page.setViewportSize({ width: 390, height: 360 });
           try {
             const lastCard = guide.locator('[data-guide-page]').last();
+            const empty = await expectShortGuideCard(lastCard, 'empty draft');
             await lastCard.click();
             await back.waitFor();
             await back.click();
+
+            const text = states[2]!.text;
+            await editor.fill(text);
+            await expect.poll(() => editor.innerText()).toBe(text);
+            const filled = await expectShortGuideCard(
+              lastCard,
+              'multiline draft',
+            );
+            expect(filled.composer.height).toBeGreaterThan(
+              empty.composer.height,
+            );
+            expect(filled.inputScroll.scrollHeight).toBeGreaterThan(
+              filled.inputScroll.clientHeight,
+            );
+            expect(filled.inputScroll.maxHeight).toBe('96px');
+            await lastCard.click();
+            await back.waitFor();
+            await back.click();
+            await clearGuideDraft(editor);
+
+            console.info(
+              'A8 390x360 guide geometry',
+              JSON.stringify({ empty, filled }),
+            );
           } finally {
             await page.setViewportSize(mobile);
           }
@@ -450,8 +538,86 @@ export async function verifyDraftComposerParity(
 }
 
 export async function clickSidebarNewSession(button: Locator) {
-  await button.locator('xpath=ancestor::*[@data-employee-heading][1]').hover();
-  await button.click();
+  await button.scrollIntoViewIfNeeded();
+  const heading = button.locator(
+    'xpath=ancestor::*[@data-employee-heading][1]',
+  );
+  await heading.hover();
+  const box = (await button.boundingBox())!;
+  // Move the pointer with the row's hover affordance in view. Playwright's
+  // click checks the target before it moves the pointer after a list scroll.
+  await button.page().mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+  try {
+    await button.click();
+  } catch (cause) {
+    const hit = await button.evaluate((element) => {
+      const card = element.closest('[data-employee-heading]')!;
+      const actions = element.closest('[data-employee-actions]')!;
+      const { x, y, width, height } = element.getBoundingClientRect();
+      const underPointer = document.elementFromPoint(
+        x + width / 2,
+        y + height / 2,
+      );
+      return {
+        box: { x, y, width, height },
+        hovered: card.matches(':hover'),
+        opacity: getComputedStyle(actions).opacity,
+        pointerEvents: getComputedStyle(actions).pointerEvents,
+        hitRole: underPointer?.getAttribute('role'),
+        hitLabel: underPointer?.getAttribute('aria-label'),
+      };
+    });
+    throw new Error(
+      'Employee new-session button hit test: ' + JSON.stringify(hit),
+      { cause },
+    );
+  }
+}
+
+export async function readFirstNewSessionFrame(plus: Locator) {
+  const sample = await plus.evaluateHandle((button) => {
+    const { promise, resolve } = Promise.withResolvers<{
+      drawer: boolean;
+      editors: number;
+      title: string | null;
+      cards: string[];
+    }>();
+    button.addEventListener(
+      'click',
+      () =>
+        requestAnimationFrame(() => {
+          const pending = document.querySelector(
+            '[data-allrice-pending-new-session]',
+          );
+          const visible = (node: Element | null) =>
+            !!node?.getClientRects().length &&
+            getComputedStyle(node).visibility !== 'hidden' &&
+            !node.closest('[inert]');
+          resolve({
+            drawer: visible(
+              document.querySelector('#chat-sidebar[data-mobile-page]'),
+            ),
+            editors: [
+              ...document.querySelectorAll(
+                '[data-composer-input][contenteditable="true"]',
+              ),
+            ].filter(visible).length,
+            title: pending?.querySelector('h1')?.textContent ?? null,
+            cards: [
+              ...(pending?.querySelectorAll('[data-guide-page]') ?? []),
+            ].map((node) => node.getAttribute('data-guide-page')!),
+          });
+        }),
+      { once: true, capture: true },
+    );
+    return { promise };
+  });
+  try {
+    await clickSidebarNewSession(plus);
+    return await sample.evaluate(({ promise }) => promise);
+  } finally {
+    await sample.dispose();
+  }
 }
 
 export const idleNewSessionBudgetMs =
@@ -1505,6 +1671,63 @@ async function checkLandscapeHeroAntiClip(page: Page) {
   }
 }
 
+export async function expectGuideBackButton(page: Page) {
+  const back = blankSessionGuide(page).getByRole('button', {
+    name: '返回新会话',
+    exact: true,
+  });
+  const width = page.viewportSize()!.width;
+  const mobile = width < 768;
+  const position = await back.evaluate((button) => {
+    const header = button.parentElement!;
+    const headerBox = header.getBoundingClientRect();
+    const headerStyle = getComputedStyle(header);
+    const style = getComputedStyle(button);
+    const border = getComputedStyle(button, '::before').borderInlineStartWidth;
+    const box = button.getBoundingClientRect();
+    const content = button.closest('[data-conversation-content]')!;
+    const conversation = content.getBoundingClientRect();
+    return {
+      x: box.x - conversation.x,
+      y: box.y,
+      centerOffset:
+        box.y +
+        box.height / 2 -
+        (headerBox.y +
+          (headerBox.height - parseFloat(headerStyle.borderBlockEndWidth)) / 2),
+      height: box.height,
+      fontSize: style.fontSize,
+      border,
+      radius: parseFloat(style.borderStartStartRadius),
+      headerPadding: headerStyle.paddingInlineStart,
+      headerMinHeight: headerStyle.minBlockSize,
+      headerBorder: headerStyle.borderBlockEndWidth,
+      icon: button.querySelector('svg')!.getBoundingClientRect().width,
+    };
+  });
+  expect(await back.getAttribute('data-variant')).toBe('outline');
+  expect(position).toMatchObject({
+    height: 32,
+    fontSize: '14px',
+    border: '1px',
+    headerPadding: mobile ? '16px' : '24px',
+    headerMinHeight: '56px',
+    headerBorder: '1px',
+    icon: 16,
+  });
+  expect(position.radius).toBeGreaterThanOrEqual(6);
+  expect(Math.abs(position.centerOffset)).toBeLessThanOrEqual(0.5);
+  expect(Math.abs(position.x - (mobile ? 16 : 24))).toBeLessThanOrEqual(0.5);
+  if (mobile) {
+    expect(position.y).toBeLessThan(40);
+    expect(
+      await page
+        .getByRole('button', { name: '展开侧边栏', exact: true })
+        .count(),
+    ).toBe(0);
+  }
+}
+
 export async function captureNewSessionGuide(
   page: Page,
   browserVersion: string,
@@ -1541,8 +1764,7 @@ export async function captureNewSessionGuide(
     await checkShortHomeBack(page);
     await checkGuideSidebarResize(page, guide.locator('[data-guide-pages]'));
   }
-  if (!enabled && !parent && variant !== 'guide' && variant !== 'double')
-    return;
+  if (!enabled && !parent && !detail && variant !== 'double') return;
   const artifacts =
     enabled || parent
       ? await createBrowserArtifacts(
@@ -1579,9 +1801,7 @@ export async function captureNewSessionGuide(
       };
       await page.setViewportSize(size);
       await waitForGuideSidebar(page, width === 390);
-      for (const mode of artifacts
-        ? (['light', 'dark'] as const)
-        : (['light'] as const)) {
+      for (const mode of ['light', 'dark'] as const) {
         await page.emulateMedia({ colorScheme: mode });
         await page.waitForFunction(
           (dark) => document.body.hasAttribute('data-ds-dark-theme') === dark,
@@ -1592,6 +1812,7 @@ export async function captureNewSessionGuide(
           await page.evaluate(() => document.documentElement.scrollWidth),
         ).toBe(width);
         if (detail) {
+          await expectGuideBackButton(page);
           const opacity = await guide
             .locator('svg[data-guide-illustration]')
             .evaluateAll((drawings) => {

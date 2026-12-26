@@ -1,9 +1,9 @@
 'use client';
 
+import { Button } from '@allrice/ui/workbench';
 import { WorkbenchToastNotice } from './workbench-panel-alert';
 import { useState, type ChangeEvent, type FormEvent } from 'react';
 import {
-  Button,
   DisclosureRow,
   IconShieldOutlineRegular,
   Input,
@@ -89,12 +89,81 @@ export function AccountPasswordSettings({
       if (!scope?.signal.aborted) setPending(false);
     }
   }
-  return (
+  const form = (
     <div
       className={
-        nativeSettings ? styles.nativePasswordRow : styles.settingsFold
+        nativeSettings ? styles.nativePasswordBody : styles.settingsFoldBody
       }
     >
+      <p>修改后，请在各设备上使用新密码重新登录。</p>
+      <form
+        className={
+          nativeSettings ? styles.nativePasswordForm : styles.passwordForm
+        }
+        onSubmit={submit}
+      >
+        <label>
+          当前密码
+          <Input
+            {...field('currentPassword')}
+            type="password"
+            autoComplete="current-password"
+            required
+          />
+        </label>
+        <label>
+          新密码
+          <Input
+            {...field('newPassword')}
+            type="password"
+            autoComplete="new-password"
+            minLength={8}
+            maxLength={256}
+            required
+          />
+        </label>
+        <label>
+          确认新密码
+          <Input
+            {...field('confirmPassword')}
+            type="password"
+            autoComplete="new-password"
+            minLength={8}
+            maxLength={256}
+            required
+          />
+        </label>
+        {error && (
+          <WorkbenchToastNotice tone="danger">{error}</WorkbenchToastNotice>
+        )}
+        <div
+          className={nativeSettings ? styles.nativePasswordSubmit : undefined}
+        >
+          <Button
+            type="submit"
+            variant="outline"
+            size={nativeSettings ? 'md' : 'sm'}
+            disabled={pending}
+          >
+            {pending ? '正在保存…' : '修改密码并重新登录'}
+          </Button>
+        </div>
+      </form>
+    </div>
+  );
+  if (nativeSettings)
+    return (
+      <section className={styles.nativePasswordRow}>
+        <h2 className={styles.nativePasswordTitle}>
+          <IconShieldOutlineRegular size={16} />
+          修改登录密码
+        </h2>
+        {form}
+      </section>
+    );
+
+  return (
+    <div className={styles.settingsFold}>
       <DisclosureRow
         icon={<IconShieldOutlineRegular size={14} />}
         title="修改登录密码"
@@ -102,72 +171,9 @@ export function AccountPasswordSettings({
         expandable
         expandOnRowClick
         onToggle={() => setOpen((value) => !value)}
-        titleClassName={
-          nativeSettings ? styles.nativePasswordTitle : styles.settingsFoldTitle
-        }
+        titleClassName={styles.settingsFoldTitle}
       >
-        {open && (
-          <div
-            className={
-              nativeSettings
-                ? styles.nativePasswordBody
-                : styles.settingsFoldBody
-            }
-          >
-            <p>修改后，请在各设备上使用新密码重新登录。</p>
-            <form
-              className={
-                nativeSettings ? styles.nativePasswordForm : styles.passwordForm
-              }
-              onSubmit={submit}
-            >
-              <label>
-                当前密码
-                <Input
-                  {...field('currentPassword')}
-                  type="password"
-                  autoComplete="current-password"
-                  required
-                />
-              </label>
-              <label>
-                新密码
-                <Input
-                  {...field('newPassword')}
-                  type="password"
-                  autoComplete="new-password"
-                  minLength={8}
-                  maxLength={256}
-                  required
-                />
-              </label>
-              <label>
-                确认新密码
-                <Input
-                  {...field('confirmPassword')}
-                  type="password"
-                  autoComplete="new-password"
-                  minLength={8}
-                  maxLength={256}
-                  required
-                />
-              </label>
-              {error && (
-                <WorkbenchToastNotice tone="danger">
-                  {error}
-                </WorkbenchToastNotice>
-              )}
-              <Button
-                type="submit"
-                variant="outline"
-                size="sm"
-                disabled={pending}
-              >
-                {pending ? '正在保存…' : '修改密码并重新登录'}
-              </Button>
-            </form>
-          </div>
-        )}
+        {open && form}
       </DisclosureRow>
     </div>
   );

@@ -1,5 +1,10 @@
-import type { ReactElement, ReactNode, Ref, RefObject } from 'react';
-import { Popover, PopoverContent, PopoverTrigger } from '@allrice/ui/workbench';
+import type { ReactNode, Ref, RefObject } from 'react';
+import {
+  Button,
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from '@allrice/ui/workbench';
 
 export type DelegationTeamPopoverOpenDetails = {
   reason?: string;
@@ -16,7 +21,11 @@ export function DelegationTeamPopover({
   panelRef,
   panelClassName,
   ariaLabel,
-  trigger,
+  triggerRef,
+  triggerClassName,
+  triggerContent,
+  onTriggerMouseEnter,
+  onTriggerClick,
   shouldFocusOnOpen,
   onOpenChange,
   onRootMouseLeave,
@@ -32,7 +41,11 @@ export function DelegationTeamPopover({
   panelRef: RefObject<HTMLDivElement | null>;
   panelClassName?: string;
   ariaLabel: string;
-  trigger: ReactElement;
+  triggerRef: Ref<HTMLButtonElement>;
+  triggerClassName?: string;
+  triggerContent: ReactNode;
+  onTriggerMouseEnter(): void;
+  onTriggerClick(): void;
   shouldFocusOnOpen(): boolean;
   onOpenChange(open: boolean, details: DelegationTeamPopoverOpenDetails): void;
   onRootMouseLeave(): void;
@@ -61,7 +74,23 @@ export function DelegationTeamPopover({
           });
         }}
       >
-        <PopoverTrigger render={trigger} />
+        <PopoverTrigger
+          render={
+            <Button
+              ref={triggerRef}
+              className={triggerClassName}
+              variant="ghost"
+              size="xs"
+              aria-label={ariaLabel}
+              aria-haspopup="dialog"
+              aria-expanded={open}
+              onMouseEnter={onTriggerMouseEnter}
+              onClick={onTriggerClick}
+            >
+              {triggerContent}
+            </Button>
+          }
+        />
         <PopoverContent
           side="bottom"
           align="start"

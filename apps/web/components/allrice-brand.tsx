@@ -1,9 +1,13 @@
 import { AllriceMark } from './allrice-mark';
 import styles from './allrice-brand.module.css';
 
-export function AllriceBrand() {
+export function AllriceBrand({ stacked = false }: { stacked?: boolean }) {
   return (
-    <span className={styles.brand} role="img" aria-label="Allrice Workspace">
+    <span
+      className={stacked ? `${styles.brand} ${styles.stacked}` : styles.brand}
+      role="img"
+      aria-label="Allrice Workspace"
+    >
       <AllriceMark size={28} />
       <span className={styles.wordmark} aria-hidden="true">
         allr
@@ -15,9 +19,32 @@ export function AllriceBrand() {
         </span>
         ce
       </span>
-      <span className={styles.badge} aria-hidden="true">
-        WORKSPACE
-      </span>
+      {stacked ? (
+        <svg
+          className={styles.descriptor}
+          width="66"
+          height="10"
+          viewBox="0 0 66 10"
+          aria-hidden="true"
+          focusable="false"
+        >
+          <text
+            x="1"
+            y="8"
+            fill="currentColor"
+            fontFamily="Arial, Helvetica, sans-serif"
+            fontSize="8.5"
+            fontWeight="600"
+            letterSpacing="0.065em"
+          >
+            WORKSPACE
+          </text>
+        </svg>
+      ) : (
+        <span className={styles.badge} aria-hidden="true">
+          WORKSPACE
+        </span>
+      )}
     </span>
   );
 }

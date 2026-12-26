@@ -121,6 +121,11 @@
   vertical-align: 2px;
 }
 
+.menuItems :global(button[role='menuitem']) {
+  justify-content: flex-start;
+  gap: var(--ar-space-2);
+}
+
 .actions {
   position: absolute;
   inset-inline-end: var(--ar-space-1);

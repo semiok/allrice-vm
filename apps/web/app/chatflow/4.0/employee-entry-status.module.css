@@ -1,4 +1,5 @@
 .status {
+  --ar-entry-load-fade: 120ms;
   --ar-entry-canvas: var(--dsw-alias-bg-base);
   --ar-entry-ink: var(--dsw-alias-label-primary);
   --ar-entry-caption: var(--dsw-alias-label-secondary);
@@ -47,6 +48,27 @@
   inline-size: min(100%, 860px);
   padding-block-start: var(--ar-space-10);
   text-align: center;
+}
+
+.status:is(
+    [data-entry-loading-scene='workbench-load'],
+    [data-employee-entry-status='warming'],
+    [data-employee-entry-status='opening']
+  )
+  .panel {
+  visibility: hidden;
+  animation: workbenchReveal var(--ar-entry-load-fade) ease-out 360ms forwards;
+}
+
+@keyframes workbenchReveal {
+  from {
+    visibility: visible;
+    opacity: 0;
+  }
+  to {
+    visibility: visible;
+    opacity: 1;
+  }
 }
 
 .illustration {
@@ -426,6 +448,10 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .status {
+    --ar-entry-load-fade: 0ms;
+  }
+
   .actions .action[data-slot='workbench-button']::before {
     transition: none;
     scale: none;

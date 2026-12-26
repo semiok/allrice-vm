@@ -965,6 +965,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
               first.root.nativeSessionId,
               { timeout: 6_000 },
             );
+            expect(guideReads).toEqual([]);
             expect(
               await page.evaluate(() => window.__f0.selection().thread),
             ).toBeUndefined();
@@ -1289,7 +1290,7 @@ describe.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
         const editor = draft.getByRole('textbox');
         const send = draft.getByRole('button', { name: '发送消息' });
         const toggle = draft.getByRole('switch', {
-          name: '当前会话的团队任务',
+          name: '当前会话的团队协作',
         });
         const choices = [
           ['小蓝哥', 'blue'],

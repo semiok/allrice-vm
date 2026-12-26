@@ -320,7 +320,7 @@ suite('plain words in settings and automation for ordinary employees', () => {
             expect(computerText).toContain(words);
 
           const work = caseOf(page, 'work');
-          for (const words of ['深入攻关', '团队任务', '这项能力还没有开放'])
+          for (const words of ['深入攻关', '团队协作', '这项能力还没有开放'])
             expect(await work.innerText()).toContain(words);
 
           expect(await caseOf(page, 'automation-empty').innerText()).toContain(

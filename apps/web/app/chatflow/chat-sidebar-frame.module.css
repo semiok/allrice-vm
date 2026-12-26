@@ -66,6 +66,21 @@
   }
 }
 
+.workspaceHeader:has(.headerBrand) {
+  gap: 10px;
+}
+
+.headerBrand.headerBrand {
+  justify-content: space-between;
+  gap: 6px;
+  overflow: visible;
+  cursor: default;
+}
+
+.mobileHeader:has(.headerBrand) {
+  gap: 12px;
+}
+
 .mobileHeader {
   flex: none;
   display: flex;
@@ -220,13 +235,41 @@
   flex: none;
 }
 
-.employeeHeading {
+.employeeDivider {
+  flex: none;
+  border-block-start: 1px solid var(--dsw-alias-border-l2);
+  margin-block: var(--ar-space-2) var(--ar-space-1);
+}
+
+.footerActions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  margin: var(--ar-space-2) 0 0;
-  padding: 0 var(--ar-space-3);
-  color: var(--ar-text-secondary);
-  font: var(--ar-font-caption);
-  font-variant-numeric: tabular-nums;
+  gap: var(--ar-space-1);
+}
+
+.footerActions[data-rail] {
+  flex-direction: column;
+}
+
+.settingsSeat {
+  display: grid;
+  align-content: center;
+  flex: 1;
+  min-inline-size: 0;
+  min-block-size: 50px;
+}
+
+.footerActions[data-rail] .settingsSeat {
+  min-inline-size: 36px;
+  min-block-size: 54px;
+}
+
+.footerActions:not([data-rail]) [data-sidebar-settings-fallback] {
+  inline-size: 100%;
+  margin-inline: 0;
+}
+
+.settingsSeat [data-sidebar-settings-fallback] button {
+  background: transparent;
+  cursor: default;
 }

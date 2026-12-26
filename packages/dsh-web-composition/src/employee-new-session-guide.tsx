@@ -8,7 +8,7 @@ import {
   type DEntrySelectionInput,
 } from '@allrice/contracts';
 import { subagentPlugin } from '@allrice/contracts/employee-application-plugin';
-import { BackButton, Button } from '@allrice/ui/workbench';
+import { Button } from '@allrice/ui/workbench';
 import { noteAccountGuidePreparation } from '../../../apps/web/lib/d-entry/account-workbench-timing';
 import type { Context } from '@deepseek-ai/cordis';
 import type {} from '@deepseek-ai/dsh-client-ui-conversation/client';
@@ -39,12 +39,11 @@ import {
   canUseGuidePlugin,
   canShowNewSessionGuide,
   createGuideCatalogCache,
+  createGuideIndustryCatalog,
   newSessionGuidePages,
   watchGuideBrandMedia,
   watchGuidePluginInstallation,
   type IndustryPackGuide,
-  type GuideReadStatus,
-  type GuideVisibility,
   type NewSessionGuidePage,
   type NewSessionGuideSources,
 } from './employee-new-session-guide-catalog';
@@ -58,6 +57,7 @@ import {
 import { vocationalSkillsPanel } from './employee-vocational-skills';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-new-session-guide.module.css';
+import catalogCss from './employee-vocational-catalog.module.css';
 
 const cards = {
   industry: {
@@ -121,20 +121,21 @@ type Example = {
   | { kind: GuideItem['id'] | PluginExample }
   | { kind: 'science'; pack: IndustryPackGuide; entry: ScienceGuideEntry }
 );
-type GuideSources = Omit<NewSessionGuideSources, 'watchIndustry'> & {
-  watchIndustry(
-    scope: VocationalSkillScope,
-    signal: AbortSignal,
-    publish: (
-      packs: readonly IndustryPackGuide[],
-      status?: GuideReadStatus,
-    ) => void,
-    visibility: GuideVisibility,
-  ): void;
+type GuideTarget = Pick<
+  DEntrySelectionInput,
+  'workspaceId' | 'employeeInstanceId'
+>;
+type GuideSources = NewSessionGuideSources & {
   catalogScope(
-    target: Pick<DEntrySelectionInput, 'workspaceId' | 'employeeInstanceId'>,
+    target: GuideTarget,
     signal: AbortSignal,
-  ): { key: string; signal: AbortSignal } | undefined;
+  ):
+    | {
+        key: string;
+        signal: AbortSignal;
+        target: VocationalSkillScope & { employeeVersionId: string };
+      }
+    | undefined;
 };
 const brandExample: Example = {
   kind: 'brand',
@@ -145,7 +146,7 @@ const brandExample: Example = {
 };
 const teamExample: Example = {
   kind: 'team',
-  title: '团队任务',
+  title: '团队协作',
   description: '可以把一项工作交给有权限的同事，并在对话中查看结果。',
   example: '先看看有哪些同事，再把核对这份资料里关键结论的任务交给合适的同事。',
 };
@@ -164,6 +165,7 @@ export function bindEmployeeNewSessionGuide(
 ) {
   const preloads = new WeakMap<AbortSignal, () => void>();
   const releasePreload = (root: AbortSignal) => preloads.get(root)?.();
+  const industry = createGuideIndustryCatalog();
   const cache = createGuideCatalogCache((scope, signal, update, visibility) => {
     const pluginScope = { ...scope, loginSessionId: sources.loginSessionId };
     if (sources.brandEmployees)
@@ -200,13 +202,7 @@ export function bindEmployeeNewSessionGuide(
         }),
       visibility,
     );
-    sources.watchIndustry(
-      scope,
-      signal,
-      (industry, status) => update({ industry, industryStatus: status }),
-      visibility,
-    );
-  });
+  }, industry);
   const ownerKeys = new WeakMap<EmployeeAccountActiveRoot, number>();
   let lastOwnerKey = 0;
   const hero = 'conversation.hero.brand.mark';
@@ -256,14 +252,54 @@ export function bindEmployeeNewSessionGuide(
     ),
   );
   return {
-    async prepare(
-      root: EmployeeAccountActiveRoot['root'],
-      signal: AbortSignal,
-    ) {
+    industry,
+    Pending({
+      target,
+      signal,
+      leading,
+    }: {
+      target: GuideTarget;
+      signal: AbortSignal;
+      leading: React.ReactNode;
+    }) {
+      const scope = sources.catalogScope(target, signal);
+      const catalog = useSyncExternalStore(cache.subscribe, () =>
+        cache.get(scope?.key, scope?.signal, scope?.target),
+      );
+      const pages = newSessionGuidePages(catalog.industry, true);
+      return (
+        <section
+          className={`${css.shell} ${css.pending}`}
+          data-allrice-pending-new-session
+        >
+          <header className={css.pendingLeading}>{leading}</header>
+          <div className={css.scroll}>
+            <div className={`${css.column} ${css.home}`}>
+              <GuideGreeting
+                name={employeeName(target.employeeInstanceId)}
+                pageCount={pages.length}
+              />
+              <GuideCardGrid pages={pages} />
+            </div>
+          </div>
+          <div className={css.column}>
+            <div
+              role="status"
+              aria-label="正在打开会话"
+              aria-busy="true"
+              className={css.pendingComposer}
+            />
+          </div>
+        </section>
+      );
+    },
+    prepare(root: EmployeeAccountActiveRoot['root'], signal: AbortSignal) {
+      if (preloads.has(root.signal)) return;
       const { target } = root;
       const scope = sources.catalogScope(target, signal);
       if (!scope || signal.aborted || scope.signal.aborted) return;
       noteAccountGuidePreparation(root.signal);
+      void industry.ensure()?.catch(() => {});
       const stop = cache.watch(scope.key, scope.signal, target);
       if (!stop) return;
       releasePreload(root.signal);
@@ -279,6 +315,7 @@ export function bindEmployeeNewSessionGuide(
       // The mounted guide takes over this watch when history is ready.
     },
     dispose() {
+      industry.setWorkspace(undefined);
       removeGuide();
       removeMark();
       cache.dispose();
@@ -301,6 +338,38 @@ function GuideCardContent({ page }: { page: NewSessionGuidePage }) {
         <span className={css.description}>{description}</span>
       </span>
     </>
+  );
+}
+
+function GuideCardGrid({
+  pages,
+  open,
+  capture,
+  remember,
+}: {
+  pages: NewSessionGuidePage[];
+  open?: (page: NewSessionGuidePage) => void;
+  capture?: () => void;
+  remember?: (page: NewSessionGuidePage, node: HTMLElement | null) => void;
+}) {
+  return (
+    <div className={css.grid} data-guide-pages={pages.length}>
+      {pages.map((page) => (
+        <Button
+          key={page}
+          ref={remember ? (node) => remember(page, node) : undefined}
+          className={css.card}
+          variant="outline"
+          size="tile"
+          data-guide-page={page}
+          disabled={!open}
+          onPointerDown={capture}
+          onClick={open && (() => open(page))}
+        >
+          <GuideCardContent page={page} />
+        </Button>
+      ))}
+    </div>
   );
 }
 
@@ -348,7 +417,7 @@ function NewSessionGuide({
   const catalogKey = catalogScope?.key;
   const catalogAuthority = catalogScope?.signal;
   const firstCatalog = useSyncExternalStore(cache.subscribe, () =>
-    cache.get(catalogKey, catalogAuthority),
+    cache.get(catalogKey, catalogAuthority, catalogScope?.target),
   );
   const { industry, brandMedia, subagentAllowed } = firstCatalog;
   useEffect(() => {
@@ -367,7 +436,7 @@ function NewSessionGuide({
   );
   const detailLauncher = useRef<HTMLElement>(null);
   const buttons = useRef(new Map<GuideButton, HTMLElement>());
-  const backButton = useRef<HTMLElement>(null);
+  const backButton = useRef<HTMLButtonElement>(null);
   const scroll = useRef<HTMLDivElement>(null);
   const alive = useRef(false);
   const detailRequest = useRef<AbortController>(undefined);
@@ -654,27 +723,10 @@ function NewSessionGuide({
       <blockquote>{shownDetail.example}</blockquote>
     </div>
   );
-  const grid = (
-    <div className={css.grid} data-guide-pages={pages.length}>
-      {pages.map((item) => (
-        <Button
-          key={item}
-          ref={(node) => rememberButton(item, node)}
-          className={css.card}
-          variant="outline"
-          size="tile"
-          data-guide-page={item}
-          onPointerDown={capture}
-          onClick={() => showPage(item)}
-        >
-          <GuideCardContent page={item} />
-        </Button>
-      ))}
-    </div>
-  );
   return (
     <section
       className={css.shell}
+      data-allrice-guide-detail-open={shownPage}
       aria-label="新建对话引导"
       onKeyDown={(event) => {
         if (
@@ -690,26 +742,25 @@ function NewSessionGuide({
         setPage(undefined);
       }}
     >
-      {(shownPage || notice) && (
-        <header className={css.header}>
-          <div className={css.column}>
-            {shownPage && (
-              <BackButton
-                ref={backButton}
-                className={css.guideBack}
-                startIcon={<IconChevronLeftOutlineRegular size={16} />}
-                onClick={() => setPage(undefined)}
-              >
-                返回新会话
-              </BackButton>
-            )}
-            {notice && (
-              <p className={css.notice} role="alert">
-                {notice}
-              </p>
-            )}
-          </div>
+      {shownPage && (
+        <header className={`${css.header} ${catalogCss.back}`}>
+          <Button
+            ref={backButton}
+            className={catalogCss.backButton}
+            variant="outline"
+            startIcon={<IconChevronLeftOutlineRegular size={16} />}
+            onClick={() => setPage(undefined)}
+          >
+            返回新会话
+          </Button>
         </header>
+      )}
+      {notice && (
+        <div className={css.column}>
+          <p className={css.notice} role="alert">
+            {notice}
+          </p>
+        </div>
       )}
       <div className={css.scroll} ref={scroll} data-allrice-guide-scroll>
         <div className={shownPage ? css.column : `${css.column} ${css.home}`}>
@@ -822,7 +873,12 @@ function NewSessionGuide({
           ) : (
             <>
               <GuideGreeting name={name} pageCount={pages.length} />
-              {grid}
+              <GuideCardGrid
+                pages={pages}
+                open={showPage}
+                capture={capture}
+                remember={rememberButton}
+              />
             </>
           )}
         </div>

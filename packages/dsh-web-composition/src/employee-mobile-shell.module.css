@@ -213,7 +213,8 @@
         [data-global-panel]:has(
           [data-allrice-vocational-catalog],
           [data-allrice-employee-market],
-          [data-allrice-automation-manager]
+          [data-allrice-automation-manager],
+          [data-allrice-pending-new-session]
         )
     ) {
     padding-block-start: 0;
@@ -226,7 +227,8 @@
             :is(
               [data-allrice-vocational-catalog],
               [data-allrice-employee-market],
-              [data-allrice-automation-manager]
+              [data-allrice-automation-manager],
+              [data-allrice-pending-new-session]
             )
         )
         > [data-shell-leading]
@@ -394,6 +396,23 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 
+  /* Reserve room for the header, a compact guide card and the composer chrome.
+   * DSH keeps long drafts scrollable inside the native editor. */
+  .workbenchShell
+    :global(
+      [data-conversation-content][data-content-phase='hero']
+        [data-composer-seat]:has([data-allrice-guide-scroll])
+    ) {
+    --dsh-composer-text-max-height: clamp(
+      48px,
+      calc(
+        var(--ar-viewport-height, 100dvh) - 264px -
+          env(safe-area-inset-bottom, 0px)
+      ),
+      336px
+    );
+  }
+
   .workbenchShell :global([data-composer-seat]:has([data-child-readonly])) {
     background-color: var(--dsw-alias-bg-base);
   }
@@ -435,6 +454,21 @@
     :global(
       [data-sidebar-drawer]:has(> div #chat-sidebar[data-mobile-page])
         > [data-sidebar-mask]
+    ) {
+    display: none;
+  }
+
+  /* The guide is mounted only for the admitted blank conversation.
+   * Its secondary page supplies the mobile leading action. */
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:has([data-allrice-guide-detail-open])
+        header[data-window-drag]:has([data-conversation-header-leading])
+    ),
+  .workbenchShell
+    :global(
+      [data-sidebar-drawer]:has([data-allrice-guide-detail-open])
+        > [data-shell-leading]
     ) {
     display: none;
   }

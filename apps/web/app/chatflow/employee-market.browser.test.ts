@@ -148,8 +148,20 @@ suite('employee market with Chromium and the real recruitment API', () => {
       if (pathname === '/') {
         outgoing.setHeader('Content-Type', 'text/html; charset=utf-8');
         outgoing.end(
-          // The standalone fixture uses the same heading token as the DSH theme.
-          '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css"><style>body{margin:0;font:14px system-ui;--dsw-font-xl-24:600 24px/32px var(--dsw-font-family)}.fixture{display:grid;grid-template-columns:280px 1fr;height:100dvh}.fixture[data-sidebar=false]{grid-template-columns:minmax(0,1fr)}aside{display:flex;flex-direction:column;background:var(--ar-surface-subtle);color:var(--ar-text)}aside p{padding-inline:12px}</style><body>' +
+          `<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css">
+          <style>
+            /* The workbench locks document scrolling under the mobile directory. */
+            html:has(#chat-sidebar[data-mobile-page]) {
+              overflow: hidden;
+              scrollbar-gutter: auto;
+            }
+            body { margin: 0; font: 14px system-ui; --dsw-font-xl-24: 600 24px/32px var(--dsw-font-family); }
+            .fixture { display: grid; grid-template-columns: var(--fixture-sidebar-width, 280px) minmax(0, 1fr); height: 100dvh; }
+            .fixture[data-collapsed=true] { grid-template-columns: 56px minmax(0, 1fr); }
+            .fixture[data-sidebar=false] { grid-template-columns: minmax(0, 1fr); }
+            aside { display: flex; flex-direction: column; background: var(--ar-surface-subtle); color: var(--ar-text); }
+            aside p { padding-inline: 12px; }
+          </style><body>` +
             iconSprite +
             '<div id="root"></div><script type="module" src="/employee-market-page.js"></script></body>',
         );
@@ -1101,4 +1113,367 @@ suite('employee market with Chromium and the real recruitment API', () => {
       await page.close();
     }
   });
+
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'fits the new employee shortcut and opens the existing creator at %ipx %s',
+    { timeout: 20_000 },
+    async (width, theme) => {
+      const mobile = width === 390;
+      const page = await browser.newPage({
+        viewport: { width, height: mobile ? 844 : 900 },
+        colorScheme: theme,
+      });
+      page.setDefaultTimeout(8_000);
+      try {
+        await page.goto(`${origin}/?theme=${theme}&market=closed`);
+        if (mobile)
+          await page.getByRole('button', { name: '切换侧栏' }).click();
+        const sidebar = page.locator('#chat-sidebar');
+        const brand = sidebar.getByRole('img', { name: 'Allrice Workspace' });
+        const shortcut = sidebar.getByRole('button', {
+          name: '新员工',
+          exact: true,
+        });
+        const collapse = sidebar.getByRole('button', {
+          name: '收起侧边栏',
+          exact: true,
+        });
+        await shortcut.waitFor();
+        if (!mobile) expect((await sidebar.boundingBox())!.width).toBe(280);
+        if (!mobile)
+          await page.locator('main.fixture').evaluate((main) => {
+            main.style.setProperty('--fixture-sidebar-width', '264px');
+          });
+        const visibleSidebar = mobile
+          ? sidebar.locator(':scope > div').last()
+          : sidebar;
+        expect((await visibleSidebar.boundingBox())!.width).toBe(
+          mobile ? 390 : 264,
+        );
+        if (mobile)
+          expect(
+            await visibleSidebar.evaluate((directory) => ({
+              viewport: document.documentElement.clientWidth,
+              document: document.documentElement.scrollWidth,
+              directory: directory.scrollWidth,
+            })),
+          ).toEqual({ viewport: 390, document: 390, directory: 390 });
+        const logo = await brand.evaluate((element) => {
+          const [mark, wordmark, label] = element.children;
+          const word = wordmark!.getBoundingClientRect();
+          const subtitle = label!.getBoundingClientRect();
+          return {
+            starWidth: mark!.getBoundingClientRect().width,
+            starHeight: mark!.getBoundingClientRect().height,
+            wordBottom: word.bottom,
+            labelTop: subtitle.top,
+            labelIndent: subtitle.left - word.left,
+            subtitle: label!.textContent,
+            font: getComputedStyle(label!.querySelector('text')!).fontSize,
+            border: getComputedStyle(label!).borderLeftWidth,
+          };
+        });
+        expect(logo).toMatchObject({
+          starWidth: 28,
+          starHeight: 28,
+          labelIndent: 0,
+          subtitle: 'WORKSPACE',
+          font: '8.5px',
+          border: '0px',
+        });
+        expect(logo.labelTop).toBeGreaterThan(logo.wordBottom);
+        const [logoBox, actionBox, collapseBox] = await Promise.all([
+          brand.boundingBox(),
+          shortcut.boundingBox(),
+          collapse.boundingBox(),
+        ]);
+        expect(actionBox).toMatchObject({
+          width: mobile ? 86 : 76,
+          height: mobile ? 32 : 28,
+        });
+        expect(actionBox!.x).toBeGreaterThan(logoBox!.x + logoBox!.width);
+        expect(
+          collapseBox!.x - actionBox!.x - actionBox!.width,
+        ).toBeGreaterThanOrEqual(9.5);
+        expect(
+          Math.abs(
+            actionBox!.y +
+              actionBox!.height / 2 -
+              logoBox!.y -
+              logoBox!.height / 2,
+          ),
+        ).toBeLessThanOrEqual(0.5);
+        const style = await shortcut.evaluate((button) => {
+          const paint = getComputedStyle(button, '::before');
+          return {
+            font: getComputedStyle(button).fontSize,
+            gap: getComputedStyle(button).columnGap,
+            radius: paint.borderRadius,
+            border: paint.borderColor,
+            fill: paint.backgroundColor,
+          };
+        });
+        expect(style).toMatchObject({
+          font: mobile ? '13px' : '12px',
+          gap: '3px',
+          radius: '999px',
+          border: 'rgba(0, 0, 0, 0)',
+        });
+        expect(style.fill).not.toBe('rgba(0, 0, 0, 0)');
+        await visibleSidebar.screenshot({
+          path: resolve(
+            evidence,
+            `new-employee-${mobile ? 390 : 264}-${theme}.png`,
+          ),
+          animations: 'disabled',
+        });
+        await shortcut.hover();
+        await expect
+          .poll(() =>
+            shortcut.evaluate(
+              (button) => getComputedStyle(button, '::before').backgroundColor,
+            ),
+          )
+          .not.toBe(style.fill);
+
+        await shortcut.click();
+        const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
+        await dialog.waitFor();
+        await dialog.getByRole('button', { name: '关闭' }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        await expect
+          .poll(() =>
+            shortcut.evaluate((button) => button === document.activeElement),
+          )
+          .toBe(true);
+        await collapse.click();
+        await shortcut.waitFor({ state: 'hidden' });
+        await brand.waitFor({ state: 'hidden' });
+        if (mobile) {
+          await sidebar.waitFor({ state: 'hidden' });
+        } else {
+          await page.mouse.move(300, 300);
+          const expand = sidebar.getByRole('button', {
+            name: '展开侧边栏',
+            exact: true,
+          });
+          const rail = (await sidebar.boundingBox())!;
+          const mark = (await expand.locator('svg').boundingBox())!;
+          expect(rail.width).toBe(56);
+          expect(mark.width).toBe(24);
+          expect(
+            Math.abs(mark.x + mark.width / 2 - rail.x - rail.width / 2),
+          ).toBeLessThanOrEqual(0.5);
+          await expand.click();
+          await shortcut.waitFor();
+        }
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
+  it('withholds both creation entries in a read-only workbench', async () => {
+    const page = await browser.newPage({
+      viewport: { width: 390, height: 844 },
+    });
+    try {
+      await page.route('**/fixture-directory', async (route) => {
+        const response = await route.fetch();
+        await route.fulfill({
+          response,
+          json: { ...(await response.json()), writable: false },
+        });
+      });
+      await page.goto(`${origin}/?market=closed`);
+      await page.getByRole('button', { name: '切换侧栏' }).click();
+      const sidebar = page.locator('#chat-sidebar');
+      await sidebar.getByRole('img', { name: 'Allrice Workspace' }).waitFor();
+      expect(
+        await sidebar
+          .getByRole('button', { name: '新员工', exact: true })
+          .count(),
+      ).toBe(0);
+      await sidebar
+        .getByRole('button', { name: '员工市场', exact: true })
+        .click();
+      const market = page.getByRole('region', {
+        name: '员工市场',
+        exact: true,
+      });
+      await market
+        .getByRole('heading', { name: '员工市场', exact: true })
+        .waitFor();
+      expect(
+        await market
+          .getByRole('button', { name: '创建员工', exact: true })
+          .count(),
+      ).toBe(0);
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('keeps the sidebar footer compact and reuses one market load across navigation', async () => {
+    for (const width of [1440, 390]) {
+      for (const colorScheme of ['light', 'dark'] as const) {
+        const page = await browser.newPage({
+          viewport: { width, height: width === 390 ? 844 : 900 },
+          colorScheme,
+        });
+        const load = testGate();
+        let reads = 0;
+        await page.route('**/api/v1/employee-market?*', async (route) => {
+          reads++;
+          await load.promise;
+          await route.continue().catch(() => {});
+        });
+        try {
+          await page.goto(`${origin}/?theme=${colorScheme}&market=closed`);
+          const sidebar = page.locator('#chat-sidebar');
+          const openSidebar = page.getByRole('button', { name: '切换侧栏' });
+          if (width === 390) await openSidebar.click();
+          const marketLink = sidebar.getByRole('button', {
+            name: '员工市场',
+            exact: true,
+          });
+          await marketLink.waitFor();
+          expect(await sidebar.getByText(/^我的员工/).count()).toBe(0);
+          expect(
+            await sidebar
+              .getByRole('button', { name: '创建员工', exact: true })
+              .count(),
+          ).toBe(0);
+          const footer = sidebar.locator('[data-sidebar-footer]');
+          const settings = (await footer
+            .getByRole('button', { name: '设置' })
+            .boundingBox())!;
+          const archive = footer.getByRole('button', { name: '查看归档' });
+          const archived = (await archive.boundingBox())!;
+          expect(
+            Math.abs(
+              settings.y +
+                settings.height / 2 -
+                archived.y -
+                archived.height / 2,
+            ),
+          ).toBeLessThanOrEqual(0.5);
+          expect(archived.x).toBeGreaterThan(settings.x);
+          expect(await archive.getAttribute('aria-pressed')).toBe('false');
+          await page.screenshot({
+            path: resolve(
+              evidence,
+              `market-sidebar-${width}-${colorScheme}.png`,
+            ),
+            animations: 'disabled',
+          });
+          const employee = sidebar.getByRole('treeitem', {
+            name: '工作台助手',
+            exact: true,
+          });
+          await employee.hover();
+          await sidebar
+            .getByRole('button', { name: '工作台助手的员工操作' })
+            .click();
+          const item = page.getByRole('menuitem', {
+            name: '员工详情',
+            exact: true,
+          });
+          await item.waitFor();
+          for (const name of ['员工详情', '重命名', '归档员工']) {
+            const geometry = await page
+              .getByRole('menuitem', { name, exact: true })
+              .evaluate((row) => {
+                const [icon, label] = row.children;
+                const left = document.createRange();
+                left.selectNodeContents(label!);
+                return {
+                  gap:
+                    left.getBoundingClientRect().left -
+                    icon!.getBoundingClientRect().right,
+                  align: getComputedStyle(row).justifyContent,
+                };
+              });
+            expect(geometry.align).toBe('flex-start');
+            expect(geometry.gap).toBeGreaterThanOrEqual(7.5);
+            expect(geometry.gap).toBeLessThanOrEqual(10.5);
+          }
+          await item.press('Escape');
+          await marketLink.hover();
+          await expect.poll(() => reads).toBe(1);
+          await marketLink.click();
+          const market = page.getByRole('region', {
+            name: '员工市场',
+            exact: true,
+          });
+          const loading = market.getByRole('status', {
+            name: '正在加载员工市场',
+          });
+          await loading.waitFor();
+          expect(await loading.getAttribute('aria-busy')).toBe('true');
+          expect(
+            (await market.getByRole('tab').allTextContents()).map((label) =>
+              label.trim(),
+            ),
+          ).toEqual(['团队招聘', '岗位招聘']);
+          const placeholders = await loading.evaluate((status) => {
+            const [filters, cards] = status.firstElementChild!.children;
+            const left = filters!.getBoundingClientRect();
+            const right = cards!.getBoundingClientRect();
+            return {
+              separated: left.right < right.left,
+              stacked: left.bottom <= right.top,
+              border: getComputedStyle(filters!).borderInlineEndWidth,
+              animation: getComputedStyle(filters!.querySelector('span')!)
+                .animationDuration,
+            };
+          });
+          expect(placeholders.animation).not.toBe('0s');
+          expect(
+            width === 390 ? placeholders.stacked : placeholders.separated,
+          ).toBe(true);
+          if (width === 1440) expect(placeholders.border).toBe('1px');
+          const create = market.getByRole('button', {
+            name: '创建员工',
+            exact: true,
+          });
+          const title = (await market
+            .getByRole('heading', { name: '员工市场', exact: true })
+            .boundingBox())!;
+          const action = (await create.boundingBox())!;
+          expect(action.height).toBe(36);
+          expect(Math.abs(title.y - action.y)).toBeLessThanOrEqual(0.5);
+          expect(action.x).toBeGreaterThan(title.x);
+          expect(action.x + action.width).toBeLessThanOrEqual(width);
+          await page.screenshot({
+            path: resolve(
+              evidence,
+              `market-skeleton-${width}-${colorScheme}.png`,
+            ),
+            animations: 'disabled',
+          });
+          await create.click();
+          const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
+          await dialog.waitFor();
+          await dialog.getByRole('button', { name: '关闭' }).click();
+          load.resolve();
+          await loading.waitFor({ state: 'hidden' });
+          await market.getByRole('button', { name: '返回聊天' }).click();
+          if (width === 390) await openSidebar.click();
+          await marketLink.click();
+          await market.getByRole('tab', { name: /^团队招聘 \d/ }).waitFor();
+          expect(await loading.count()).toBe(0);
+          expect(reads).toBe(1);
+        } finally {
+          load.resolve();
+          await page.close();
+        }
+      }
+    }
+  }, 60_000);
 });
