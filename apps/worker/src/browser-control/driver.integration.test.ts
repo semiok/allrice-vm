@@ -29,13 +29,15 @@ const hash = (b: Buffer) =>
 suite(
   'P21 real isolated Chromium DOM/request interception (synthetic origin, not production DNS)',
   () => {
+    const executablePath =
+      process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
+      (process.platform === 'darwin'
+        ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+        : chromium.executablePath());
+
     beforeAll(async () => {
       browser = await chromium.launch({
-        executablePath:
-          process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
-          (process.platform === 'darwin'
-            ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-            : chromium.executablePath()),
+        executablePath,
         headless: true,
         chromiumSandbox: true,
       });
@@ -79,6 +81,7 @@ suite(
         }
 
         // Inspect the real blank document before making any outbound request.
+        vi.stubEnv('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', executablePath);
         const stop = new AbortController();
         const locale = deferred<string[]>();
         launch.mockImplementationOnce(async (options) => {
@@ -123,7 +126,12 @@ suite(
         expect(launch).toHaveBeenCalledTimes(2);
         for (const [options] of launch.mock.calls)
           expect(options?.args).toContain('--lang=zh-CN');
+        expect(launch).toHaveBeenNthCalledWith(
+          2,
+          expect.objectContaining({ executablePath, chromiumSandbox: true }),
+        );
       } finally {
+        vi.unstubAllEnvs();
         launch.mockRestore();
         await Promise.all(browsers.map((child) => child.close()));
       }
@@ -192,13 +200,7 @@ suite(
     it('reopens a live browser at capacity one after a non-live Chromium exits during failed teardown', async () => {
       vi.stubEnv('ALLRICE_BROWSER_NODE_LIMIT', '1');
       vi.stubEnv('ALLRICE_SIDEBAR_BROWSER_ENABLED', '1');
-      vi.stubEnv(
-        'PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH',
-        process.env.ALLRICE_MANAGED_BROWSER_EXECUTABLE ??
-          (process.platform === 'darwin'
-            ? '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
-            : chromium.executablePath()),
-      );
+      vi.stubEnv('PLAYWRIGHT_CHROMIUM_EXECUTABLE_PATH', executablePath);
       const launch = vi.spyOn(chromium, 'launch');
       const openProxy = managedBrowser.startManagedBrowserPinnedProxy;
       const proxy = vi
