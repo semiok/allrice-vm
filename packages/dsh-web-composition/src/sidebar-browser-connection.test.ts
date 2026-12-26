@@ -118,6 +118,7 @@ function sidebarEvents() {
     ready: vi.fn(),
     viewport: vi.fn(),
     painted: vi.fn(),
+    zoomAvailable: vi.fn(),
     point: vi.fn(),
     notice: vi.fn(),
     disconnected: vi.fn(),
@@ -345,13 +346,17 @@ it('caps retries for an unchanged target and keeps the last frame visible', asyn
     await vi.advanceTimersByTimeAsync(0);
     const painted = renderer.paintedRect();
     expect(painted).not.toBeNull();
+    expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
     events.painted.mockClear();
 
     renderer.resize(portrait);
     for (const [index, delay] of [100, 200, 400, 800, 1600].entries()) {
       const seq = index + 1;
       expect(sent.at(-1)).toEqual({ kind: 'viewport', seq, size: portrait });
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
+      expect(renderer.input({ type: 'zoom', scale: 1.25 })).toBe(false);
       json({ kind: 'viewport', seq, failed: true });
+      expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
       await vi.advanceTimersByTimeAsync(delay - 1);
       expect(sent).toHaveLength(seq);
       await vi.advanceTimersByTimeAsync(1);
@@ -362,12 +367,15 @@ it('caps retries for an unchanged target and keeps the last frame visible', asyn
     await vi.advanceTimersByTimeAsync(60_000);
     expect(sent).toHaveLength(6);
     expect(events.painted).not.toHaveBeenCalledWith(false);
+    expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
     expect(renderer.paintedRect()).toEqual(painted);
 
     expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(true);
     expect(sent.at(-1)).toMatchObject({ kind: 'input', viewportRevision: 1 });
+    expect(events.zoomAvailable).toHaveBeenLastCalledWith(false);
     json({ kind: 'ack', seq: 7 });
     expect(sent).toHaveLength(7);
+    expect(events.zoomAvailable).toHaveBeenLastCalledWith(true);
 
     const wider = { width: 520, height: 950 };
     renderer.resize(wider);

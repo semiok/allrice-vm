@@ -81,6 +81,7 @@ suite('installed employee topbar and native Start', () => {
   let sidebarJpeg: Buffer | undefined;
   let sidebarSocket: WebSocketRoute | undefined;
   let sidebarZoom = 1;
+  let viewportAckGate: (() => Promise<void>) | undefined;
   let failNextZoom = false;
   let dropNextReturn = false;
   let returnGate: Promise<void> | undefined;
@@ -284,6 +285,7 @@ suite('installed employee topbar and native Start', () => {
     sidebarJpeg = undefined;
     sidebarSocket = undefined;
     sidebarZoom = 1;
+    viewportAckGate = undefined;
     failNextZoom = false;
     dropNextReturn = false;
     returnGate = undefined;
@@ -322,6 +324,7 @@ suite('installed employee topbar and native Start', () => {
               );
               sendFrame(sidebarJpeg);
             } else if (message.kind === 'viewport') {
+              if (viewportAckGate) await viewportAckGate();
               viewport = {
                 ...message.size,
                 viewportRevision: viewport.viewportRevision + 1,
@@ -724,6 +727,28 @@ suite('installed employee topbar and native Start', () => {
         });
       const menu = panel.getByRole('button', { name: '浏览器更多操作' });
       const enlarge = page.getByRole('button', { name: '放大', exact: true });
+      await expect.poll(currentSizePainted).toBe(true);
+      const releaseViewportAck = Promise.withResolvers<void>();
+      let resizing = false;
+      viewportAckGate = () => {
+        resizing = true;
+        return releaseViewportAck.promise;
+      };
+      try {
+        await page.setViewportSize({ width: 1440, height: 980 });
+        await expect.poll(() => resizing).toBe(true);
+        await menu.click();
+        await expect.poll(() => enlarge.isDisabled()).toBe(true);
+        expect(
+          await canvas.evaluate((node) => (node as HTMLCanvasElement).width),
+        ).toBeGreaterThan(0);
+        await page.keyboard.press('Escape');
+      } finally {
+        viewportAckGate = undefined;
+        releaseViewportAck.resolve();
+      }
+      await page.setViewportSize({ width: 1440, height: 900 });
+      await expect.poll(currentSizePainted).toBe(true);
       await menu.click();
       failNextZoom = true;
       await enlarge.click();

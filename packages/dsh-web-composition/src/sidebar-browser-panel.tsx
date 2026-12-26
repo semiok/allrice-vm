@@ -167,6 +167,7 @@ export function SidebarBrowserPanel({
   const [controlPending, setControlPending] = useState(false);
   const [ready, setReady] = useState(false);
   const [painted, setPainted] = useState(false);
+  const [zoomAvailable, setZoomAvailable] = useState(false);
   const [address, setAddress] = useState<string | null>(null);
   const [notice, setNotice] = useState('');
   const [handoff, setHandoff] = useState<'sent' | 'reconnecting' | null>(null);
@@ -265,6 +266,7 @@ export function SidebarBrowserPanel({
               );
           },
           viewport: (current) => setZoom(current.zoom),
+          zoomAvailable: setZoomAvailable,
           painted: (current) => {
             setPainted(current);
             if (!current) {
@@ -574,7 +576,7 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="缩小"
-                  disabled={!painted || !ready || controlPending || zoom <= 1}
+                  disabled={!zoomAvailable || controlPending || zoom <= 1}
                   onClick={() =>
                     sendInput({ type: 'zoom', scale: Math.max(1, zoom - 0.25) })
                   }
@@ -586,7 +588,7 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="放大"
-                  disabled={!painted || !ready || controlPending || zoom >= 1.5}
+                  disabled={!zoomAvailable || controlPending || zoom >= 1.5}
                   onClick={() =>
                     sendInput({
                       type: 'zoom',

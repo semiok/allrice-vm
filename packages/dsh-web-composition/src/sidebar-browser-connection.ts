@@ -207,6 +207,7 @@ export function connectSidebarBrowser(
     ready(view: SidebarBrowserView): void;
     viewport(current: SidebarBrowserViewport): void;
     painted(current: boolean): void;
+    zoomAvailable(current: boolean): void;
     point(x: number, y: number): void;
     notice(text: string): void;
     disconnected(replaced: boolean): void;
@@ -231,6 +232,7 @@ export function connectSidebarBrowser(
   let viewportRetry: ReturnType<typeof setTimeout> | undefined;
   let viewportFailures = 0;
   let paintedRevision = 0;
+  let zoomAvailable = false;
   let composing = false;
   let latest: { data: Blob; revision: number } | undefined;
   let decoding = false;
@@ -246,6 +248,21 @@ export function connectSidebarBrowser(
       !viewportInputPending &&
       !changingViewport,
     );
+  const canInput = () =>
+    ready &&
+    !disposed &&
+    !control &&
+    !controlInFlight &&
+    ws.readyState === WebSocket.OPEN &&
+    hasCurrentPaint();
+  const canZoom = () => !awaiting && !input.length && !composing && canInput();
+
+  function updateZoomAvailability() {
+    const next = canZoom();
+    if (next === zoomAvailable) return;
+    zoomAvailable = next;
+    events.zoomAvailable(next);
+  }
 
   function retryViewport() {
     const delay = viewportRetryDelays[viewportFailures++];
@@ -265,8 +282,10 @@ export function connectSidebarBrowser(
       resizing ||
       controlInFlight ||
       ws.readyState !== WebSocket.OPEN
-    )
+    ) {
+      updateZoomAvailability();
       return;
+    }
     const pending = input.shift();
     if (pending) {
       awaiting = ++seq;
@@ -297,6 +316,7 @@ export function connectSidebarBrowser(
       // Keep the last frame on screen until a new revision is confirmed.
       ws.send(JSON.stringify({ kind: 'viewport', ...resizing }));
     }
+    updateZoomAvailability();
   }
 
   function reset() {
@@ -318,6 +338,7 @@ export function connectSidebarBrowser(
     latest = undefined;
     canvas.width = 0;
     canvas.height = 0;
+    updateZoomAvailability();
   }
 
   function applyViewport(next: SidebarBrowserViewport) {
@@ -378,6 +399,7 @@ export function connectSidebarBrowser(
         context.drawImage(image, 0, 0);
         paintedRevision = frame.revision;
         events.painted(true);
+        updateZoomAvailability();
       } finally {
         image.close();
       }
@@ -509,17 +531,7 @@ export function connectSidebarBrowser(
     paintedRect: () => (hasCurrentPaint() ? paintedRect(canvas) : null),
     input(event: SidebarBrowserInput) {
       const revision = viewport?.viewportRevision;
-      if (
-        !ready ||
-        !revision ||
-        !hasCurrentPaint() ||
-        viewportInputPending ||
-        disposed ||
-        control ||
-        controlInFlight ||
-        ws.readyState !== WebSocket.OPEN ||
-        (event.type === 'zoom' && (awaiting || input.length || composing))
-      )
+      if (!revision || !(event.type === 'zoom' ? canZoom() : canInput()))
         return false;
       if (event.type === 'composition') composing = Boolean(event.text);
       if (
