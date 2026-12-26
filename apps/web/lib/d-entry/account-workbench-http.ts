@@ -1347,6 +1347,7 @@ export async function controlAccountWorkbench(
             : 'application/javascript';
         let selectionRevision: number | undefined;
         const receiptKind = upstream.headers.get(accountPublicationHeader);
+        let proof: ReturnType<typeof bindBrowserReply>;
         if (receiptKind === 'catalog' || receiptKind === 'history') {
           if (
             !('endpoint' in fields) ||
@@ -1365,7 +1366,7 @@ export async function controlAccountWorkbench(
             Boolean(publication.modelDisclosure)
           )
             throw new DataAccessError('authorization_denied');
-          bindBrowserReply(
+          proof = bindBrowserReply(
             request,
             upstream,
             input,
@@ -1375,7 +1376,7 @@ export async function controlAccountWorkbench(
           );
           payload = new TextEncoder().encode(JSON.stringify(frame));
         } else {
-          const proof = bindBrowserReply(request, upstream, input, fields);
+          proof = bindBrowserReply(request, upstream, input, fields);
           if (
             upstream.ok &&
             'endpoint' in fields &&
@@ -1385,30 +1386,30 @@ export async function controlAccountWorkbench(
               proof,
               fields.envelope,
             );
+        }
+        if (
+          upstream.ok &&
+          'endpoint' in fields &&
+          fields.endpoint === accountDraftModelCatalogEndpoint
+        ) {
+          const { payload } = z
+            .object({
+              payload: z.object({ args: accountDraftModelCatalogInput }),
+            })
+            .parse(JSON.parse(fields.envelope));
+          const { workspaceId, employeeInstanceId, employeeVersionId } =
+            payload.args;
           if (
-            upstream.ok &&
-            'endpoint' in fields &&
-            fields.endpoint === accountDraftModelCatalogEndpoint
-          ) {
-            const { payload } = z
-              .object({
-                payload: z.object({ args: accountDraftModelCatalogInput }),
-              })
-              .parse(JSON.parse(fields.envelope));
-            const { workspaceId, employeeInstanceId, employeeVersionId } =
-              payload.args;
-            if (
-              proof?.workspaceId !== workspaceId ||
-              !proof.sources.some(
-                (source) =>
-                  source.employeeInstanceId === employeeInstanceId &&
-                  source.employeeVersionId === employeeVersionId &&
-                  !source.threadId &&
-                  !source.nativeSessionId,
-              )
+            proof?.workspaceId !== workspaceId ||
+            !proof.sources.some(
+              (source) =>
+                source.employeeInstanceId === employeeInstanceId &&
+                source.employeeVersionId === employeeVersionId &&
+                !source.threadId &&
+                !source.nativeSessionId,
             )
-              throw new DataAccessError('authorization_denied');
-          }
+          )
+            throw new DataAccessError('authorization_denied');
         }
         measure(timingId, 'verified-reply');
         return reply(

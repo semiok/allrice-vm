@@ -30,6 +30,7 @@ import {
   accountBrowserPresencePing,
   accountBundleSchema,
   accountDirectorySchema,
+  accountDraftModelCatalogEndpoint,
   accountFirstEntryRequest,
   accountPreparationRequest,
   accountPreparationResult,
@@ -2390,7 +2391,9 @@ export function createDEntryAccountWorkbenchHandlers(
               return true;
             }
             if (
-              rpc.endpoint === 'schedule/catalog' &&
+              (rpc.endpoint === 'schedule/catalog' ||
+                rpc.endpoint === 'models/catalog' ||
+                rpc.endpoint === accountDraftModelCatalogEndpoint) &&
               catalogReceipt &&
               reply.ok
             ) {

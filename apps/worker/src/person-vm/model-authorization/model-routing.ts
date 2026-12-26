@@ -37,6 +37,13 @@ type Runtime = Awaited<
   >
 >;
 type VmOwner = Pick<PersonVmBinding, 'personId' | 'organizationId'>;
+type AccountRoutingSelection = Pick<
+  Awaited<ReturnType<typeof createProductionCodexRuntime>>,
+  'connectionId' | 'reasoningEffort'
+> & {
+  platformApi?: true;
+  codexAvailable?(signal: AbortSignal): Promise<boolean>;
+};
 
 export async function createProductionModelRouting(
   lifetime: AbortSignal,
@@ -69,7 +76,7 @@ export async function createProductionModelRouting(
         config !== undefined,
       )
     : createProductionCodexRuntime(lifetime, ownerId, readModelImage));
-  const accountModelSelection =
+  const accountModelSelection: AccountRoutingSelection | undefined =
     accountHost && 'connectionId' in fallback
       ? {
           connectionId: fallback.connectionId,

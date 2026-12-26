@@ -796,6 +796,11 @@ export function createMeteredTransport(options: {
               classification.protocol === 'openai-responses',
           );
           if (
+            classification.protocol === 'anthropic-messages' &&
+            Object.hasOwn(body, 'thread')
+          )
+            throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          if (
             options.binding.accountModelSelection?.credentialRevision !==
               undefined &&
             classification.protocol !== 'google-generate-content' &&

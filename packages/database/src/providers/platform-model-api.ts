@@ -65,12 +65,12 @@ export async function readPlatformModelApiSettings(
 
 /** Lock order after the owning account/employee scope is pinned: settings, then connection. */
 export function lockPlatformModelApiSettingsForWrite(sql: TransactionSql) {
-  return sql`select pg_advisory_xact_lock(hashtextextended(${settingsKey},0))`;
+  return sql`select pg_advisory_xact_lock(hashtextextended('allrice_runtime_metadata'::regclass::oid::text || ${settingsKey},0))`;
 }
 
 export async function lockPlatformModelApiSettings(sql: Sql) {
   const [row] = await sql<{ locked: boolean }[]>`
-    select pg_try_advisory_xact_lock_shared(hashtextextended(${settingsKey},0)) as locked`;
+    select pg_try_advisory_xact_lock_shared(hashtextextended('allrice_runtime_metadata'::regclass::oid::text || ${settingsKey},0)) as locked`;
   if (!row?.locked) throw new PlatformModelApiConflict();
 }
 

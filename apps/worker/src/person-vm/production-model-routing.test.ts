@@ -9,7 +9,10 @@ import {
 import { createServer } from 'node:http';
 import { randomUUID } from 'node:crypto';
 import { afterEach, expect, it, vi } from 'vitest';
-import { ACCOUNT_OPENAI_SOL_HIGH } from '@allrice/contracts';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  PlatformModelConfigurationSchema,
+} from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import {
   classifyDeepSeek,
@@ -163,7 +166,9 @@ it('keeps account search on the platform Codex slot with a deployment OpenAI def
     .spyOn(CodexRuntime, 'createProductionCodexRuntime')
     .mockImplementation(async (...args) => {
       const route = await real(...args);
-      const model = route.route.model;
+      const model = PlatformModelConfigurationSchema.shape.workModel.parse(
+        route.route.model,
+      );
       return {
         ...route,
         readSearchSlot: async (signal) => ({

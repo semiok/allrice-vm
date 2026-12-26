@@ -58,13 +58,23 @@ export function createAccountModelCatalog(
       });
     const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
     const codexAvailable = await option.codexAvailable?.(signal);
-    const { choices, defaultModel } = pin
-      ? { choices: [], defaultModel: undefined }
+    const preferred = {
+      provider: adapter.provider,
+      model: adapter.model,
+      reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+    };
+    const { choices, defaultModel, defaultReasoningEffort } = pin
+      ? {
+          choices: [],
+          defaultModel: undefined,
+          defaultReasoningEffort: undefined,
+        }
       : await readAccountModelChoices(
           target,
           option,
           undefined,
           codexAvailable,
+          preferred,
         );
     const directory = option.platformApi
       ? (await readPlatformModelCatalog()).models
@@ -155,7 +165,7 @@ export function createAccountModelCatalog(
         ? {
             provider: allowedDefault.provider,
             model: allowedDefault.model,
-            reasoningEffort: nativeAccountEffort(allowedDefault.defaultEffort),
+            reasoningEffort: nativeAccountEffort(defaultReasoningEffort),
           }
         : { provider: '', model: '' },
       groups,
@@ -176,7 +186,8 @@ export function createAccountModelCatalog(
       target.workspaceId !== context.workspaceId
     )
       throw denied();
-    const option = native.adapter?.accountModelSelection;
+    const adapter = native.adapter;
+    const option = adapter?.accountModelSelection;
     const source = {
       employeeInstanceId: target.employeeInstanceId,
       employeeVersionId: target.employeeVersionId,
@@ -185,7 +196,7 @@ export function createAccountModelCatalog(
       { host: native.host, jobId: native.jobId },
       source,
     );
-    if (!option) {
+    if (!adapter || !option) {
       captureDEntryAccountPublicationSource(() => source);
       return { options: [], current: null };
     }
@@ -195,9 +206,8 @@ export function createAccountModelCatalog(
       personId: context.actor.id,
     };
     const codexAvailable = await option.codexAvailable?.(signal);
-    const { choices, defaultModel, saved } = await awaitAccountAuthorityRead(
-      signal,
-      (active) =>
+    const { choices, defaultModel, defaultReasoningEffort, saved } =
+      await awaitAccountAuthorityRead(signal, (active) =>
         withDatabaseShortRead(
           active,
           async (tx) => {
@@ -206,6 +216,11 @@ export function createAccountModelCatalog(
               option,
               tx,
               codexAvailable,
+              {
+                provider: adapter.provider,
+                model: adapter.model,
+                reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+              },
             );
             const saved = await readDEntryAccountModelSelection(employee, tx);
             return { ...catalog, saved };
@@ -213,7 +228,7 @@ export function createAccountModelCatalog(
           getDatabase(),
           { repeatableRead: true },
         ),
-    );
+      );
     signal.throwIfAborted();
     const hasApi = choices.some(
       ({ connectionId }) =>
@@ -259,7 +274,9 @@ export function createAccountModelCatalog(
         ? display({
             ...current,
             defaultEffort:
-              saved?.selected.reasoningEffort ?? current.defaultEffort,
+              saved?.selected.reasoningEffort ??
+              defaultReasoningEffort ??
+              current.defaultEffort,
           })
         : null,
     });

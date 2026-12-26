@@ -347,11 +347,20 @@ function WorkDefault({
 }: {
   state: PlatformModelApiState;
   busy: boolean;
-  save(action: Action): Promise<void>;
+  save(action: Action, revision: number): Promise<void>;
 }) {
-  const [draft, setDraft] = useState<PlatformModelRoute | null>(null);
+  const [draft, setDraft] = useState<{
+    model: PlatformModelRoute;
+    revision: number;
+  } | null>(null);
+  function choose(model: PlatformModelRoute) {
+    setDraft((current) => ({
+      model,
+      revision: current?.revision ?? state.revision,
+    }));
+  }
   const saved = state.defaultModel;
-  const pending = draft ?? saved;
+  const pending = draft?.model ?? saved;
   const options = state.catalogs.flatMap((group) =>
     group.models.map((model) => ({
       provider: group.provider,
@@ -387,7 +396,7 @@ function WorkDefault({
                 (row) => routeKey(row) === event.target.value,
               );
               if (entry)
-                setDraft({ provider: entry.provider, model: entry.model });
+                choose({ provider: entry.provider, model: entry.model });
               setNotice('');
             }}
           >
@@ -420,7 +429,7 @@ function WorkDefault({
               value={valid ? currentEffort : ''}
               disabled={busy}
               onChange={(event) =>
-                setDraft({
+                choose({
                   provider: selected.provider,
                   model: selected.model,
                   reasoningEffort: event.target.value || undefined,
@@ -452,7 +461,10 @@ function WorkDefault({
           onClick={() => {
             if (!pending) return;
             setNotice('');
-            void save({ action: 'default', selection: pending }).then(
+            void save(
+              { action: 'default', selection: pending },
+              draft?.revision ?? state.revision,
+            ).then(
               () => setDraft(null),
               (error) => setNotice(errorText(error)),
             );
@@ -474,10 +486,14 @@ export function PlatformModelApiPanel(
   codex: ComponentProps<typeof CodexSubscriptionsPanel>,
 ) {
   const [state, setState] = useState<PlatformModelApiState | null>(null);
-  const [editor, setEditor] = useState<{ record: Provider | null } | null>(
-    null,
-  );
-  const [remove, setRemove] = useState<Provider | null>(null);
+  const [editor, setEditor] = useState<{
+    record: Provider | null;
+    revision: number;
+  } | null>(null);
+  const [remove, setRemove] = useState<{
+    record: Provider;
+    revision: number;
+  } | null>(null);
   const [authOpen, setAuthOpen] = useState(false);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -508,8 +524,8 @@ export function PlatformModelApiPanel(
     return () => request.current?.abort();
   }, [load, codexSlot]);
 
-  async function save(action: Action) {
-    if (!state || busy) return;
+  async function save(action: Action, revision: number) {
+    if (busy) return;
     setBusy(true);
     setNotice('');
     try {
@@ -517,7 +533,7 @@ export function PlatformModelApiPanel(
         await fetch(url, {
           method: 'PUT',
           headers: { 'content-type': 'application/json' },
-          body: JSON.stringify({ ...action, revision: state.revision }),
+          body: JSON.stringify({ ...action, revision }),
         }),
       );
       setEditor(null);
@@ -557,7 +573,7 @@ export function PlatformModelApiPanel(
             }
             onClick={() => {
               setNotice('');
-              setEditor({ record: null });
+              if (state) setEditor({ record: null, revision: state.revision });
             }}
           >
             添加提供商
@@ -612,7 +628,8 @@ export function PlatformModelApiPanel(
                 disabled={locked || Boolean(loadError)}
                 onClick={() => {
                   setNotice('');
-                  setEditor({ record: row });
+                  if (state)
+                    setEditor({ record: row, revision: state.revision });
                 }}
               >
                 编辑
@@ -624,7 +641,8 @@ export function PlatformModelApiPanel(
                 disabled={locked || Boolean(loadError)}
                 onClick={() => {
                   setNotice('');
-                  setRemove(row);
+                  if (state)
+                    setRemove({ record: row, revision: state.revision });
                 }}
               >
                 删除
@@ -657,7 +675,7 @@ export function PlatformModelApiPanel(
             existing={state.providers}
             busy={busy}
             close={() => setEditor(null)}
-            save={save}
+            save={(action) => save(action, editor.revision)}
           />
         )}
         {state && (
@@ -710,9 +728,9 @@ export function PlatformModelApiPanel(
           }}
         >
           <p>
-            删除 {providerName(remove.id)} 后，该提供商的 API
+            删除 {providerName(remove.record.id)} 后，该提供商的 API
             密钥将被移除，员工将无法再选择它的模型。
-            {state?.defaultModel?.provider === remove.id &&
+            {state?.defaultModel?.provider === remove.record.id &&
               '平台默认工作模型也会清空。'}
           </p>
           {notice && (
@@ -735,9 +753,10 @@ export function PlatformModelApiPanel(
               variant="danger"
               disabled={busy}
               onClick={() =>
-                void save({ action: 'delete', provider: remove.id }).catch(
-                  (error) => setNotice(errorText(error)),
-                )
+                void save(
+                  { action: 'delete', provider: remove.record.id },
+                  remove.revision,
+                ).catch((error) => setNotice(errorText(error)))
               }
             >
               确认删除

@@ -1395,7 +1395,10 @@ export function mountNativeModel({
               modelInfo: metadata,
               ...(scoped || !models.length ? { models } : {}),
               ...(retained && { historicalModels: retained }),
-              ...(platformModels && { platformModels }),
+              ...(platformModels && {
+                platformModels,
+                platformModelDuringSync: account?.platformModelDuringSync,
+              }),
               lifetime: signal,
               resolveCallReference,
               prepareSkillHistory: (outgoing, active) => {

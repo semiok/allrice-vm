@@ -114,7 +114,7 @@ import {
   accountModelSyncOperation,
   accountModelSyncPreparation,
   accountSelectedModelReceipt,
-  nativeAccountEffort,
+  nativeAccountModel,
   promptModelMatches,
   type AccountModelSyncJoinOutcome,
   type AccountModelSyncOperation,
@@ -282,7 +282,7 @@ export function assertAccountModelWriteDeadline(deadline: number) {
 export function installAccountModelWriteFence(ctx: Context) {
   const current = new AsyncLocalStorage<{
     session: NativeSession.Session;
-    selected: AccountModel;
+    selected: ReturnType<typeof nativeAccountModel>;
     assertCurrent: () => void;
     accepted: boolean;
     refusedAtAppend: boolean;
@@ -324,7 +324,7 @@ export function installAccountModelWriteFence(ctx: Context) {
       await Promise.allSettled(active);
     };
   });
-  return async function run(
+  async function run(
     agent: Agent,
     selected: AccountModel,
     assertCurrent: () => void,
@@ -339,7 +339,7 @@ export function installAccountModelWriteFence(ctx: Context) {
         started = true;
         const write = {
           session: agent.session,
-          selected,
+          selected: nativeAccountModel(selected),
           accepted: false,
           refusedAtAppend: false,
           assertCurrent() {
@@ -368,7 +368,13 @@ export function installAccountModelWriteFence(ctx: Context) {
     } finally {
       active.delete(result);
     }
-  };
+  }
+  return Object.assign(run, {
+    currentSelection() {
+      const write = current.getStore();
+      return write && !write.accepted ? write.selected : undefined;
+    },
+  });
 }
 
 /** A4 serializes dispatch by native Session. Keep its one exact operation on
@@ -2221,12 +2227,7 @@ export async function apply(ctx: Context, config: Configuration) {
               selected,
               assertWrite,
               async () => {
-                const effort = nativeAccountEffort(selected.reasoningEffort);
-                const nativeSelected = {
-                  provider: selected.provider,
-                  model: selected.model,
-                  ...(effort !== undefined && { reasoningEffort: effort }),
-                };
+                const nativeSelected = nativeAccountModel(selected);
                 const result = await ctx.sessionController.selectModel({
                   sessionId: id,
                   ...nativeSelected,
@@ -2744,6 +2745,10 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding.cwd;
     },
     ...(config.modelSelection && { readModel }),
+    ...(config.platformApi &&
+      modelWrite && {
+        platformModelDuringSync: modelWrite.currentSelection,
+      }),
   });
   ctx.effect(() => () => closing.abort());
 }

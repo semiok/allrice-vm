@@ -2,12 +2,18 @@ import { randomUUID } from 'node:crypto';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type * as Database from '@allrice/database';
 import {
+  accountPublicationHeader,
   DataAccessError,
   withDEntryAccountHttpPublication,
 } from '@allrice/database';
-import type { DEntryIdentity, RequestContext } from '@allrice/contracts';
+import {
+  accountDraftModelCatalogEndpoint,
+  type DEntryIdentity,
+  type RequestContext,
+} from '@allrice/contracts';
 import { DEntryDependencyUnavailable } from './release-policy';
 import { requestAccountWorkbench } from './native-worker';
+import { controlAccountWorkbench } from './account-workbench-http';
 import { POST as owner } from '../../app/api/v1/d-entry/native-owner/route';
 import { POST as resource } from '../../app/api/v1/d-entry/native-resource/route';
 import { POST as rpc } from '../../app/api/v1/d-entry/native-rpc/route';
@@ -85,6 +91,128 @@ afterEach(() => {
 });
 
 describe('Web original-cookie to fixed Worker adapters', () => {
+  it.each(['models/catalog', accountDraftModelCatalogEndpoint])(
+    'requests a body publication proof for %s regardless of the catalog size',
+    async (endpoint) => {
+      const fetch = vi
+        .fn<typeof globalThis.fetch>()
+        .mockResolvedValue(Response.json({}));
+      vi.stubGlobal('fetch', fetch);
+      await requestAccountWorkbench(
+        {
+          token: ports.token,
+          context,
+          signal: new AbortController().signal,
+          publication: { accountKind: 'employee' },
+        },
+        'rpc',
+        { endpoint, envelope: '{}' },
+      );
+      expect(
+        new Headers(fetch.mock.calls[0]?.[1]?.headers).get(
+          'x-allrice-account-publication',
+        ),
+      ).toBe('catalog');
+    },
+  );
+
+  it('forwards a large draft model catalog only for the requested employee version', async () => {
+    const accountId = randomUUID();
+    const root = {
+      workspaceId: identity.workspaceId,
+      employeeInstanceId: identity.employeeInstanceId,
+      employeeVersionId: identity.employeeVersionId,
+    };
+    const providerConnection = { openai: randomUUID(), google: randomUUID() };
+    const modelRoutes = Array.from({ length: 66 }, (_, index) => {
+      const provider = index < 42 ? 'openai' : 'google';
+      return {
+        connectionId: providerConnection[provider],
+        provider,
+        model: 'fixture-model-' + index,
+        efforts: ['minimal', 'low', 'medium', 'high', 'xhigh', 'max'],
+        credentialRevision: 1,
+        platformDefault: false,
+        platformDefaultConfigured: false,
+        defaultEffort: 'medium',
+      };
+    });
+    const publication = {
+      organizationId: identity.organizationId,
+      workspaceId: identity.workspaceId,
+      personId: identity.personId,
+      loginSessionId: context.sessionId,
+      owner: {
+        accountId,
+        vmId: randomUUID(),
+        instanceId: randomUUID(),
+        leaseEpoch: 1,
+        generation: randomUUID(),
+        jobId: 'model-catalog',
+      },
+      sources: [{ ...root, modelRoutes }],
+    };
+    expect(
+      Buffer.from(JSON.stringify(publication)).toString('base64url').length,
+    ).toBeGreaterThan(16_384);
+    const frame = {
+      type: 'server-response',
+      rpcId: 'model-catalog',
+      result: {
+        ok: true,
+        value: {
+          options: modelRoutes.map(({ provider, model, defaultEffort }) => ({
+            provider,
+            model,
+            reasoningEffort: defaultEffort,
+            label: model,
+          })),
+          current: null,
+        },
+      },
+    };
+    const fetch = vi
+      .fn<typeof globalThis.fetch>()
+      .mockImplementation(async () =>
+        Response.json(
+          { publication, frame },
+          { headers: { [accountPublicationHeader]: 'catalog' } },
+        ),
+      );
+    vi.stubGlobal('fetch', fetch);
+    const issue = () =>
+      controlAccountWorkbench(
+        request({
+          accountId,
+          endpoint: accountDraftModelCatalogEndpoint,
+          envelope: JSON.stringify({
+            type: 'client-request',
+            rpcId: frame.rpcId,
+            method: accountDraftModelCatalogEndpoint,
+            payload: { args: root },
+          }),
+        }),
+        'rpc',
+      );
+    await withDEntryAccountHttpPublication(async (current) => {
+      const result = await issue();
+      expect(result.status).toBe(200);
+      expect(await result.json()).toEqual(frame);
+      expect(current()?.workspaceId).toBe(root.workspaceId);
+      expect(current()?.sources).toMatchObject([
+        {
+          employeeInstanceId: root.employeeInstanceId,
+          employeeVersionId: root.employeeVersionId,
+          modelRoutes,
+        },
+      ]);
+    });
+    publication.sources[0]!.employeeVersionId = randomUUID();
+    await withDEntryAccountHttpPublication(async () => {
+      expect((await issue()).status).toBe(403);
+    });
+  });
+
   it.each([
     {
       operation: 'first-entry',

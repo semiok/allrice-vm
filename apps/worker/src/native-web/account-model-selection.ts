@@ -116,6 +116,20 @@ export type AccountPreparedModelRoute = NonNullable<
   Awaited<ReturnType<typeof readAccountModelForRoot>>
 >;
 
+export function inheritPlatformTitleModel(
+  current: AccountPreparedModelRoute | null,
+  admitted: AccountPreparedModelRoute | undefined,
+) {
+  if (
+    admitted?.credentialRevision === undefined ||
+    current?.credentialRevision !== admitted.credentialRevision ||
+    current.connectionId !== admitted.connectionId ||
+    !sameModelRoute(current.selected, admitted.selected)
+  )
+    return null;
+  return admitted;
+}
+
 const taskModelSelection = z.strictObject({
   attemptId: z.uuid(),
   jobId: z.string().min(1).max(256),
@@ -356,13 +370,20 @@ export async function readAccountModelChoices(
   option: SelectionOption,
   sql?: ModelQuery,
   codexAvailable = true,
+  preferred?: ModelPreference,
 ) {
   const authorized = await readAuthorizedAccountModels(target, option, sql);
   const usable = authorized.filter(
     ({ provider }) => codexAvailable || provider !== 'openai-codex',
   );
   const choices = selectableModels(usable, option.platformApi);
-  return { choices, defaultModel: accountDefaultModel(choices) };
+  const defaultModel = accountDefaultModel(choices, preferred);
+  return {
+    choices,
+    defaultModel,
+    defaultReasoningEffort:
+      defaultModel && selectedEffort(defaultModel, preferred),
+  };
 }
 
 function selectableModels(authorized: AuthorizedModel[], platformApi?: true) {
@@ -380,9 +401,29 @@ function selectableModels(authorized: AuthorizedModel[], platformApi?: true) {
     }));
 }
 
+type ModelPreference = {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+};
+
+function selectedEffort(
+  model: AuthorizedModel,
+  preferred?: ModelPreference,
+  maintenance = false,
+) {
+  const native =
+    preferred &&
+    sameModelRoute(model, preferred) &&
+    (!model.platformDefault || maintenance)
+      ? model.efforts.find((effort) => effort === preferred.reasoningEffort)
+      : undefined;
+  return native ?? model.defaultEffort;
+}
+
 function accountDefaultModel(
   choices: AuthorizedModel[],
-  preferred?: { provider: string; model: string },
+  preferred?: ModelPreference,
 ) {
   return (
     choices.find((row) => row.explicitPolicy) ??
@@ -461,7 +502,7 @@ async function readAuthorizedAccountModels(
 export async function resolveAccountModelRoute(
   target: Parameters<typeof readDEntryAccountModelSelection>[0],
   option: SelectionOption,
-  preferred: { provider: string; model: string; reasoningEffort?: string },
+  preferred: ModelPreference,
   maintenance = false,
   sql?: ModelQuery,
   lock = false,
@@ -509,10 +550,7 @@ export async function resolveAccountModelRoute(
     ? pool.find((row) => sameModelRoute(row, preferred))
     : accountDefaultModel(pool, preferred);
   if (!chosen?.defaultEffort) return null;
-  const nativePreference =
-    !chosen.platformDefault || maintenance
-      ? chosen.efforts.find((effort) => effort === preferred.reasoningEffort)
-      : undefined;
+  const reasoningEffort = selectedEffort(chosen, preferred, maintenance);
   return {
     connectionId: chosen.connectionId,
     pickerRevision: saved?.revision ?? null,
@@ -522,7 +560,7 @@ export async function resolveAccountModelRoute(
     selected: DEntryAccountModelChoiceSchema.parse({
       provider: chosen.provider,
       model: chosen.model,
-      reasoningEffort: nativePreference ?? chosen.defaultEffort,
+      reasoningEffort,
     }),
   };
 }

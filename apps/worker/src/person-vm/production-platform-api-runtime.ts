@@ -235,6 +235,11 @@ export async function createProductionPlatformApiRuntime(
                   apiKeyEnv: credentialName,
                   baseURL: url.href.replace(/\/$/, ''),
                   transport: 'sse',
+                  // Carry complete authorized history on every request. Anthropic
+                  // threads otherwise send a suffix tied to a credential's history.
+                  ...(route.provider === 'anthropic' && {
+                    compat: { supportsMessageThreads: false },
+                  }),
                 },
               },
             })

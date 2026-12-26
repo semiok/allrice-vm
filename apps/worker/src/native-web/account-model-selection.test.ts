@@ -4,6 +4,9 @@ import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import { beforeEach, expect, it, vi } from 'vitest';
 import {
   assertAccountPreparedModelRoute,
+  inheritPlatformTitleModel,
+  readAccountModelChoices,
+  resolveAccountModelRoute,
   readAccountModelForGuest,
 } from './account-model-selection.js';
 import type { NativeWebModelAdapter } from './launch.js';
@@ -102,6 +105,63 @@ beforeEach(() => {
   vi.resetAllMocks();
   vi.mocked(readDEntryAccountModelPool).mockResolvedValue([]);
   vi.mocked(readDEntryAccountModelSelection).mockResolvedValue(null);
+});
+
+it('uses the same inherited Codex default in the catalog and on dispatch after upgrade', async () => {
+  const preferred = {
+    provider: 'openai-codex',
+    model: 'gpt-6.1-sol',
+    reasoningEffort: 'xhigh',
+  } as const;
+  const option = { connectionId: 'test-codex', platformApi: true } as const;
+  vi.mocked(readDEntryAccountModelPool).mockResolvedValue(
+    ['gpt-6.2-sol', preferred.model].map((model) => ({
+      provider: preferred.provider,
+      connectionId: option.connectionId,
+      model,
+      efforts: ['high', 'xhigh'],
+      defaultEffort: 'high',
+      explicitPolicy: false,
+    })),
+  );
+  const catalog = await readAccountModelChoices(
+    binding,
+    option,
+    tx,
+    true,
+    preferred,
+  );
+  expect(catalog.defaultModel?.model).toBe(preferred.model);
+  expect(catalog.defaultReasoningEffort).toBe(preferred.reasoningEffort);
+  await expect(
+    resolveAccountModelRoute(binding, option, preferred, false, tx),
+  ).resolves.toMatchObject({ selected: preferred });
+});
+
+it('inherits the title credential and picker from admission, including a null picker revision', () => {
+  const admitted = {
+    selected: {
+      provider: 'deepseek',
+      model: 'deepseek-v4-pro',
+      reasoningEffort: 'max',
+    } as const,
+    connectionId: 'fixture-connection',
+    credentialRevision: 1,
+    pickerRevision: null,
+  };
+  expect(
+    inheritPlatformTitleModel({ ...admitted, pickerRevision: 3 }, admitted),
+  ).toBe(admitted);
+  expect(
+    inheritPlatformTitleModel({ ...admitted, credentialRevision: 2 }, admitted),
+  ).toBeNull();
+  expect(
+    inheritPlatformTitleModel(
+      { ...admitted, connectionId: 'replacement' },
+      admitted,
+    ),
+  ).toBeNull();
+  expect(inheritPlatformTitleModel(admitted, undefined)).toBeNull();
 });
 
 it('does not select a second route when the SQL transaction completion is lost', async () => {

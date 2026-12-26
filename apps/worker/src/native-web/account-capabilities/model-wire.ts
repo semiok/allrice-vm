@@ -117,3 +117,12 @@ export function promptModelMatches(
 export function nativeAccountEffort(effort?: string) {
   return effort === 'none' ? undefined : effort;
 }
+
+export function nativeAccountModel(selected: AccountSelectedModel) {
+  const reasoningEffort = nativeAccountEffort(selected.reasoningEffort);
+  return {
+    provider: selected.provider,
+    model: selected.model,
+    ...(reasoningEffort !== undefined && { reasoningEffort }),
+  };
+}

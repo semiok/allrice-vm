@@ -86,6 +86,7 @@ type ManagedGuestModelCall = {
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
   /** These local descriptors resolve native requests. Only the Host can admit a call. */
   readonly platformModels?: readonly LlmResolvedModelInfo[];
+  platformModelDuringSync?(): { provider: string; model: string } | undefined;
   readonly lifetime?: AbortSignal;
   prepareSkillHistory?(
     request: GenerateOptions,
@@ -301,9 +302,18 @@ export class GatewayLlmAdapter extends LlmAdapter {
     if (!route || route.provider !== provider)
       return super.listModels(provider);
     route.lifetime?.throwIfAborted();
-    return route.models
-      ? route.models.map(({ modelInfo }) => modelInfo)
-      : [await this.resolveModel(provider, route.model)];
+    if (!route.models) return [await this.resolveModel(provider, route.model)];
+    const models = route.models.map(({ modelInfo }) => modelInfo);
+    const selected = route.platformModelDuringSync?.();
+    if (
+      selected?.provider !== provider ||
+      models.some(({ id }) => id === selected.model)
+    )
+      return models;
+    const authorized = route.platformModels?.find(
+      ({ id }) => id === selected.model,
+    );
+    return authorized ? [...models, authorized] : models;
   }
   override async resolveModel(
     provider: string,
