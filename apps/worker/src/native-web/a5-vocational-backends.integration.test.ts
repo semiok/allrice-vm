@@ -4620,19 +4620,27 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 return {
                   id: queued.id,
                   async finish() {
-                    await expect(
-                      publishTerminal(queued.id, turn),
-                    ).resolves.toBe(true);
-                    await expect(
-                      nativeQueue.terminal(
-                        f.initial,
-                        armed,
-                        'succeeded',
-                        accepted.receiptId,
-                        accepted,
-                        turn,
-                      ),
-                    ).resolves.toBe(true);
+                    // Real terminal delivery retries while a heartbeat pins
+                    // the opening. Keep the same Run and inbox witness.
+                    await expect
+                      .poll(() => publishTerminal(queued.id, turn), {
+                        timeout: 5000,
+                      })
+                      .toBe(true);
+                    await expect
+                      .poll(
+                        () =>
+                          nativeQueue.terminal(
+                            f.initial,
+                            armed,
+                            'succeeded',
+                            accepted.receiptId,
+                            accepted,
+                            turn,
+                          ),
+                        { timeout: 5000 },
+                      )
+                      .toBe(true);
                   },
                   nativeCall(arguments_: unknown) {
                     const receipt = {

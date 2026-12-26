@@ -201,16 +201,24 @@ async function checkBrowserRequest(
   originalFingerprint: string,
   submittedFingerprint: string,
   authority: AbortSignal,
-  options: { retrying?: boolean; canDismissFailed?: boolean } = {},
+  retrying = false,
 ) {
   const signal = AbortSignal.any([authority, AbortSignal.timeout(5000)]);
   const current = await (async () => {
     const result = await readAccountPromptReceipt(scope, requestId, signal, {
       textProofEmployeeId: scope.employeeInstanceId,
     });
+    if (
+      scope.dismissUnknownRequestId === requestId &&
+      result.receipt?.canDismissUnconfirmed
+    )
+      return readAccountPromptReceipt(scope, requestId, signal, {
+        dismissUnconfirmed: true,
+        textProofEmployeeId: scope.employeeInstanceId,
+      });
     // A new explicit submit may retire an absent ID. The existing queue
     // transaction prevents a delayed POST from admitting that ID afterwards.
-    return options.retrying && !scope.dismissUnknownRequestId && result.empty
+    return retrying && !scope.dismissUnknownRequestId && result.empty
       ? readAccountPromptReceipt(scope, requestId, signal, {
           retireUnrecorded: true,
           textProofEmployeeId: scope.employeeInstanceId,
@@ -220,22 +228,18 @@ async function checkBrowserRequest(
   authority.throwIfAborted();
   const receipt = current?.receipt;
   if (receipt) scope.onReceipt?.(receipt);
+  if (receipt?.dismissedUnconfirmed)
+    return {
+      kind: 'error' as const,
+      text: '已结束核对。请确认要打开的网址后重新提交。',
+    };
   if (receipt?.state === 'cancelled' || receipt?.nativeNotAccepted)
     return {
       kind: 'error' as const,
       text: '原打开请求已结束，可以重新提交网址。',
     };
-  if (
-    receipt?.state === 'failed' &&
-    !receipt.nativeAccepted &&
-    options.canDismissFailed
-  )
-    return scope.dismissUnknownRequestId === requestId
-      ? {
-          kind: 'error' as const,
-          text: '已结束核对。请确认要打开的网址后重新提交。',
-        }
-      : { kind: 'unconfirmed-failure' as const, requestId };
+  if (receipt?.canDismissUnconfirmed)
+    return { kind: 'unconfirmed-failure' as const, requestId };
   if (!receipt?.nativeAccepted || !receipt.textDigest)
     return { kind: 'pending' as const, requestId };
   if (receipt.textDigest !== originalFingerprint)
@@ -292,10 +296,7 @@ export async function submitEmployeeSessionRequest(
       existing.fingerprint,
       fingerprint,
       authority,
-      {
-        retrying: true,
-        canDismissFailed: session.getSnapshot?.().blank === false,
-      },
+      true,
     );
     if (outcome.kind === 'success' || outcome.kind === 'error') {
       if (browserSubmissions.get(session)?.requestId === requestId)
@@ -714,6 +715,14 @@ export function bindCancelledQueuedPromptConvergence(
                 throw new DOMException('Session unavailable', 'AbortError');
               const handle = target.beginSubmission(input);
               submissionHandle = handle;
+              if (independent) {
+                if (!independent.remember?.(handle.requestId)) {
+                  independent.storageUnavailable = true;
+                  handle.abandon();
+                  throw Error('BROWSER_REQUEST_ID_UNAVAILABLE');
+                }
+                independent.requestId = handle.requestId;
+              }
               if (
                 trackFirst &&
                 root &&
@@ -783,7 +792,7 @@ export function bindCancelledQueuedPromptConvergence(
                   : submissionHandle?.requestId;
               if (
                 independent &&
-                (!requestId || !independent.remember?.(requestId))
+                (!requestId || requestId !== independent.requestId)
               ) {
                 independent.storageUnavailable = true;
                 submissionHandle?.abandon();
@@ -795,7 +804,6 @@ export function bindCancelledQueuedPromptConvergence(
               }
               promptStarted = true;
               if (independent && requestId) {
-                independent.requestId = requestId;
                 // A cancelled HTTP wait can leave a committed queue ticket.
                 independent.unconfirmed = true;
               }

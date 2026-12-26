@@ -12,6 +12,7 @@ const ports = vi.hoisted(() => ({
   authenticate: vi.fn(),
   read: vi.fn(),
   readPromptReceipt: vi.fn(),
+  readThreadPublicationSource: vi.fn(),
   bindPublication: vi.fn(),
   retireUnrecordedPrompt: vi.fn(),
   cancel: vi.fn(),
@@ -28,6 +29,7 @@ vi.mock('@allrice/database', async (importOriginal) => ({
   createDEntryTaskQueue: () => ({
     read: ports.read,
     readPromptReceipt: ports.readPromptReceipt,
+    readThreadPublicationSource: ports.readThreadPublicationSource,
     retireUnrecordedPrompt: ports.retireUnrecordedPrompt,
     cancel: ports.cancel,
     editQueued: ports.editQueued,
@@ -44,6 +46,7 @@ const context: RequestContext = {
   authenticatedAt: '2026-11-30T00:00:00.000Z',
   memberships: [],
 };
+const employeeInstanceId = randomUUID();
 
 function request(
   query = '',
@@ -74,6 +77,10 @@ describe('current account queue HTTP adapter', () => {
     vi.resetAllMocks();
     ports.authenticate.mockResolvedValue(context);
     ports.bindPublication.mockReturnValue(true);
+    ports.readThreadPublicationSource.mockResolvedValue({
+      workspaceId: context.workspaceId,
+      employeeInstanceId,
+    });
   });
 
   it('passes only the authenticated scope, cursor and thread to the read query', async () => {
@@ -151,12 +158,13 @@ describe('current account queue HTTP adapter', () => {
       {},
     );
     expect(await (await GET(request(query))).json()).toEqual({ receipt: null });
-    const employee = randomUUID();
     expect((await GET(request(query + '&includeTextDigest=1'))).status).toBe(
       400,
     );
     const proof = await GET(
-      request(query + '&includeTextDigest=1&employeeInstanceId=' + employee),
+      request(
+        query + '&includeTextDigest=1&employeeInstanceId=' + employeeInstanceId,
+      ),
     );
     expect(await proof.json()).toEqual({
       receipt: { ...receipt, textDigest: 'a'.repeat(64) },
@@ -172,20 +180,27 @@ describe('current account queue HTTP adapter', () => {
     expect(ports.read).not.toHaveBeenCalled();
   });
 
-  it.each(['GET', 'POST'] as const)(
-    'withholds the scoped browser receipt after authorization changes at the HTTP sink (%s)',
-    async (method) => {
+  it.each([
+    ['GET', 'digest'],
+    ['GET', 'receipt'],
+    ['GET', 'thread'],
+    ['POST', 'retire-unrecorded'],
+    ['POST', 'dismiss-unconfirmed'],
+  ] as const)(
+    'withholds scoped queue data after authorization changes at the HTTP sink (%s %s)',
+    async (method, mode) => {
       const threadId = randomUUID();
-      const employeeInstanceId = randomUUID();
       const requestId = 'original-prompt';
       const query =
         '?' +
         new URLSearchParams({
           threadId,
-          requestId,
-          employeeInstanceId,
-          includeTextDigest: '1',
-          ...(method === 'POST' && { action: 'retire-unrecorded' }),
+          ...(mode !== 'thread' && { requestId }),
+          ...((mode === 'digest' || mode === 'dismiss-unconfirmed') && {
+            employeeInstanceId,
+            includeTextDigest: '1',
+          }),
+          ...(method === 'POST' && { action: mode }),
         });
       const digest = 'b'.repeat(64);
       const resource = {
@@ -215,6 +230,10 @@ describe('current account queue HTTP adapter', () => {
           textDigest: digest,
         };
       });
+      ports.read.mockImplementation(async () => {
+        revoked = true;
+        return { firstPrompt: { text: digest }, tasks: [], nextCursor: null };
+      });
       const server = createServer((incoming, outgoing) => {
         void handleDEntryLoginHttp(incoming, outgoing, async () => {
           const api = method === 'GET' ? GET : POST;
@@ -242,6 +261,13 @@ describe('current account queue HTTP adapter', () => {
         expect(ports.retireUnrecordedPrompt).toHaveBeenCalledTimes(
           method === 'POST' ? 1 : 0,
         );
+        if (method === 'POST')
+          expect(ports.retireUnrecordedPrompt).toHaveBeenCalledWith(
+            context,
+            threadId,
+            requestId,
+            { dismissClosedDispatch: mode === 'dismiss-unconfirmed' },
+          );
       } finally {
         await new Promise<void>((resolve) => server.close(() => resolve()));
       }

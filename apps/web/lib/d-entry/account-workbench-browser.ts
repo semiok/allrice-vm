@@ -3944,6 +3944,7 @@ export function createAccountWorkbenchBrowser(
         const phase = outcome.receipt?.nativeAccepted
           ? 'accepted'
           : outcome.receipt?.nativeNotAccepted ||
+              outcome.receipt?.dismissedUnconfirmed ||
               outcome.receipt?.state === 'cancelled'
             ? 'retired'
             : undefined;

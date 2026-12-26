@@ -36,7 +36,7 @@ type BlankPromptPhase = 'sending' | 'checking' | 'accepted' | 'retired';
 const pendingFirstPrompt = z.object({ requestId: DEntryPromptRequestIdSchema });
 
 export function accountFirstPromptReceiptPhase(receipt: DEntryPromptReceipt) {
-  if (receipt.state === 'cancelled') return;
+  if (receipt.state === 'cancelled' || receipt.dismissedUnconfirmed) return;
   if (receipt.nativeNotAccepted) return 'rejected';
   if (receipt.state === 'failed')
     return receipt.nativeAccepted ? 'failed' : 'checking';
@@ -80,9 +80,11 @@ export async function readAccountPromptReceipt(
   signal: AbortSignal,
   {
     retireUnrecorded = false,
+    dismissUnconfirmed = false,
     textProofEmployeeId,
   }: {
     retireUnrecorded?: boolean;
+    dismissUnconfirmed?: boolean;
     textProofEmployeeId?: string;
   } = {},
 ): Promise<{
@@ -91,6 +93,11 @@ export async function readAccountPromptReceipt(
   empty?: true;
   receipt?: DEntryPromptReceipt;
 }> {
+  const action = dismissUnconfirmed
+    ? 'dismiss-unconfirmed'
+    : retireUnrecorded
+      ? 'retire-unrecorded'
+      : undefined;
   const response = await fetch(
     '/api/v1/me/native-task-queue?' +
       new URLSearchParams({
@@ -100,10 +107,10 @@ export async function readAccountPromptReceipt(
           includeTextDigest: '1',
           employeeInstanceId: textProofEmployeeId,
         }),
-        ...(retireUnrecorded && { action: 'retire-unrecorded' }),
+        ...(action && { action }),
       }),
     {
-      method: retireUnrecorded ? 'POST' : 'GET',
+      method: action ? 'POST' : 'GET',
       credentials: 'same-origin',
       cache: 'no-store',
       signal,
@@ -121,8 +128,7 @@ export async function readAccountPromptReceipt(
   if (response.status === 401) return { withdrawn: false, loginRequired: true };
   if (!response.ok) {
     const withdrawn = [403, 404, 409, 410].includes(response.status);
-    if (!withdrawn && retireUnrecorded)
-      throw Error('prompt_retirement_unavailable');
+    if (!withdrawn && action) throw Error('prompt_retirement_unavailable');
     return { withdrawn };
   }
   const { receipt } = receiptEnvelope.parse(await response.json());
@@ -519,7 +525,11 @@ export function createAccountFirstPromptTracker(
             accountFirstPromptReceiptPhase(receipt) !== 'checking'
           )
             await blankState?.(root, 'accepted', requestId);
-          else if (receipt.nativeNotAccepted || receipt.state === 'cancelled')
+          else if (
+            receipt.nativeNotAccepted ||
+            receipt.state === 'cancelled' ||
+            receipt.dismissedUnconfirmed
+          )
             await blankState?.(root, 'retired', requestId);
         })
         .catch(() => {})

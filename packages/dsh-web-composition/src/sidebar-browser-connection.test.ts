@@ -229,6 +229,30 @@ it('discards an older decode and refuses input until the new viewport is painted
       seq: 5,
       viewportRevision: 3,
     });
+    json({ kind: 'ack', seq: 5 });
+    expect(renderer.input({ type: 'move', x: 0.5, y: 0.5 })).toBe(true);
+    expect(renderer.input({ type: 'refresh' })).toBe(true);
+    expect(renderer.paintedRect()).toBeNull();
+    expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(false);
+    json({ kind: 'ack', seq: 6 });
+    expect(sent.at(-1)).toMatchObject({
+      kind: 'input',
+      seq: 7,
+      input: { type: 'refresh' },
+      viewportRevision: 3,
+    });
+    json({
+      kind: 'ack',
+      seq: 7,
+      viewport: { width: 390, height: 780, viewportRevision: 4, zoom: 1 },
+    });
+    expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(false);
+    expect(sent.at(-1)).toMatchObject({ seq: 7 });
+    decode.mockResolvedValueOnce(image);
+    frame(4);
+    await expect.poll(() => drawImage.mock.calls.length).toBe(3);
+    expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(true);
+    expect(sent.at(-1)).toMatchObject({ seq: 8, viewportRevision: 4 });
   } finally {
     renderer.close();
   }

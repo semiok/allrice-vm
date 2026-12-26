@@ -676,7 +676,106 @@ suite('A4 replay of rows persisted before the queue split', () => {
     };
     await expect(
       live.readPromptReceipt(freshContext, binding.threadId, unconfirmed),
-    ).resolves.toEqual(unknownFailure);
+    ).resolves.toEqual({ ...unknownFailure, canDismissUnconfirmed: true });
+
+    const blank = {
+      ...binding,
+      threadId: randomUUID(),
+      nativeSessionId: randomUUID(),
+    };
+    await db.begin(async (tx) => {
+      await tx`insert into allrice_chat_sessions
+        (id,organization_id,workspace_id,owner_id,title,employee_assignment_id,employee_instance_id,employee_version_id,execution_generation)
+        values (${blank.threadId},${organizationId},${workspaceId},${personId},'Blank queue fixture',
+          ${fixture.assignment},${employeeInstanceId},${fixture.version},'4.0')`;
+      await claimDEntryEmployeeSessionRoot(tx, blank, {
+        ...preset,
+        instructions: 'Queue replay fixture',
+      });
+      await pinDEntryEmployeeSession(tx, blank);
+    });
+    const enqueueBlank = (requestId: string) =>
+      live.enqueuePrompt(
+        freshContext,
+        blank,
+        {
+          requestId,
+          input: {
+            request: {
+              requestId,
+              content: [{ type: 'text', text: '试着打开网站' }],
+            },
+          },
+        },
+        AbortSignal.timeout(5_000),
+        undefined,
+        { guardFirstPrompt: true },
+      );
+    const blankRequest = randomUUID();
+    const blankTicket = await enqueueBlank(blankRequest);
+    const blankDispatch = await live.arm(
+      host,
+      (await live.reserve(host))!,
+      'dispatch',
+    );
+    expect(blankDispatch?.id).toBe(blankTicket.id);
+    const dismiss = { dismissClosedDispatch: true };
+    await live.retireUnrecordedPrompt(
+      freshContext,
+      blank.threadId,
+      blankRequest,
+      dismiss,
+    );
+    expect(
+      await live.readPromptReceipt(freshContext, blank.threadId, blankRequest),
+    ).toEqual({
+      requestId: blankRequest,
+      nativeAccepted: false,
+      state: 'dispatching',
+    });
+    expect(await live.closeUnconfirmedDispatch(host, blankDispatch!)).toBe(
+      true,
+    );
+    const next = randomUUID();
+    expect(await enqueueBlank(next)).toMatchObject({
+      id: blankTicket.id,
+      unresolvedFirstPrompt: true,
+    });
+    await live.retireUnrecordedPrompt(
+      context,
+      blank.threadId,
+      blankRequest,
+      dismiss,
+    );
+    expect(await enqueueBlank(next)).toMatchObject({
+      id: blankTicket.id,
+      unresolvedFirstPrompt: true,
+    });
+    await live.retireUnrecordedPrompt(
+      freshContext,
+      blank.threadId,
+      blankRequest,
+      dismiss,
+    );
+    expect(
+      await live.readPromptReceipt(freshContext, blank.threadId, blankRequest),
+    ).toEqual({
+      requestId: blankRequest,
+      nativeAccepted: false,
+      state: 'failed',
+      dismissedUnconfirmed: true,
+    });
+    expect(
+      (await live.read(freshContext, undefined, blank.threadId)).firstPrompt,
+    ).toBeUndefined();
+    expect(await enqueueBlank(blankRequest)).toEqual({
+      id: blankTicket.id,
+      state: 'failed',
+    });
+    const newest = await enqueueBlank(next);
+    expect(newest.id).not.toBe(blankTicket.id);
+    expect(newest.state).toBe('queued');
+    expect(await live.cancel(freshContext, newest.id)).toBe('cancelled');
     await db`update person_virtual_machines set phase='deleted', disk_retained=false where vm_id=${vmId}`;
     try {
       expect(

@@ -356,7 +356,14 @@ export class SidebarBrowserOwner {
       }
       return viewport;
     } catch (error) {
-      if (changesViewport && this.viewer === viewer) this.disconnect();
+      if (
+        this.viewer === viewer &&
+        (changesViewport ||
+          event.type === 'composition' ||
+          event.type === 'commit' ||
+          event.type === 'blur')
+      )
+        this.disconnect();
       throw error;
     } finally {
       if (this.inputInFlight === pending) this.inputInFlight = undefined;

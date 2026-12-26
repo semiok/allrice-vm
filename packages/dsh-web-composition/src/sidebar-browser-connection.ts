@@ -167,6 +167,9 @@ export function sidebarBrowserStatus(
 
 type PaintedRect = { left: number; top: number; width: number; height: number };
 
+const changesViewport = (event: SidebarBrowserInput) =>
+  event.type === 'zoom' || event.type === 'refresh';
+
 export function sidebarBrowserPoint(
   rect: PaintedRect | null,
   clientX: number,
@@ -221,6 +224,7 @@ export function connectSidebarBrowser(
   let awaiting = 0;
   let resizing = 0;
   let changingViewport = 0;
+  let viewportInputPending = false;
   let viewport: SidebarBrowserViewport | undefined;
   let desiredViewport: SidebarBrowserViewportSize | undefined;
   let viewportRetry: ReturnType<typeof setTimeout> | undefined;
@@ -229,7 +233,7 @@ export function connectSidebarBrowser(
   let composing = false;
   let latest: { data: Blob; revision: number } | undefined;
   let decoding = false;
-  const input: SidebarBrowserInput[] = [];
+  const input: Array<{ event: SidebarBrowserInput; revision: number }> = [];
   let control: SidebarBrowserControl | undefined;
   let controlInFlight = false;
 
@@ -238,6 +242,7 @@ export function connectSidebarBrowser(
       viewport &&
       paintedRevision === viewport.viewportRevision &&
       !resizing &&
+      !viewportInputPending &&
       !changingViewport,
     );
   const needsResize = () =>
@@ -265,19 +270,18 @@ export function connectSidebarBrowser(
       ws.readyState !== WebSocket.OPEN
     )
       return;
-    const next = input.shift();
-    if (next) {
+    const pending = input.shift();
+    if (pending) {
       awaiting = ++seq;
-      if (next.type === 'zoom' || next.type === 'refresh') {
+      if (changesViewport(pending.event)) {
         changingViewport = awaiting;
-        events.painted(false);
       }
       ws.send(
         JSON.stringify({
           kind: 'input',
           seq,
-          input: next,
-          viewportRevision: viewport.viewportRevision,
+          input: pending.event,
+          viewportRevision: pending.revision,
         }),
       );
     } else if (control) {
@@ -296,6 +300,7 @@ export function connectSidebarBrowser(
     awaiting = 0;
     resizing = 0;
     changingViewport = 0;
+    viewportInputPending = false;
     viewport = undefined;
     desiredViewport = undefined;
     clearTimeout(viewportRetry);
@@ -323,6 +328,7 @@ export function connectSidebarBrowser(
       return;
     }
     viewport = next;
+    input.length = 0;
     events.viewport(next);
     if (latest && latest.revision < next.viewportRevision) latest = undefined;
     paintedRevision = 0;
@@ -339,6 +345,7 @@ export function connectSidebarBrowser(
       disposed ||
       !ready ||
       resizing ||
+      viewportInputPending ||
       changingViewport ||
       frame.revision !== viewport?.viewportRevision
     )
@@ -352,6 +359,7 @@ export function connectSidebarBrowser(
           disposed ||
           !ready ||
           resizing ||
+          viewportInputPending ||
           changingViewport ||
           frame.revision !== viewport?.viewportRevision
         )
@@ -433,6 +441,7 @@ export function connectSidebarBrowser(
       } else if (message.kind === 'ack' && awaiting === message.seq) {
         if (changingViewport === awaiting) {
           changingViewport = 0;
+          viewportInputPending = false;
           if (!message.failed)
             applyViewport(sidebarBrowserViewport.parse(message.viewport));
           if (hasCurrentPaint()) events.painted(true);
@@ -494,9 +503,12 @@ export function connectSidebarBrowser(
     },
     paintedRect: () => (hasCurrentPaint() ? paintedRect(canvas) : null),
     input(event: SidebarBrowserInput) {
+      const revision = viewport?.viewportRevision;
       if (
         !ready ||
+        !revision ||
         !hasCurrentPaint() ||
+        viewportInputPending ||
         disposed ||
         control ||
         controlInFlight ||
@@ -515,16 +527,20 @@ export function connectSidebarBrowser(
       const recent = input.at(-1);
       if (
         (event.type === 'move' || event.type === 'composition') &&
-        recent?.type === event.type
+        recent?.event.type === event.type
       )
-        input[input.length - 1] = event;
-      else if (input.length < 48) input.push(event);
+        input[input.length - 1] = { event, revision };
+      else if (input.length < 48) input.push({ event, revision });
       else {
         // Require the user to verify the page after losing queued input.
         // Closing also prevents handing the page back with an unnoticed gap.
         ws.close();
         events.notice('连接较慢，请核对页面后继续输入。');
         return false;
+      }
+      if (changesViewport(event)) {
+        viewportInputPending = true;
+        events.painted(false);
       }
       transmit();
       return true;
