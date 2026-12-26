@@ -4223,13 +4223,19 @@ export function bindEmployeeAccountWorkbench(
       const offFailedFocus = port.subscribeFocusFailure?.((root) => {
         if (activeRoot() === root) withdrawCurrent(true, false);
       });
+      const syncSidebarReading = () => {
+        if (!active.aborted && sidebarStatus.getSnapshot() !== publishedSidebar)
+          publish();
+      };
       let lastReadPanel = native.layout.panelInfo.getSnapshot().activePanelId;
       const offPanel = native.layout.panelInfo.subscribe(() => {
         const panelId = native.layout.panelInfo.getSnapshot().activePanelId;
         if (panelId !== lastReadPanel) {
           lastReadPanel = panelId;
-          if (panelId !== null) deferredSidebarHighlight = undefined;
-          publish();
+          if (deferredSidebarHighlight && panelId !== null) {
+            deferredSidebarHighlight = undefined;
+            publish();
+          } else syncSidebarReading();
         }
         if (
           !active.aborted &&
@@ -4239,11 +4245,11 @@ export function bindEmployeeAccountWorkbench(
         )
           native.layout.selectPanel(unavailable);
       });
-      document.addEventListener('visibilitychange', publish, {
+      document.addEventListener('visibilitychange', syncSidebarReading, {
         signal: active,
       });
-      window.addEventListener('focus', publish, { signal: active });
-      window.addEventListener('blur', publish, { signal: active });
+      window.addEventListener('focus', syncSidebarReading, { signal: active });
+      window.addEventListener('blur', syncSidebarReading, { signal: active });
       const selection = { getSnapshot: getSelected, subscribe };
       native.provide('allriceEmployeeAccountSelection', selection);
       bindEmployeeSessionDisplay(native, port, selection, (root) => {

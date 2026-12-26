@@ -52,7 +52,7 @@ type Trace = {
   setCold(value: { sessions: boolean; workspaces: boolean }): void;
   isSessionOpen(nativeId: string): boolean;
   retained(nativeId: string): number;
-  duplicateColleagueTab(): void;
+  duplicateColleagueTab(): string;
   failNextPromotion(): void;
   captureSidebarSession(): void;
   replacedSidebarSession(): boolean;
@@ -1666,14 +1666,27 @@ async function assertTeamRestored(
   await tab.waitFor();
   await reply.waitFor();
   await message.waitFor();
-  await page.evaluate(() =>
+  const originalId = await page.evaluate(() =>
     window.__delegationNavigation.duplicateColleagueTab(),
   );
   await expect.poll(() => tab.count()).toBe(2);
-  const activeTab = tab.and(page.getByRole('tab', { selected: true }));
-  await activeTab.getByRole('button', { name: '关闭', exact: true }).click();
+  const originalSelector = `[data-dockkit-tab="${originalId}"]`;
+  const original = tab.and(page.locator(originalSelector));
+  const duplicate = tab.and(
+    page.locator(`[data-dockkit-tab]:not(${originalSelector})`),
+  );
+  const activeDuplicate = duplicate.and(
+    page.getByRole('tab', { selected: true }),
+  );
+  const close = activeDuplicate.getByRole('button', {
+    name: '关闭',
+    exact: true,
+  });
+  await close.hover();
+  await close.click();
+  await duplicate.waitFor({ state: 'detached' });
   await expect.poll(() => tab.count()).toBe(1);
-  await tab.click();
+  await original.click();
   await reply.waitFor();
   expect(await retainCount()).toBe(1);
   await reconnectNative();

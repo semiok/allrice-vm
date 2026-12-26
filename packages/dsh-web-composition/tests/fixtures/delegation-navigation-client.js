@@ -163,6 +163,7 @@ window.__ModuleLoader__.load({
             revealIfOpened: false,
             preferNewPane: false,
           });
+          return tab.id;
         },
         failNextPromotion() {
           const workspace = ctx.uiWorkspace;
