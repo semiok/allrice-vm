@@ -1,28 +1,14 @@
-import type {
-  McpServiceAppKey,
-  McpServiceDirectoryResponse,
-} from '@allrice/contracts/mcp-services';
-import {
-  IconBranchOutlineRegular,
-  IconLayersOutlineRegular,
-  IconListPenOutlineRegular,
-  IconMailUnreadOutlineRegular,
-  IconUsersOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
+import type { McpServiceDirectoryResponse } from '@allrice/contracts/mcp-services';
 
 export type McpService = McpServiceDirectoryResponse['services'][number];
 
-const serviceIcons = {
-  feishu: IconUsersOutlineRegular,
-  notion: IconLayersOutlineRegular,
-  github: IconBranchOutlineRegular,
-  linear: IconListPenOutlineRegular,
-  gmail: IconMailUnreadOutlineRegular,
-} satisfies Record<McpServiceAppKey, typeof IconLayersOutlineRegular>;
-
-export function McpServiceIcon({ appKey }: { appKey: McpServiceAppKey }) {
-  const Icon = serviceIcons[appKey];
-  return <Icon size={16} aria-hidden="true" />;
+export function mcpServiceIcon({
+  appKey,
+  name,
+  description,
+  category,
+}: McpService) {
+  return { kind: 'mcp' as const, appKey, title: name, description, category };
 }
 
 export function mcpServiceCardMeta(service: McpService) {

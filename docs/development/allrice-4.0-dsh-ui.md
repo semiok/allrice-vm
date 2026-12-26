@@ -2,6 +2,8 @@
 
 本文依据锁定的 DSH `0.2.1-rc.2` 已发布包源码和类型声明。更新 DSH 时同步核对公开原语和 token。设计确认、视觉验收和交付回执按现有 [AllRice 前端规范与验收清单](../../.agents/skills/allrice-frontend/SKILL.md) 执行。
 
+职业技能四个目录及详情的图标使用 [AllRice Icon Engine 规范](allrice-vocational-skill-icons.md)。
+
 ## 1. 从真实宿主和公开导出开始
 
 4.0 有两个样式边界。Next 外页由 `apps/web/app/layout.tsx:4–16,62–73` 引入已登记的 Web 主题和 AllRice tokens，`apps/web/lib/theme/theme.ts:58–66` 同步 `html[data-theme]` 与 `body[data-ds-dark-theme]`。员工 iframe 从已封存 DSH profile 启动。原生 UI 样式随 DSH 模块装载，AllRice 贡献 CSS 由 `packages/dsh-web-composition/build.mjs:6–51,72–98` 在贡献生命周期注入 `style[data-allrice-employee-sidebar]`，共用同一次 CSS Modules 编译。portal 渲染进**本 document** 的 `body`，因此弹层、菜单和提示的亮暗主题要分别在两种文档内核对。定位灰按钮先核对组件和 CSS 实际绑定，再核对 iframe 的 stylesheet、根级变量以及计算样式。

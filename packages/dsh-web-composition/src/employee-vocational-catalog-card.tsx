@@ -1,11 +1,11 @@
 import { CapabilityCard } from '@allrice/ui/workbench';
 import type { ReactNode } from 'react';
+import type { VocationalIconInput } from './vocational-skill-icons/resolve-icon';
+import { VocationalSkillIcon } from './vocational-skill-icons/vocational-skill-icon';
 
 export type VocationalCardState = 'available' | 'installed' | 'builtin';
 
 export function EmployeeVocationalCatalogCard({
-  title,
-  description,
   meta,
   icon,
   state,
@@ -15,10 +15,8 @@ export function EmployeeVocationalCatalogCard({
   onManage,
   onDetails,
 }: {
-  title: string;
-  description: string;
   meta?: ReactNode;
-  icon: ReactNode;
+  icon: VocationalIconInput & { description: string };
   state?: VocationalCardState;
   actionLabel?: string;
   busy?: boolean;
@@ -29,10 +27,11 @@ export function EmployeeVocationalCatalogCard({
   return (
     <CapabilityCard
       layout="directory"
-      title={title}
-      description={description}
+      title={icon.title}
+      description={icon.description}
       meta={meta}
-      media={icon}
+      mediaVariant="plain"
+      media={<VocationalSkillIcon input={icon} />}
       status={state}
       actionLabel={actionLabel}
       busy={busy}

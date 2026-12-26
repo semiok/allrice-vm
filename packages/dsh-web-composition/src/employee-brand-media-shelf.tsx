@@ -1,6 +1,5 @@
 import { useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Button, StatusNotice } from '@allrice/ui/workbench';
-import { IconEditOutlineRegular } from '@deepseek-ai/dsh-client-ui-primitives';
 import {
   brandMediaModule,
   brandMediaRelease,
@@ -656,7 +655,6 @@ export function useVocationalBrandMedia({
     title: brandMediaModule.displayName,
     description: '集中管理品牌内容的选题、稿件和发布排期。',
     version: brandMediaRelease.contentVersion,
-    icon: <IconEditOutlineRegular size={16} />,
     kind: 'panel',
     installed,
     revision: fingerprint(entries),

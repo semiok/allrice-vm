@@ -6,7 +6,7 @@ import { VocationalEmployeePicker } from '../employee-vocational-controls';
 import { EmployeeVocationalDialog } from '../employee-vocational-dialog';
 import css from '../employee-vocational-catalog.module.css';
 import {
-  McpServiceIcon,
+  mcpServiceIcon,
   mcpServiceSubtitle,
   type McpService,
 } from './presentation';
@@ -57,6 +57,7 @@ export function McpServiceDetailDialog({
     return (
       <EmployeeVocationalDialog
         title={`断开${service.name}连接？`}
+        icon={mcpServiceIcon(service)}
         size="confirm"
         blocked={busy}
         onClose={onClose}
@@ -94,7 +95,7 @@ export function McpServiceDetailDialog({
     <EmployeeVocationalDialog
       title={service.name}
       description={mcpServiceSubtitle(service)}
-      icon={<McpServiceIcon appKey={service.appKey} />}
+      icon={mcpServiceIcon(service)}
       pluginDetail
       onClose={onClose}
       returnFocus={returnFocus}

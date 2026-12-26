@@ -36,6 +36,7 @@ type StandardCapabilityCardProps = CapabilityCardContent &
 
 type DirectoryCapabilityCardProps = CapabilityCardContent & {
   layout: 'directory';
+  mediaVariant?: 'plain';
   status?: 'available' | 'installed' | 'builtin';
   actionLabel?: string;
   disabled?: boolean;
@@ -107,6 +108,7 @@ function DirectoryCapabilityCard({
   description,
   meta,
   media,
+  mediaVariant,
   status,
   actionLabel,
   disabled,
@@ -125,7 +127,14 @@ function DirectoryCapabilityCard({
       >
         <header className={styles.directoryCardHeader}>
           {media != null && (
-            <span className={styles.directoryCardMedia} aria-hidden="true">
+            <span
+              className={
+                mediaVariant === 'plain'
+                  ? styles.directoryCardPlainMedia
+                  : styles.directoryCardMedia
+              }
+              aria-hidden="true"
+            >
               {media}
             </span>
           )}

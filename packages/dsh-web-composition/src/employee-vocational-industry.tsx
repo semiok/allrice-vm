@@ -4,13 +4,6 @@ import {
   CapabilityGrid,
   StatusNotice,
 } from '@allrice/ui/workbench';
-import {
-  IconAgentPresetOutlineRegular,
-  IconChecklistOutlineRegular,
-  IconListPenOutlineRegular,
-  IconSearchOutlineRegular,
-  IconSkillOutlineRegular,
-} from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   IndustryPackId,
   IndustryPackVolumeHealth,
@@ -49,6 +42,7 @@ import {
 } from './employee-vocational-panel-cache';
 import type { VocationalSkillScope } from './employee-vocational-skills-http';
 import css from './employee-vocational-catalog.module.css';
+import { VocationalSkillIcon } from './vocational-skill-icons/vocational-skill-icon';
 
 const memberKinds = {
   software: '软件与计算环境',
@@ -635,12 +629,16 @@ export function independentVocationalEntries<T extends { id: string }>(
   return items.filter(({ id }) => !bundled.has(id));
 }
 
-function memberIcon(kind: IndustryMemberKind) {
-  if (kind === 'datasets') return <IconSearchOutlineRegular size={16} />;
-  if (kind === 'models') return <IconAgentPresetOutlineRegular size={16} />;
-  if (kind === 'qualityRules') return <IconChecklistOutlineRegular size={16} />;
-  if (kind === 'examples') return <IconListPenOutlineRegular size={16} />;
-  return <IconSkillOutlineRegular size={16} />;
+function memberIcon(packId: string, member: IndustryMember) {
+  return {
+    kind: 'member' as const,
+    packId,
+    memberId: member.id,
+    title: member.title,
+    description: member.description,
+    category: memberKinds[member.kind],
+    example: member.kind === 'examples',
+  };
 }
 
 export function VocationalCatalogSkeleton({ label }: { label: string }) {
@@ -825,7 +823,18 @@ export function EmployeeVocationalIndustry({
                 aria-label={current.title}
               >
                 <div className={css.industrySummaryHeader}>
-                  <h2>{current.title}</h2>
+                  <div className={css.detailTitle}>
+                    <VocationalSkillIcon
+                      input={{
+                        kind: 'pack',
+                        packId: current.packId ?? current.id,
+                        title: current.title,
+                        description: current.description,
+                        category: '行业能力',
+                      }}
+                    />
+                    <h2>{current.title}</h2>
+                  </div>
                   {current.version && <Badge>v{current.version}</Badge>}
                   {current.memoryTierMiB && (
                     <Badge>{current.memoryTierMiB} MiB 档</Badge>
@@ -931,9 +940,7 @@ export function EmployeeVocationalIndustry({
                 render={(member) => (
                   <EmployeeVocationalCatalogCard
                     key={`${member.kind}:${member.id}`}
-                    title={member.title}
-                    description={member.description}
-                    icon={memberIcon(member.kind)}
+                    icon={memberIcon(current.packId ?? current.id, member)}
                     meta={member.meta}
                     onDetails={(launcher) => {
                       opener.current = launcher;
@@ -951,10 +958,11 @@ export function EmployeeVocationalIndustry({
           );
         }}
       </VocationalCategorySidebar>
-      {detail && (
+      {detail && selectedPack && (
         <EmployeeVocationalDialog
           title={detail.title}
-          description={selectedPack?.title}
+          description={selectedPack.title}
+          icon={memberIcon(selectedPack.packId ?? selectedPack.id, detail)}
           returnFocus={() =>
             opener.current?.isConnected ? opener.current : null
           }

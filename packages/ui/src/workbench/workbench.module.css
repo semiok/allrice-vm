@@ -869,9 +869,13 @@
   flex: none;
 }
 
+.directoryCardPlainMedia,
 .directoryCardMedia {
   display: grid;
   flex: none;
+}
+
+.directoryCardMedia {
   inline-size: var(--ar-space-8);
   block-size: var(--ar-space-8);
   place-items: center;
