@@ -1348,6 +1348,7 @@ it('publishes one directory on the account socket, rejects the second physical p
   expect(data.toString()).toContain('allrice-account-v1 {"type":"directory"');
   expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
     recordActivity: false,
+    reportAccountDisabled: true,
   });
   const second = f.connect();
   await expect(once(second, 'open')).rejects.toThrow('404');
@@ -1378,6 +1379,7 @@ it.each(['disconnect', 'logout', 'revoke'] as const)(
     expect(presence.aborted).toBe(false);
     expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
       recordActivity: false,
+      reportAccountDisabled: true,
     });
 
     // A transient authority failure issues no proof and leaves the carrier
@@ -1701,9 +1703,9 @@ it('reads terminal uplink in order without a login activity write per key', asyn
   const peer = f.connect();
   await once(peer, 'message');
   expect(f.authenticate.mock.calls.map((call) => call[3])).toEqual([
-    { recordActivity: false },
-    { recordActivity: false },
-    { recordActivity: false },
+    { recordActivity: false, reportAccountDisabled: true },
+    { recordActivity: false, reportAccountDisabled: true },
+    { recordActivity: false, reportAccountDisabled: true },
   ]);
   const reads = f.authenticate.mock.calls.length;
   const frames = [
@@ -1723,7 +1725,10 @@ it('reads terminal uplink in order without a login activity write per key', asyn
   await received.promise;
   expect(inputs).toEqual(frames);
   expect(f.authenticate.mock.calls.slice(reads).map((call) => call[3])).toEqual(
-    [{ recordActivity: false }, { recordActivity: false }],
+    [
+      { recordActivity: false, reportAccountDisabled: true },
+      { recordActivity: false, reportAccountDisabled: true },
+    ],
   );
 
   f.authenticate.mockResolvedValue(null);
@@ -1846,6 +1851,7 @@ it('closes an idle carrier as signed out after its observed login is withdrawn',
   });
   expect(f.authenticate.mock.calls.at(-1)?.[3]).toEqual({
     recordActivity: false,
+    reportAccountDisabled: true,
   });
   expect((await closed)[0]).toBe(4401);
 });

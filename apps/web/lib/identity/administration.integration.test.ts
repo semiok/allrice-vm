@@ -13,6 +13,7 @@ import * as client from '../../../../packages/database/src/core/client.ts';
 import { createRuntimeFixtureDatabase } from '../../../../packages/database/src/runtime.fixture.ts';
 import { tenantValidationFixture } from '../../../../packages/database/src/tenant-validation.fixture.ts';
 import { authorizeFixturePlatformAdministrator } from '../../../../packages/database/src/platform-authority.fixture.ts';
+import { GET as threadDiagnostics } from '../../app/api/v1/admin/thread-diagnostics/route';
 import { GET as runtimeDetails } from '../../app/api/v1/admin/runtime-console/[sessionId]/events/route';
 import { GET as activity } from '../../app/api/v1/admin/activity/route';
 import { GET as deliverables } from '../../app/api/v1/admin/organizations/[organizationId]/deliverables/route';
@@ -30,6 +31,7 @@ import {
   aggregateRuntimeTimelineEvents,
   projectRuntimeTimelineEvents,
 } from '../../app/runtime-console/runtime-timeline';
+import { accountDisabledLoginId } from '../api-problem';
 
 const cookie = vi.hoisted(() => ({ token: '' }));
 vi.mock('next/headers', () => ({
@@ -88,7 +90,7 @@ integration('MET-288 live administration HTTP contract', () => {
       fixture.db,
     );
     const login = await createSession(principal.user.id);
-    return { id: principal.user.id, token: login.token };
+    return { id: principal.user.id, token: login.token, sessionId: login.id };
   }
   function request(path: string, token: string, organizationId?: string) {
     cookie.token = token;
@@ -179,6 +181,41 @@ integration('MET-288 live administration HTTP contract', () => {
     vi.restoreAllMocks();
     vi.unstubAllEnvs();
     if (fixture) await fixture.close();
+  });
+
+  it('reports the frozen login from the diagnostics pool before reading statistics', async () => {
+    const frozen = await account();
+    await fixture.db.begin(async (tx) => {
+      await tx`update allrice_users set status='disabled' where id=${frozen.id}`;
+      await tx`update allrice_sessions set revoked_at=clock_timestamp(),
+        revocation_reason='account_disabled' where id=${frozen.sessionId}`;
+    });
+    const diagnostics = client.createDedicatedDatabase(fixture.db, {
+      max: 1,
+      lockTimeoutMs: 500,
+      statementTimeoutMs: 1_500,
+    });
+    const dedicated = vi
+      .spyOn(client, 'getDiagnosticsDatabase')
+      .mockReturnValue(diagnostics);
+    const ordinaryReads = vi.mocked(client.getDatabase).mock.calls.length;
+    try {
+      const response = await threadDiagnostics(
+        request(
+          '/thread-diagnostics?from=2026-12-26&through=2026-12-26',
+          frozen.token,
+        ),
+      );
+      expect(response.status).toBe(403);
+      expect(accountDisabledLoginId(response)).toBe(frozen.sessionId);
+      expect(await response.json()).toMatchObject({
+        error: { code: 'ACCOUNT_DISABLED' },
+      });
+      expect(client.getDatabase).toHaveBeenCalledTimes(ordinaryReads);
+    } finally {
+      dedicated.mockRestore();
+      await diagnostics.end({ timeout: 0 });
+    }
   });
 
   it('scopes the read matrix to current platform authority and projects only VM summary fields', async () => {

@@ -20,6 +20,7 @@ import {
   type BuiltinModuleAuthority,
   type BuiltinModuleId,
 } from '@allrice/database';
+import { accountDisabledProblem } from '../api-problem';
 import { getRequestContext } from '../identity/session';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { getStorageAdapter } from '../storage/runtime';
@@ -32,7 +33,8 @@ export interface EmployeePanelsDependencies {
   builtinModules: BuiltinModuleAuthority;
 }
 export const employeePanelsDependencies: EmployeePanelsDependencies = {
-  context: getRequestContext,
+  context: (request) =>
+    getRequestContext(request, undefined, request.signal, true),
   authorize: requireEmployeePanelsAccess,
   storage: getStorageAdapter,
   builtinModules: createApplicationBuiltinModuleAuthority('web'),
@@ -59,6 +61,8 @@ export function withEmployeePanelAccessLoss(
   response: Response,
   error: unknown,
 ) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledProblem(error.loginSessionId);
   const scope =
     error instanceof PanelViewerChanged ||
     (error instanceof DataAccessError &&
@@ -141,7 +145,7 @@ async function readPanelLogin(
       error.code === 'tenant_context_invalid'
     )
       throw new EmployeePanelAccessLost('workspace');
-    if (error instanceof IdentityError)
+    if (error instanceof IdentityError && error.code !== 'account_disabled')
       throw new EmployeePanelAccessLost('login');
     throw error;
   }

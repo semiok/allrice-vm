@@ -153,6 +153,7 @@ import {
 import {
   mapDEntryNativeRunEvent,
   readDEntryNativeRunSnapshot,
+  type NativeRunPublicationSource,
 } from '../d-entry-native-execution.ts';
 import { wakeNativeQuestionWaits } from '../task-native-wait.ts';
 import { notifyJobReady } from './queue-ready.ts';
@@ -1958,6 +1959,7 @@ export async function getRunForRead(
   context: RequestContext,
   workspaceIdInput: string,
   runId: string,
+  publicationSource?: (source: NativeRunPublicationSource) => void,
 ) {
   const workspaceId = await resolveWorkspaceId(context, workspaceIdInput);
   const row = await selectRunJob(context.organizationId, workspaceId, runId);
@@ -1965,7 +1967,12 @@ export async function getRunForRead(
     authorizeRun(context, row);
     return mapPublicRunSnapshot(row);
   }
-  const native = await readDEntryNativeRunSnapshot(context, workspaceId, runId);
+  const native = await readDEntryNativeRunSnapshot(
+    context,
+    workspaceId,
+    runId,
+    publicationSource,
+  );
   if (!native) throw new QueueError('not_found');
   return native;
 }
@@ -2172,6 +2179,7 @@ export async function claimNextJob(workerIdInput: string, leaseMs: number) {
     const rows = await transaction<JobRow[]>`
       select candidate.* from allrice_jobs candidate
       where candidate.status = 'queued'
+        and exists(select 1 from allrice_users u where u.id=candidate.owner_id and u.status='active')
         and not exists (
           select 1 from allrice_employee_runs e
           join allrice_chat_sessions s on s.id=e.session_id
@@ -2652,6 +2660,13 @@ export interface ClaimedExecution {
   payload: ReturnType<typeof JobPayloadSchema.parse>;
 }
 
+async function lockActiveLegacyJobOwner(tx: TransactionSql, jobId: string) {
+  const [owner] = await tx<{ status: string }[]>`
+    select u.status from allrice_jobs j join allrice_users u on u.id=j.owner_id
+    where j.id=${jobId} for share of u nowait`;
+  return owner?.status === 'active';
+}
+
 export async function startClaimedJob(
   workerIdInput: string,
   jobIdInput: string,
@@ -2667,6 +2682,8 @@ export async function startClaimedJob(
     async (transaction) => {
       if (!(await devAdmissionOpen(transaction))) return null;
       const once = await lockNativeOnceJobAdmission(transaction, jobId);
+      const activeOwner =
+        once.scheduled || (await lockActiveLegacyJobOwner(transaction, jobId));
       retryOnceLock = once.scheduled;
       if (once.scheduled) await lockRootCreation(transaction, once.runId, true);
       await refreshTaskClockForJob(transaction, jobId);
@@ -2693,12 +2710,16 @@ export async function startClaimedJob(
       ) {
         throw new QueueError('lease_lost');
       }
-      if (job.cancel_requested_at) {
+      if (job.cancel_requested_at || !activeOwner) {
         await transitionTerminal(transaction, job, {
           jobStatus: 'canceled',
           runStatus: 'canceled',
           eventType: 'run.canceled',
-          payload: { reason: job.cancel_reason ?? 'user_requested' },
+          payload: {
+            reason:
+              job.cancel_reason ??
+              (activeOwner ? 'user_requested' : 'account_disabled'),
+          },
         });
         return { execution: null, denied: false };
       }
@@ -3184,6 +3205,9 @@ export async function heartbeatJob(
             jobId,
             lockWaitMs,
           );
+          const activeOwner =
+            once.scheduled ||
+            (await lockActiveLegacyJobOwner(transaction, jobId));
           const locked = await lockedLeasedJob(
             transaction,
             workerId,
@@ -3195,11 +3219,13 @@ export async function heartbeatJob(
           );
           let job = locked;
           await assertLockedLeaseCurrent(transaction, locked);
-          if (!once.allowed && !job.cancel_requested_at) {
+          if ((!once.allowed || !activeOwner) && !job.cancel_requested_at) {
             await requestEmployeeAccessCancellationTransaction(
               transaction,
               job.run_id,
-              'native_schedule_authority_revoked',
+              activeOwner
+                ? 'native_schedule_authority_revoked'
+                : 'account_disabled',
               {
                 actorId: null,
                 requestId: null,

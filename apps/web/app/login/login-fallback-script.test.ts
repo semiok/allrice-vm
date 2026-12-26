@@ -180,7 +180,7 @@ async function runFallbackSubmit(params: {
     document: {
       scripts: [],
       querySelector(sel: string) {
-        if (sel === 'form[data-allrice-login-form]') return form;
+        if (sel === '[data-allrice-login-form]') return form;
         return null;
       },
     },
@@ -247,6 +247,9 @@ describe('buildLoginFallbackScript', () => {
     expect(
       JSON.parse(storage.get('allrice:auth-authority:' + revoked)!),
     ).toMatchObject({ kind: 'login', revoked });
+    expect(storage.get('allrice:auth-authority:epoch')).toBe(
+      storage.get('allrice:auth-authority:' + revoked),
+    );
   });
 
   it('emits valid zero-dependency browser JS within the lightweight inline budget', () => {

@@ -1,4 +1,6 @@
+import { accountEntrySessionHeader } from '@allrice/contracts';
 import {
+  bindDEntryAdminHttpPublication,
   DataAccessError,
   IdentityError,
   EmployeeAccessBusyError,
@@ -22,6 +24,7 @@ import { requirePlatformAdminContext } from '../identity/platform-admin';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
 import { readAdminJson } from '../tenant-administration/http';
 import { isRequestValidationError } from '../api-error-response';
+import { extractPgConcurrencyError } from '../execution/responses';
 
 const headers = {
   'Cache-Control': 'private, no-store',
@@ -35,8 +38,18 @@ export async function organizationAdministrationHttp(
 ) {
   try {
     const context = await requirePlatformAdminContext(request);
+    const peopleWrite =
+      !!organizationId && !!userId && action !== 'departments';
+    const peopleRead = request.method === 'GET' && action === 'people';
+    const expected = request.headers.get('x-allrice-expected-session-id');
+    if (
+      (peopleWrite || (peopleRead && expected !== null)) &&
+      (!context.sessionId || expected !== context.sessionId)
+    )
+      throw new DataAccessError('authentication_required');
     const url = new URL(request.url);
     if (request.method === 'GET') {
+      if (peopleRead) bindDEntryAdminHttpPublication(context);
       const after = url.searchParams.get('after') ?? undefined;
       return Response.json(
         organizationId && action === 'departments'
@@ -49,7 +62,15 @@ export async function organizationAdministrationHttp(
                   search: url.searchParams.get('search') ?? undefined,
                 })
               : await listManagedOrganizations(context, after),
-        { headers },
+        {
+          headers: {
+            ...headers,
+            ...(action === 'people' &&
+              context.sessionId && {
+                [accountEntrySessionHeader]: context.sessionId,
+              }),
+          },
+        },
       );
     }
     if (!sameOriginBrowserWrite(request))
@@ -94,8 +115,15 @@ export async function organizationAdministrationHttp(
                     userId,
                     input,
                   );
+    if (peopleWrite) bindDEntryAdminHttpPublication(context, true);
     return Response.json(result, {
-      headers,
+      headers: {
+        ...headers,
+        ...(peopleWrite &&
+          context.sessionId && {
+            [accountEntrySessionHeader]: context.sessionId,
+          }),
+      },
       status:
         !organizationId ||
         action === 'people' ||
@@ -145,6 +173,9 @@ export async function organizationAdministrationHttp(
     ) {
       status = 400;
       code = 'INVALID_REQUEST';
+    } else if (extractPgConcurrencyError(error)?.code === '23505') {
+      status = 409;
+      code = 'organization_conflict';
     }
     return Response.json({ code }, { status, headers });
   }

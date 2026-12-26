@@ -1,11 +1,14 @@
+import { randomUUID } from 'node:crypto';
 import type { IncomingMessage, Server, ServerResponse } from 'node:http';
 import type { Duplex } from 'node:stream';
 import { createNativeSubagentFollowGateway } from '../server/native-subagent-follow.mjs';
 import type { Page } from 'playwright-core';
-import type {
-  NativeSubagentFollowEvent,
-  NativeSubagentSummary,
-  ChatFlowEventEnvelope,
+import {
+  accountEntrySessionHeader,
+  nativeFollowPersonHeader,
+  type NativeSubagentFollowEvent,
+  type NativeSubagentSummary,
+  type ChatFlowEventEnvelope,
 } from '@allrice/contracts';
 import type { NativeSubagentSnapshot } from '../app/chatflow/native-subagent-follow';
 
@@ -61,6 +64,8 @@ type Connection = {
 
 /** Product WS gateway over a real held loopback SSE; no browser transport mock. */
 export class NativeSubagentFixtureFeed {
+  private readonly loginSessionId = randomUUID();
+  private readonly personId = randomUUID();
   gateway?: ReturnType<typeof createNativeSubagentFollowGateway>;
   sockets = new Set<Duplex>();
   sources = new Map<string, Source>();
@@ -70,6 +75,19 @@ export class NativeSubagentFixtureFeed {
   attach(server: Server) {
     this.gateway = createNativeSubagentFollowGateway({
       port: (server.address() as { port: number }).port,
+      sendLoginFrame: async (
+        login: { loginSessionId: string; personId: string },
+        signal: AbortSignal,
+        send: () => Promise<void>,
+      ) => {
+        signal.throwIfAborted();
+        if (
+          login.loginSessionId !== this.loginSessionId ||
+          login.personId !== this.personId
+        )
+          throw Error('Fixture follow login mismatch');
+        return send();
+      },
     });
     server.on('upgrade', (req, socket, head) => {
       this.sockets.add(socket);
@@ -122,6 +140,8 @@ export class NativeSubagentFixtureFeed {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-store',
       Connection: 'keep-alive',
+      [accountEntrySessionHeader]: this.loginSessionId,
+      [nativeFollowPersonHeader]: this.personId,
     });
     response.flushHeaders();
     const connection = { fixture, sessionId, childId, liveOnly, response };

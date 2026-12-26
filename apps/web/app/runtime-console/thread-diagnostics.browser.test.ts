@@ -32,6 +32,7 @@ vi.mock('../../lib/identity/session', () => ({
     request: Request,
     _target: unknown,
     _signal: unknown,
+    _reportAccountDisabled: boolean,
     db: ReturnType<typeof client.getDatabase>,
   ) =>
     readAuthenticatedSession(

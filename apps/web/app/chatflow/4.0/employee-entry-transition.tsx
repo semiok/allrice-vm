@@ -23,6 +23,10 @@ import { finishAccountDraftCleanup } from '../../../../../packages/dsh-web-compo
 import { warmPublicProfileAssets } from '../../../lib/d-entry/public-profile-warmup';
 import { clearLoginDraftHandoffs } from '../../../lib/d-entry/account-draft-handoff';
 import {
+  accountDisabledLoginId,
+  retireAccountDisabledLogin,
+} from '../../../lib/d-entry/auth-revocation-boundary';
+import {
   authEpochRetiresDocument,
   broadcastAuthEpoch,
   createAuthAuthoritySourceId,
@@ -163,6 +167,13 @@ function useAccountEntryLifetime(
         const loginSessionId = readLoginSessionId?.();
         if (!authEpochRetiresDocument(message, loginSessionId)) return;
         const retired = message.revokedLoginSessionId;
+        if (message.kind === 'account-disabled' && retired) {
+          void retireAccountDisabledLogin(retired, {
+            sourceId: entryAuthSourceId,
+            onRetire: hide,
+          });
+          return;
+        }
         hide();
         if (retired)
           void finishAccountDraftCleanup(() =>
@@ -197,7 +208,7 @@ const accountEntryPath = '/';
 
 function useEntryLogout(
   authority: { current: AbortController | null },
-  knownSessionId?: string,
+  readSessionId: () => string | undefined,
 ) {
   const inFlight = useRef(false);
   const [pending, setPending] = useState(false);
@@ -215,43 +226,28 @@ function useEntryLogout(
       setPending(true);
       setFailed(false);
       try {
-        let sessionId = knownSessionId;
+        // An unbound entry page must never adopt a sibling tab's new cookie
+        // as the target of its logout gesture.
+        const sessionId = readSessionId();
         if (!sessionId) {
-          const current = await fetch('/api/v1/auth/session', {
-            credentials: 'same-origin',
-            cache: 'no-store',
-            signal,
-          });
-          if (current.status === 403) {
-            sessionId = UuidSchema.parse(
-              current.headers.get(accountEntrySessionHeader),
-            );
-          } else if (current.status !== 401) {
-            if (!current.ok) throw Error('Login check failed');
-            sessionId = UuidSchema.parse(
-              (await current.json()).context?.sessionId,
-            );
-          }
+          window.location.reload();
+          return;
         }
-        if (sessionId) {
-          const response = await fetch('/api/v1/auth/logout', {
-            method: 'POST',
-            credentials: 'same-origin',
-            redirect: 'error',
-            headers: { 'x-allrice-expected-session-id': sessionId },
-            signal,
-          });
-          signal.throwIfAborted();
-          if (response.status !== 204 && response.status !== 401)
-            throw Error('Logout failed');
-          const boundSessionId = sessionId;
-          await finishAccountDraftCleanup(() =>
-            clearLoginDraftHandoffs(boundSessionId),
-          );
-          signal.throwIfAborted();
-          if (response.status === 204)
-            broadcastAuthEpoch('logout', entryAuthSourceId, boundSessionId);
-        }
+        const response = await fetch('/api/v1/auth/logout', {
+          method: 'POST',
+          credentials: 'same-origin',
+          redirect: 'error',
+          headers: { 'x-allrice-expected-session-id': sessionId },
+          signal,
+        });
+        signal.throwIfAborted();
+        if (response.status !== 204 && response.status !== 401)
+          throw Error('Logout failed');
+        await finishAccountDraftCleanup(() =>
+          clearLoginDraftHandoffs(sessionId),
+        );
+        if (response.status === 204 && !signal.aborted)
+          broadcastAuthEpoch('logout', entryAuthSourceId, sessionId);
         signal.throwIfAborted();
         window.location.replace(
           '/login?' + new URLSearchParams({ next: accountEntryPath }),
@@ -291,13 +287,16 @@ export function EmployeeAccountEntry({
   }, []);
   const session = useRef<string | undefined>(undefined);
   const landingSession = useRef<string | null | undefined>(undefined);
-  const readLoginSessionId = useCallback(() => session.current, []);
+  const readLoginSessionId = useCallback(
+    () => session.current ?? landingSession.current ?? undefined,
+    [],
+  );
   const { authority } = useAccountEntryLifetime(
     undefined,
     clear,
     readLoginSessionId,
   );
-  const logout = useEntryLogout(authority, session.current);
+  const logout = useEntryLogout(authority, readLoginSessionId);
 
   function retryFromEntry() {
     logout.reset();
@@ -311,7 +310,6 @@ export function EmployeeAccountEntry({
   }
 
   useEffect(() => {
-    if (initiallyFailed && attempt === 0) return;
     const login = authority.current?.signal;
     if (!login || login.aborted) return;
     const controller = new AbortController();
@@ -334,6 +332,7 @@ export function EmployeeAccountEntry({
         window.history.replaceState(next, '');
       }
     }
+    if (initiallyFailed && attempt === 0) return;
     const expected = landingSession.current;
     query.delete(loginLandingSessionParam);
     query.delete('prepare', '1');
@@ -360,6 +359,17 @@ export function EmployeeAccountEntry({
         response.headers.get(accountEntrySessionHeader),
       ).data;
       const deniedLogin = responseLogin ?? session.current ?? expected;
+      if (responseLogin && (!expected || responseLogin === expected))
+        session.current = responseLogin;
+      const disabled = accountDisabledLoginId(response);
+      if (disabled && (!expected || expected === disabled)) {
+        const retiring = await retireAccountDisabledLogin(disabled, {
+          sourceId: entryAuthSourceId,
+          onRetire: () => authority.current?.abort(),
+        });
+        if (!retiring && !signal.aborted) window.location.reload();
+        return;
+      }
       if (response.status === 401) {
         if (deniedLogin)
           await finishAccountDraftCleanup(() =>
@@ -378,7 +388,6 @@ export function EmployeeAccountEntry({
       ) {
         window.location.replace(accountEntryPath);
       } else if (response.status === 403 || response.status === 404) {
-        session.current = responseLogin ?? session.current;
         setFailure('denied');
       } else if (response.status === 400) {
         setFailure('selection-unavailable');
@@ -499,7 +508,7 @@ export function EmployeeAccountOpening({
     undefined,
     readLoginSessionId,
   );
-  const logout = useEntryLogout(authority, sessionId);
+  const logout = useEntryLogout(authority, () => sessionId);
   useEffect(() => {
     const lifetime = authority.current;
     if (!lifetime || lifetime.signal.aborted) return;
@@ -539,6 +548,16 @@ export function EmployeeAccountOpening({
       });
       signal.throwIfAborted();
       if (!response || response.status >= 500) return;
+      if (accountDisabledLoginId(response) === sessionId) {
+        controller.abort();
+        stop();
+        const retiring = await retireAccountDisabledLogin(sessionId, {
+          sourceId: entryAuthSourceId,
+          onRetire: () => authority.current?.abort(),
+        });
+        if (!retiring && !login.aborted) window.location.reload();
+        return;
+      }
       if (
         response.status === 401 ||
         response.status === 403 ||
@@ -695,7 +714,7 @@ export function EmployeeAccountInitialSetup({
     undefined,
     readLoginSessionId,
   );
-  const logout = useEntryLogout(authority, sessionId);
+  const logout = useEntryLogout(authority, () => sessionId);
 
   useEffect(() => {
     const lifetime = authority.current;
@@ -745,6 +764,16 @@ export function EmployeeAccountInitialSetup({
       });
       signal.throwIfAborted();
       if (!response || response.status >= 500) return;
+      if (accountDisabledLoginId(response) === sessionId) {
+        controller.abort();
+        stop();
+        const retiring = await retireAccountDisabledLogin(sessionId, {
+          sourceId: entryAuthSourceId,
+          onRetire: () => authority.current?.abort(),
+        });
+        if (!retiring && !login.aborted) window.location.reload();
+        return;
+      }
       // A 404 from create can mean that the Host's preparation proof expired.
       // Re-observe preparation before another write or a permission decision.
       if (phase === 'create' && response.status === 404) return;

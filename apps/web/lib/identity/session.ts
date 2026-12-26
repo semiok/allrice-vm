@@ -4,6 +4,7 @@ import type { RequestContext } from '@allrice/contracts';
 
 import {
   readAuthenticatedSession,
+  readAccountDisabledLogin,
   authenticatePlatformSession,
   DataAccessError,
   type getDatabase,
@@ -57,18 +58,24 @@ const sharedPortalPaths = new Set([
 
 /** Capture only credentials from the original request. The returned function
  * always checks current authority, including after a response starts streaming. */
-export function bindRequestContext(request: Request) {
+export function bindRequestContext(
+  request: Request,
+  reportAccountDisabled = false,
+) {
   const headers = new Headers(request.headers);
+  const pathname = new URL(request.url).pathname;
   const cookieStore = new NextRequest(request.url, { headers }).cookies;
   const token = cookieStore.get(browserSessionCookieName())?.value;
   const portalToken = cookieStore.get(portalSessionCookieName)?.value;
   return (target?: RequestTarget) =>
     authenticateRequest(
       headers,
-      new URL(request.url).pathname,
+      pathname,
       token,
       portalToken,
       target,
+      undefined,
+      reportAccountDisabled,
     );
 }
 
@@ -77,6 +84,7 @@ export async function getRequestContext(
   request: Request,
   target?: RequestTarget,
   signal?: AbortSignal,
+  reportAccountDisabled = false,
   db?: ReturnType<typeof getDatabase>,
 ) {
   const cookieStore = await cookies();
@@ -90,6 +98,7 @@ export async function getRequestContext(
       cookieStore.get(portalSessionCookieName)?.value,
       target,
       signal,
+      reportAccountDisabled,
       db,
     );
     if (!scopedSettings || !context) return context;
@@ -109,7 +118,8 @@ export async function getRequestContext(
     if (
       scopedSettings &&
       !(signal?.aborted && error === signal.reason) &&
-      error instanceof IdentityError
+      error instanceof IdentityError &&
+      error.code !== 'account_disabled'
     )
       return null;
     throw error;
@@ -123,12 +133,23 @@ async function authenticateRequest(
   portalToken: string | undefined,
   target?: RequestTarget,
   signal?: AbortSignal,
+  reportAccountDisabled = false,
   db?: ReturnType<typeof getDatabase>,
 ) {
   signal?.throwIfAborted();
   if (!token) return null;
   const read = <T>(authenticate: () => Promise<T>) =>
     signal ? withQueuedDatabaseRead(signal, authenticate) : authenticate();
+  const checkAccountDisabled = async (personId?: string) => {
+    if (!reportAccountDisabled) return null;
+    const login = await readAccountDisabledLogin({ token, personId }, db);
+    if (!login) return null;
+    const expected = headers
+      .get('x-allrice-expected-session-id')
+      ?.toLowerCase();
+    if (expected && expected !== login) return null;
+    throw new IdentityError('account_disabled', login);
+  };
   const host = headers.get('host');
   if (deploymentPortal() && !productionPortalOrigin(host)) return null;
   if (portalAuthEnabled() && !isUnifiedPortalHost(host)) {
@@ -155,8 +176,9 @@ async function authenticateRequest(
               'employee',
               db,
             );
+      if (!context) return checkAccountDisabled(portalSession.subject);
       if (
-        context?.actor.type !== 'user' ||
+        context.actor.type !== 'user' ||
         context.actor.id !== portalSession.subject
       )
         return null;
@@ -196,7 +218,8 @@ async function authenticateRequest(
             kind === 'employee' ? 'employee' : undefined,
             db,
           );
-    if (context && kind) {
+    if (!context) return checkAccountDisabled();
+    if (kind) {
       const admin = await isPlatformAdmin(context, db);
       if (admin !== (kind === 'platform_admin')) return null;
     }
@@ -215,8 +238,16 @@ async function authenticateRequest(
  * Require an authenticated tenant context while preserving the exact context
  * resolution rules used by getRequestContext.
  */
-export async function requireRequestContext(request: Request) {
-  const context = await getRequestContext(request);
+export async function requireRequestContext(
+  request: Request,
+  reportAccountDisabled = false,
+) {
+  const context = await getRequestContext(
+    request,
+    undefined,
+    undefined,
+    reportAccountDisabled,
+  );
   if (!context) throw new DataAccessError('authentication_required');
   return context;
 }

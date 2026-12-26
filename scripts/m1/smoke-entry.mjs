@@ -3,7 +3,7 @@ import { URLSearchParams } from 'node:url';
 // Discovery may open published history. Start a new native conversation explicitly.
 const entry = '/';
 export const smokeEditor = '[data-composer-input][contenteditable="true"]';
-export const smokeAttachmentInput = 'input[type="file"]';
+export const smokeAttachmentInput = 'input[type="file"]:not([disabled])';
 export const smokeSendLabel = '发送消息';
 export const smokeConversation =
   '[data-conversation-content][data-conversation-variant="main"][data-conversation-session]';
@@ -25,9 +25,14 @@ export async function startSmokeWork(page, base) {
     .waitFor({ state: 'attached', timeout: 120_000 });
   const selected = smokeThread(page);
   if (selected) {
-    const previousNativeId = await conversation
-      .first()
-      .getAttribute('data-conversation-session', { timeout: 120_000 });
+    const previous = await conversation.first().evaluate(
+      (panel) => ({
+        nativeId: panel.getAttribute('data-conversation-session'),
+        phase: panel.getAttribute('data-content-phase'),
+      }),
+      undefined,
+      { timeout: 120_000 },
+    );
     const expand = page.getByRole('button', {
       name: '展开侧边栏',
       exact: true,
@@ -43,7 +48,7 @@ export async function startSmokeWork(page, base) {
     await (box && box.width > 0 && box.height > 0 ? row : employee).hover();
     await employee.getByRole('button', { name: /^和 .+ 开新会话$/ }).click();
     await page.waitForFunction(
-      ({ selected, selector, previousNativeId }) => {
+      ({ selected, selector, previous }) => {
         const params = new URL(globalThis.location.href).searchParams;
         if (
           params.get('employeeInstanceId') !== selected.employeeInstanceId ||
@@ -56,14 +61,16 @@ export async function startSmokeWork(page, base) {
         if (panel?.getAttribute('data-content-phase') !== 'hero') return false;
         if (params.get('mode') === 'draft')
           return (
-            panel.getAttribute('data-conversation-session') !== previousNativeId
+            previous.phase === 'hero' ||
+            panel.getAttribute('data-conversation-session') !==
+              previous.nativeId
           );
         return params.get('threadId') === selected.threadId;
       },
       {
         selected,
         selector: `${smokeConversation} ${smokeEditor}`,
-        previousNativeId,
+        previous,
       },
       { timeout: 120_000 },
     );

@@ -13,16 +13,24 @@ export const AUTH_AUTHORITY_CHANNEL = 'allrice:auth-authority';
 const authorityStoragePrefix = AUTH_AUTHORITY_CHANNEL + ':';
 export const AUTH_AUTHORITY_STORAGE_KEY = authorityStoragePrefix + 'epoch';
 export const authLoginPath = '/api/v1/auth/login';
+export const browserLoginReceiptCookie = 'allrice_login_receipt';
+
+export function readBrowserLoginReceipt() {
+  return document.cookie
+    .split('; ')
+    .find((cookie) => cookie.startsWith(browserLoginReceiptCookie + '='));
+}
 export const revokedLoginSessionHeader = 'x-allrice-revoked-session-id';
 export const authStorageAreas = ['sessionStorage', 'localStorage'] as const;
 export const authRevocationLifetimeMs = 7 * 24 * 60 * 60 * 1_000;
 
 export interface AuthEpochMessage {
   readonly epoch: string;
-  readonly kind: 'login' | 'logout';
+  readonly kind: 'login' | 'logout' | 'account-disabled';
   readonly sourceId: string;
   readonly at: number;
   readonly revokedLoginSessionId?: string;
+  readonly toastShown?: true;
 }
 
 export function authEpochRetiresDocument(
@@ -31,6 +39,11 @@ export function authEpochRetiresDocument(
 ) {
   // A login writes the browser cookie even when the previous login was
   // already revoked by another response. A logout names only its own login.
+  if (message.kind === 'account-disabled')
+    return (
+      !!message.revokedLoginSessionId &&
+      (!loginSessionId || loginSessionId === message.revokedLoginSessionId)
+    );
   return (
     message.kind === 'login' ||
     !message.revokedLoginSessionId ||
@@ -68,7 +81,9 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
     if (
       typeof value.epoch !== 'string' ||
       !value.epoch ||
-      (value.kind !== 'login' && value.kind !== 'logout') ||
+      (value.kind !== 'login' &&
+        value.kind !== 'logout' &&
+        value.kind !== 'account-disabled') ||
       typeof value.sourceId !== 'string' ||
       !value.sourceId
     )
@@ -81,6 +96,7 @@ function parseAuthEpochMessage(raw: unknown): AuthEpochMessage | null {
         typeof value.at === 'number' && Number.isFinite(value.at)
           ? value.at
           : 0,
+      ...(value.toastShown === true && { toastShown: true }),
       revokedLoginSessionId: UuidSchema.safeParse(
         value.revoked,
       ).data?.toLowerCase(),
@@ -136,8 +152,34 @@ export async function finishFallbackLoginDraftCleanup(
   return true;
 }
 
+export function readAuthEpoch(loginSessionId?: string) {
+  try {
+    return parseAuthEpochMessage(
+      window.localStorage.getItem(
+        loginSessionId
+          ? authorityStoragePrefix + loginSessionId
+          : AUTH_AUTHORITY_STORAGE_KEY,
+      ),
+    );
+  } catch {
+    return null;
+  }
+}
+
+export function markAccountDisabledToastShown(loginSessionId: string) {
+  withAuthStorage((storage) => {
+    const key = authorityStoragePrefix + loginSessionId;
+    const raw = storage.getItem(key);
+    if (raw && parseAuthEpochMessage(raw)?.kind === 'account-disabled')
+      storage.setItem(
+        key,
+        JSON.stringify({ ...JSON.parse(raw), toastShown: true }),
+      );
+  });
+}
+
 export function broadcastAuthEpoch(
-  kind: 'login' | 'logout',
+  kind: AuthEpochMessage['kind'],
   sourceId = createAuthAuthoritySourceId(),
   revokedLoginSessionId?: string,
 ): string {

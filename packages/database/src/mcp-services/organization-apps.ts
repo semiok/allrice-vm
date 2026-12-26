@@ -14,11 +14,31 @@ export function isBplabsFeishuOrganization(
   return organizationId === bplabsFeishuOrganizationId && slug === 'bplabs';
 }
 
+export function organizationFeishuSecretAAD(
+  organizationId: string,
+  appId: string,
+  revision: number,
+) {
+  return Buffer.from(
+    JSON.stringify([
+      'mcp-services/organization-feishu',
+      organizationId.toLowerCase(),
+      appId,
+      revision,
+    ]),
+  );
+}
+
+type DisabledFeishuSecret = {
+  sealedRevision: number;
+  envelope: Envelope;
+};
+
 type OAuthAppRow = {
   enabled: boolean;
   app_id: string | null;
   revision: number;
-  encrypted_app_secret: Envelope | null;
+  encrypted_app_secret: Envelope | DisabledFeishuSecret | null;
 };
 export type OrganizationFeishuSettings = {
   organizationId: string;

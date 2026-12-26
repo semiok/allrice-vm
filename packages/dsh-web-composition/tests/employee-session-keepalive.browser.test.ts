@@ -306,11 +306,13 @@ async function verifyFirstPromptLifecycle(
   storageState: Awaited<ReturnType<BrowserContext['storageState']>>,
   seeds: Seed[],
   install: (seed: Seed, threadId: string) => string,
-  allowRetry: () => Promise<void>,
+  releaseFirstPrompt: (gate: 'failure' | 'retry') => Promise<void>,
 ) {
   const queueUrl = (url: URL) =>
     url.pathname === '/api/v1/me/native-task-queue';
   for (const [index, scenario] of [
+    'history-failure-without-terminal',
+    'failure-then-queued-success',
     'queue-first',
     'native-first',
     'later-stop',
@@ -324,6 +326,14 @@ async function verifyFirstPromptLifecycle(
     page.setDefaultTimeout(8_000);
     const errors: string[] = [];
     const promptReplies: number[] = [];
+    const dispatchFollowup = Promise.withResolvers<void>();
+    const historyFailure = scenario === 'history-failure-without-terminal';
+    const delayedFailureTurn = historyFailure
+      ? 2
+      : scenario === 'failure-without-terminal'
+        ? 1
+        : undefined;
+    let captureRequest = !historyFailure;
     let requestId: string | undefined;
     try {
       await page.addInitScript({ content: install(seed, threadId) });
@@ -337,6 +347,17 @@ async function verifyFirstPromptLifecycle(
         turn: number;
         reason: unknown;
       }>();
+      const followupText = '首轮失败后继续处理这条追问';
+      const followupQueued = Promise.withResolvers<void>();
+      const followupTerminal = Promise.withResolvers<{
+        turn: number;
+        reason: unknown;
+      }>();
+      const latestHistory = Promise.withResolvers<{
+        hasMore: boolean;
+        firstEvent: unknown;
+      }>();
+      let recentHistoryOnly = false;
       const release = Promise.withResolvers<void>();
       page.on('pageerror', (error) => errors.push(error.message));
       page.on('response', (response) => {
@@ -347,11 +368,17 @@ async function verifyFirstPromptLifecycle(
         const exact = new URL(route.request().url()).searchParams.get(
           'requestId',
         );
-        const receipt = requestId && {
-          requestId,
-          state: failed || (exact && manualReadReady) ? 'failed' : 'recovering',
-          nativeAccepted: true,
-        };
+        const receipt =
+          requestId && (scenario !== 'failure-then-queued-success' || failed)
+            ? {
+                requestId,
+                state:
+                  failed || (exact && manualReadReady)
+                    ? 'failed'
+                    : 'recovering',
+                nativeAccepted: true,
+              }
+            : undefined;
         if (exact) {
           receiptReads++;
           expect(exact).toBe(requestId);
@@ -379,6 +406,24 @@ async function verifyFirstPromptLifecycle(
         cancels++;
         await route.continue();
       });
+      if (scenario === 'failure-then-queued-success') {
+        await page.route('**/api/session/prompt', async (route) => {
+          const { mode, content } = route.request().postDataJSON().payload
+            .args.request;
+          if (
+            content.some(
+              (part: { text?: string }) => part.text === followupText,
+            )
+          ) {
+            expect(mode).toBe('queue');
+            followupQueued.resolve();
+            // Like the persisted queue, dispatch the next prompt after the
+            // first native turn has ended and its receipt has been published.
+            await dispatchFollowup.promise;
+          }
+          await route.continue();
+        });
+      }
       await page.routeWebSocket(/\/api\/remote\.mux/, (socket) => {
         const upstream = socket.connectToServer();
         let follow: string | undefined;
@@ -388,15 +433,31 @@ async function verifyFirstPromptLifecycle(
             frame.type === 'open' &&
             frame.endpoint === 'session/follow' &&
             frame.payload.args.request.address.sessionId === seed.sessionId
-          )
+          ) {
             follow = frame.streamId;
+            if (recentHistoryOnly) {
+              frame.payload.args.request.turnWindow = {
+                minTurns: 1,
+                minMessages: 1,
+              };
+              upstream.send(JSON.stringify(frame));
+              return;
+            }
+          }
           upstream.send(data);
         });
         upstream.onMessage((data) => {
           const frame = JSON.parse(data.toString());
           const event = frame.value?.event;
           if (frame.streamId === follow) {
+            if (recentHistoryOnly && frame.value?.type === 'snapshot') {
+              latestHistory.resolve({
+                hasMore: frame.value.hasMore,
+                firstEvent: frame.value.records[0]?.event,
+              });
+            }
             if (
+              captureRequest &&
               event?.type === 'user/message' &&
               event.data.source.kind === 'user'
             )
@@ -404,15 +465,19 @@ async function verifyFirstPromptLifecycle(
             if (
               event?.type === 'turn/end' &&
               (event.data.reason.kind === 'aborted' ||
-                scenario === 'failure-without-terminal')
+                event.data.turn === delayedFailureTurn ||
+                (scenario === 'failure-then-queued-success' &&
+                  event.data.turn === 1))
             ) {
               terminal.resolve(event.data);
-              if (scenario === 'failure-without-terminal') holdTerminal = true;
+              if (event.data.turn === delayedFailureTurn) holdTerminal = true;
             }
             if (holdTerminal) {
               void release.promise.then(() => socket.send(data));
               return;
             }
+            if (event?.type === 'turn/end' && event.data.turn === 2)
+              followupTerminal.resolve(event.data);
           }
           socket.send(data);
         });
@@ -463,7 +528,75 @@ async function verifyFirstPromptLifecycle(
         await receipt;
         await afterPaint();
       };
-      if (scenario === 'failure-without-terminal') {
+      if (scenario === 'failure-then-queued-success') {
+        text = '等待排队追问的首问';
+        await send(text);
+        await flow.getByText('首问已开始流式输出', { exact: true }).waitFor();
+        await editor.fill(followupText);
+        await page
+          .getByRole('button', { name: '排队发送', exact: true })
+          .click();
+        await waitForAccountFixture(
+          'queued follow-up',
+          followupQueued.promise,
+          8_000,
+        );
+        await releaseFirstPrompt('failure');
+        expect(
+          await waitForAccountFixture(
+            'native first failure',
+            terminal.promise,
+            8_000,
+          ),
+        ).toMatchObject({ turn: 1, reason: { kind: 'error' } });
+        await flow
+          .getByRole('button', { name: '处理失败', exact: true })
+          .waitFor();
+        await deliverFailure();
+        expect(await alert.count()).toBe(0);
+
+        dispatchFollowup.resolve();
+        expect(
+          await waitForAccountFixture(
+            'native follow-up completion',
+            followupTerminal.promise,
+            8_000,
+          ),
+        ).toMatchObject({ turn: 2, reason: { kind: 'completed' } });
+        await flow.getByText(followupText, { exact: true }).waitFor();
+        await flow.getByText(/A6-a-complete/).waitFor();
+        expect(await alert.count()).toBe(0);
+
+        // Reopen with a genuine native tail page that no longer contains the
+        // first prompt. The durable queue projection still reports its failure.
+        recentHistoryOnly = true;
+        await page.reload();
+        expect(
+          await waitForAccountFixture(
+            'native tail page',
+            latestHistory.promise,
+            8_000,
+          ),
+        ).toMatchObject({
+          hasMore: true,
+          firstEvent: { type: 'turn/start', data: { turn: 2 } },
+        });
+        await flow.getByText(/A6-a-complete/).waitFor();
+        await deliverFailure();
+        expect(
+          await page.locator('[data-allrice-first-prompt="failed"]').count(),
+        ).toBe(0);
+      } else if (delayedFailureTurn !== undefined) {
+        if (historyFailure) {
+          // Seed native history outside the current first-prompt projection.
+          await send('此前会话中已完成的消息');
+          await flow.getByRole('button', { name: /^已完成，用时/ }).waitFor();
+          await page.reload();
+          await flow
+            .getByText('此前会话中已完成的消息', { exact: true })
+            .waitFor();
+          captureRequest = true;
+        }
         text = '首条处理失败且原生终态延迟';
         await send(text);
         expect(
@@ -472,7 +605,10 @@ async function verifyFirstPromptLifecycle(
             terminal.promise,
             8_000,
           ),
-        ).toMatchObject({ turn: 1, reason: { kind: 'error' } });
+        ).toMatchObject({
+          turn: delayedFailureTurn,
+          reason: { kind: 'error' },
+        });
         await deliverFailure();
         await alert.waitFor();
         expect(cancels).toBe(0);
@@ -483,6 +619,14 @@ async function verifyFirstPromptLifecycle(
               ?.confirmedFailure;
           }),
         ).toBe(true);
+        if (historyFailure) {
+          holdTerminal = false;
+          release.resolve();
+          await flow
+            .getByRole('button', { name: '处理失败', exact: true })
+            .waitFor();
+          await alert.waitFor({ state: 'hidden' });
+        }
       } else if (scenario === 'retry') {
         const prompts: unknown[] = [];
         page.on('request', (request) => {
@@ -494,7 +638,7 @@ async function verifyFirstPromptLifecycle(
         await retry.waitFor();
         await deliverFailure();
         expect(await alert.count()).toBe(0);
-        await allowRetry();
+        await releaseFirstPrompt('retry');
         await retry.click();
         await flow.getByText(/A6-[ab]-complete/).waitFor();
         await retry.waitFor({ state: 'hidden' });
@@ -506,7 +650,7 @@ async function verifyFirstPromptLifecycle(
           await send(text);
           await flow.getByText(/A6-[ab]-complete/).waitFor();
           await deliverFailure();
-          await alert.waitFor();
+          expect(await alert.count()).toBe(0);
         }
         await send('等待原生停止的流式首问');
         await flow.getByText('首问已开始流式输出', { exact: true }).waitFor();
@@ -562,10 +706,8 @@ async function verifyFirstPromptLifecycle(
           await expect.poll(() => promptReplies).toEqual([200, 200]);
           await deliverFailure();
         }
-        if (scenario === 'later-stop') {
-          expect(await alert.count()).toBe(1);
-        } else {
-          expect(await alert.count()).toBe(0);
+        expect(await alert.count()).toBe(0);
+        if (scenario !== 'later-stop') {
           expect(await checking.count()).toBe(0);
           expect(await retry.count()).toBe(0);
           const restoredReceipt = page.waitForResponse((response) =>
@@ -595,6 +737,7 @@ async function verifyFirstPromptLifecycle(
         { cause },
       );
     } finally {
+      dispatchFollowup.resolve();
       await page.close();
     }
   }
@@ -636,18 +779,21 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           writeFile(join(fixture, file), ''),
         ),
       );
-      const { roots } = await vi.waitFor(
-        async () =>
-          JSON.parse(
-            await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
-          ) as {
-            roots: Array<{
-              nativeWorkspaceId: string;
-              nativeSessionId: string;
-              referenceNativeSessionId: string;
-            }>;
-          },
-      );
+      const { roots, followupSessionId, delayedFailureSessionId } =
+        await vi.waitFor(
+          async () =>
+            JSON.parse(
+              await readFile(join(fixture, 'account-workbench.json'), 'utf8'),
+            ) as {
+              roots: Array<{
+                nativeWorkspaceId: string;
+                nativeSessionId: string;
+                referenceNativeSessionId: string;
+              }>;
+              followupSessionId: string;
+              delayedFailureSessionId: string;
+            },
+        );
       const seeds = roots.flatMap((root) =>
         [root.nativeSessionId, root.referenceNativeSessionId].map(
           (sessionId) => ({
@@ -657,6 +803,20 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             text: '',
           }),
         ),
+      );
+      seeds.unshift(
+        {
+          sessionId: delayedFailureSessionId,
+          workspaceId: roots[0]!.nativeWorkspaceId,
+          title: '已有历史时的首问失败',
+          text: '',
+        },
+        {
+          sessionId: followupSessionId,
+          workspaceId: roots[0]!.nativeWorkspaceId,
+          title: '首问失败后的排队追问',
+          text: '',
+        },
       );
       const browser = await chromium.launch({
         executablePath: process.env.ALLRICE_BROWSER_EXECUTABLE,
@@ -692,7 +852,8 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
                 threadIds: [threadId],
               },
             )});`,
-          () => writeFile(join(fixture, 'release-first-prompt-retry'), ''),
+          (gate) =>
+            writeFile(join(fixture, 'release-first-prompt-' + gate), ''),
         );
       } finally {
         await browser.close();

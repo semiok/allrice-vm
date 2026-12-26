@@ -8,6 +8,7 @@ import {
 import { z } from 'zod';
 import {
   AUTH_AUTHORITY_CHANNEL,
+  browserLoginReceiptCookie,
   authLoginPath,
   authStorageAreas,
   authRevocationLifetimeMs,
@@ -37,6 +38,7 @@ export function loginDraftStorageLayout(loginPath: string) {
     loginLandingSessionParam,
     authStorageAreas,
     authRevocationLifetimeMs,
+    browserLoginReceiptCookie,
   ]);
 }
 

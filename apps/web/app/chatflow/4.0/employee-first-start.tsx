@@ -9,10 +9,12 @@ export function EmployeeFirstStart({
   organizationId,
   workspaceId,
   viewerId,
+  sessionId,
 }: {
   organizationId: string;
   workspaceId: string;
   viewerId: string;
+  sessionId?: string;
 }) {
   const [open, setOpen] = useState(false);
   const [starting, setStarting] = useState(false);
@@ -28,8 +30,9 @@ export function EmployeeFirstStart({
       'x-allrice-organization-id': organizationId,
       'x-allrice-workspace-id': workspaceId,
       'x-allrice-expected-viewer-id': viewerId,
+      ...(sessionId && { 'x-allrice-expected-session-id': sessionId }),
     }),
-    [organizationId, workspaceId, viewerId],
+    [organizationId, workspaceId, viewerId, sessionId],
   );
 
   return (

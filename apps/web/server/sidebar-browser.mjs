@@ -1,4 +1,5 @@
 /* global AbortController, AbortSignal */
+import { Buffer } from 'node:buffer';
 import { once } from 'node:events';
 import { request as httpRequest } from 'node:http';
 import process from 'node:process';
@@ -8,9 +9,11 @@ import {
   setInterval,
   setTimeout,
 } from 'node:timers';
+import { setImmediate } from 'node:timers/promises';
 import { URL } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import {
+  accountDisabledSocketCode,
   parseSidebarBrowserTarget,
   sidebarBrowserEnabled,
   sidebarBrowserFrameBytes,
@@ -22,10 +25,14 @@ import {
 } from '@allrice/contracts';
 import {
   readAuthenticatedStreamSession,
+  readAccountDisabledLogin,
+  readAccountDisabledLogins,
+  publishDEntrySidebarFrames,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
   subscribeDEntryScopedChanges,
 } from '@allrice/database';
+import { accountDisabledReply } from '../lib/api-problem.ts';
 import { createPendingWork } from './pending-work.mjs';
 
 export function sidebarBrowserOrigin(request) {
@@ -71,6 +78,35 @@ function inputAcknowledgment(frame) {
 function createSidebarEgress(work) {
   const signal = new AbortController();
   const staged = new Map();
+  const closingLogins = new Map();
+  let closingScheduled = false;
+
+  function closeLogin(login, close) {
+    const group = closingLogins.get(login.loginSessionId);
+    if (group) group.callbacks.push(close);
+    else closingLogins.set(login.loginSessionId, { login, callbacks: [close] });
+    if (closingScheduled) return;
+    closingScheduled = true;
+    void work.run(async () => {
+      // All callbacks from a publication batch or a commit hint share this
+      // read, including multiple viewers attached to the same login.
+      await setImmediate();
+      const groups = [...closingLogins.values()];
+      closingLogins.clear();
+      closingScheduled = false;
+      const frozen = signal.signal.aborted
+        ? undefined
+        : await readAccountDisabledLogins(
+            groups.map(({ login }) => login),
+          ).catch(() => undefined);
+      for (const { login, callbacks } of groups) {
+        const id = login.loginSessionId;
+        for (const finish of callbacks)
+          finish(frozen?.has(id) ? id : undefined);
+      }
+    });
+  }
+
   let timer, flushing;
   function schedule() {
     if (!timer && !flushing && !signal.signal.aborted && staged.size)
@@ -92,7 +128,29 @@ function createSidebarEgress(work) {
           [...groups].map(async ([observe, frames]) => {
             try {
               await observe(signal.signal);
-              for (const frame of frames) frame.send();
+              const denied = [];
+              const retry = [];
+              await publishDEntrySidebarFrames(
+                frames.map(({ target }) => target),
+                signal.signal,
+                (current, { allowed, pending }, check) => {
+                  for (const [index, frame] of frames.entries()) {
+                    check();
+                    if (allowed.has(index)) frame.send(check);
+                    else if (pending.has(index)) retry.push(frame);
+                    else
+                      denied.push({
+                        frame,
+                        current: current.has(frame.target.loginSessionId),
+                      });
+                  }
+                },
+              );
+              for (const { frame, current } of denied) {
+                if (current) frame.stop();
+                else frame.stopLogin();
+              }
+              for (const frame of retry) frame.defer();
             } catch {
               for (const frame of frames) frame.stop();
             }
@@ -109,6 +167,7 @@ function createSidebarEgress(work) {
       staged.set(stage, observe);
       schedule();
     },
+    closeLogin,
     remove: (stage) => staged.delete(stage),
     close() {
       signal.abort();
@@ -145,9 +204,15 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
       }
       const controller = new AbortController();
       const signal = controller.signal;
-      let upstream, client, unwatch, expires, heartbeat, stage;
+      let upstream, client, unwatch, expires, heartbeat, stage, loginIdentity;
       let denied = false;
-      const release = (replaced) => {
+      function closeClient(code, reason) {
+        if (client?.readyState !== WebSocket.OPEN) return client?.terminate();
+        client.close(code, reason);
+        const deadline = setTimeout(() => client.terminate(), 1000).unref();
+        client.once('close', () => clearTimeout(deadline));
+      }
+      const release = (replaced, checkLogin = false) => {
         if (signal.aborted) return;
         controller.abort();
         owners.delete(stop);
@@ -156,19 +221,38 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
         clearInterval(heartbeat);
         unwatch?.();
         upstream?.terminate();
-        if (replaced && client?.readyState === WebSocket.OPEN) {
-          client.close(sidebarBrowserViewerReplaced);
-          const deadline = setTimeout(() => client.terminate(), 1000).unref();
-          client.once('close', () => clearTimeout(deadline));
+        if (replaced) return closeClient(sidebarBrowserViewerReplaced);
+        if (checkLogin && loginIdentity && client) {
+          egress.closeLogin(loginIdentity, (frozen) => {
+            if (frozen) closeClient(accountDisabledSocketCode, frozen);
+            else client.terminate();
+          });
         } else if (client) client.terminate();
         else if (!denied) socket.destroy();
       };
-      const stop = () => release(false);
-      const reject = () => {
+      const stop = (change) =>
+        release(
+          false,
+          change?.table === 'allrice_sessions' ||
+            change?.table === 'allrice_users',
+        );
+      const reject = (frozenLogin) => {
         if (!client && !socket.destroyed) {
           denied = true;
+          const problem = frozenLogin && accountDisabledReply(frozenLogin);
+          const body = problem ? JSON.stringify(problem.body) : '';
+          const responseHeaders = problem
+            ? Object.entries(problem.headers)
+                .map(([name, value]) => name + ': ' + value + '\r\n')
+                .join('')
+            : '';
           socket.end(
-            'HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n',
+            'HTTP/1.1 403 Forbidden\r\nConnection: close\r\n' +
+              responseHeaders +
+              'Content-Length: ' +
+              Buffer.byteLength(body) +
+              '\r\n\r\n' +
+              body,
           );
         }
         stop();
@@ -224,6 +308,12 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             kind ?? undefined,
           );
           const context = login?.context;
+          if (!context) {
+            reject(
+              await readAccountDisabledLogin({ token, personId: subject }),
+            );
+            return;
+          }
           if (
             !context ||
             context.organizationId !== organizationId ||
@@ -232,6 +322,10 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
               (context.actor.type !== 'user' || context.actor.id !== subject))
           )
             throw Error();
+          loginIdentity = {
+            loginSessionId: context.sessionId,
+            personId: context.actor.id,
+          };
           const deadline = Math.min(login.expiresAt.getTime(), portalDeadline);
           const remaining = deadline - Date.now();
           if (!Number.isFinite(remaining) || remaining <= 0) throw Error();
@@ -288,10 +382,13 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             handshakeTimeout: 5000,
           });
           upstream.once('close', (code) =>
-            release(code === sidebarBrowserViewerReplaced),
+            release(
+              code === sidebarBrowserViewerReplaced,
+              [accountDisabledSocketCode, 4401, 4403, 1006].includes(code),
+            ),
           );
           upstream.on('error', () => {
-            if (client) stop();
+            if (client) release(false, true);
           });
           await once(upstream, 'open', { signal });
           signal.throwIfAborted();
@@ -305,12 +402,13 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             if (
               signal.aborted ||
               binary ||
-              upstream.readyState !== WebSocket.OPEN ||
               upstream.bufferedAmount > sidebarBrowserPayloadBytes * 2
             ) {
               stop();
               return;
             }
+            if (upstream.readyState !== WebSocket.OPEN)
+              return release(false, true);
             upstream.send(message, { binary: false, compress: false });
           });
           const replies = [];
@@ -327,16 +425,40 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             latestFrame = undefined;
             const text = replies.splice(0);
             return {
+              target: {
+                ...loginIdentity,
+                organizationId: identity.organizationId,
+                workspaceId: identity.workspaceId,
+                threadId: identity.threadId,
+                employeeInstanceId: identity.employeeInstanceId,
+                employeeVersionId: identity.employeeVersionId,
+                id,
+                fence,
+                grantId: authorized.watch.grantId,
+                targetId: authorized.watch.targetId,
+              },
               stop,
-              send() {
+              stopLogin: () => release(false, true),
+              defer() {
+                if (signal.aborted) return;
+                if (replies.length + text.length > maximumReplies)
+                  return stop();
+                replies.unshift(...text);
+                latestFrame ??= frame;
+                egress.enqueue(stage, watched.throughCommit);
+              },
+              send(check) {
                 if (client.bufferedAmount > 2 * sidebarBrowserFrameBytes)
                   return stop();
                 for (const reply of text) {
+                  check();
                   if (!canSend()) return;
                   client.send(reply, { binary: false, compress: false });
                 }
-                if (frame && client.bufferedAmount === 0 && canSend())
+                if (frame && client.bufferedAmount === 0 && canSend()) {
+                  check();
                   client.send(frame, { binary: true, compress: false });
+                }
               },
             };
           };
@@ -374,12 +496,14 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
           for (const peer of peers)
             peer.on('pong', () => waitingForPong.delete(peer));
           heartbeat = setInterval(() => {
-            if (waitingForPong.size) return stop();
+            if (waitingForPong.size)
+              return release(false, waitingForPong.has(upstream));
             for (const peer of peers) {
-              if (peer.readyState !== WebSocket.OPEN) return stop();
+              if (peer.readyState !== WebSocket.OPEN)
+                return release(false, peer === upstream);
               waitingForPong.add(peer);
               peer.ping(undefined, peer === upstream, (error) => {
-                if (error) stop();
+                if (error) release(false, peer === upstream);
               });
             }
           }, sidebarBrowserHeartbeatMs).unref();

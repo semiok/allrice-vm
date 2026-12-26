@@ -213,12 +213,19 @@ export async function readDEntryNativeExecution(
   return Object.freeze({ runId, executionId, ...current });
 }
 
+export type NativeRunPublicationSource = {
+  employeeInstanceId: string;
+  threadId: string;
+  employeeVersionId?: string;
+};
+
 /** Public 4.0 projection. Callers resolve current workspace membership first.
  * The immutable execution and login proof stays on the model-audit path. */
 export async function readDEntryNativeRunSnapshot(
   context: RequestContext,
   workspaceId: string,
   runId: string,
+  publicationSource?: (source: NativeRunPublicationSource) => void,
 ) {
   if (context.actor.type !== 'user') return undefined;
   const sql = getDatabase();
@@ -276,6 +283,11 @@ export async function readDEntryNativeRunSnapshot(
         current.identity.employeeVersionId !== employeeRelease))
   )
     return undefined;
+  publicationSource?.({
+    employeeInstanceId,
+    threadId,
+    ...(!row.account_attributed && { employeeVersionId: employeeRelease }),
+  });
   return {
     generation: '4.0' as const,
     id: row.id,

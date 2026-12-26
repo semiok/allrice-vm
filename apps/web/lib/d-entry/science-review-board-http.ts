@@ -419,7 +419,7 @@ export function createScienceReviewBoardHandlers(
         const context = await withQueuedDatabaseRead(request.signal, () =>
           dependencies.memberContext
             ? dependencies.memberContext(request)
-            : getRequestContext(request),
+            : getRequestContext(request, undefined, undefined, true),
         );
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
@@ -501,7 +501,7 @@ export function createScienceReviewBoardHandlers(
         const context = await withQueuedDatabaseRead(request.signal, () =>
           dependencies.memberContext
             ? dependencies.memberContext(request)
-            : getRequestContext(request),
+            : getRequestContext(request, undefined, undefined, true),
         );
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
@@ -566,7 +566,7 @@ export function createScienceReviewBoardHandlers(
         const context = await withQueuedDatabaseRead(request.signal, () =>
           dependencies.memberContext
             ? dependencies.memberContext(request)
-            : getRequestContext(request),
+            : getRequestContext(request, undefined, undefined, true),
         );
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
@@ -655,7 +655,7 @@ export function createScienceReviewBoardHandlers(
         const context = await withQueuedDatabaseRead(request.signal, () =>
           dependencies.memberContext
             ? dependencies.memberContext(request)
-            : getRequestContext(request),
+            : getRequestContext(request, undefined, undefined, true),
         );
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
@@ -715,7 +715,12 @@ export function createScienceReviewBoardHandlers(
       try {
         if (!sameOriginBrowserWrite(request))
           throw new DataAccessError('authorization_denied');
-        const context = await getRequestContext(request);
+        const context = await getRequestContext(
+          request,
+          undefined,
+          undefined,
+          true,
+        );
         const token = (await cookies()).get(sessionCookieName())?.value;
         if (!token || !context?.sessionId || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
@@ -835,7 +840,7 @@ export function createScienceReviewBoardHandlers(
           throw new DataAccessError('authorization_denied');
         const context = dependencies.memberContext
           ? await dependencies.memberContext(request)
-          : await getRequestContext(request);
+          : await getRequestContext(request, undefined, undefined, true);
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
         assertExpectedLoginAndOrgHeaders(request, context);
@@ -886,7 +891,7 @@ export function createScienceReviewBoardHandlers(
           throw new DataAccessError('authorization_denied');
         const context = dependencies.memberContext
           ? await dependencies.memberContext(request)
-          : await getRequestContext(request);
+          : await getRequestContext(request, undefined, undefined, true);
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
         assertExpectedLoginAndOrgHeaders(request, context);
@@ -933,7 +938,7 @@ export function createScienceReviewBoardHandlers(
           throw new DataAccessError('authorization_denied');
         const context = dependencies.memberContext
           ? await dependencies.memberContext(request)
-          : await getRequestContext(request);
+          : await getRequestContext(request, undefined, undefined, true);
         if (!context || context.actor.type !== 'user')
           throw new DataAccessError('authentication_required');
         assertExpectedLoginAndOrgHeaders(request, context);

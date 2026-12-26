@@ -207,7 +207,12 @@ export async function createDEntryFirstEmployee(
     await ensureWorkspaceManagedBrowserReady(
       { organizationId: context.organizationId, workspaceId },
       context.actor.id,
-    );
+    ).catch((error: unknown) => {
+      console.warn('First employee browser preparation after commit', {
+        employeeInstanceId: created.employeeInstanceId,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+    });
   return created;
 }
 

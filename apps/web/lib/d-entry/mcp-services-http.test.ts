@@ -1,5 +1,10 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import type { RequestContext } from '@allrice/contracts';
+import {
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
+  type RequestContext,
+} from '@allrice/contracts';
+import { IdentityError } from '@allrice/database';
 import {
   McpServiceError,
   withMcpServicesHttpPublication,
@@ -132,6 +137,51 @@ describe('MCP service HTTP resources', () => {
       (await (await getMcpServices(request)).json()).services,
     ).toHaveLength(5);
     expect(requestMcpServicesWorker).toHaveBeenCalledOnce();
+  });
+
+  it('keeps a freeze at directory publication and OAuth return distinct from dependency failure', async () => {
+    const frozen = new IdentityError('account_disabled', context.sessionId);
+    mocks.directory.mockResolvedValue({ probeFeishu: false, connections: [] });
+    mocks.authority
+      .mockResolvedValueOnce(context)
+      .mockRejectedValueOnce(frozen);
+    const response = await getMcpServices(
+      new Request(origin + '/api/v1/me/mcp-services'),
+    );
+    expect(response.status).toBe(403);
+    expect(response.headers.get(accountEntrySessionHeader)).toBe(
+      context.sessionId,
+    );
+    expect(response.headers.get(sessionRevocationReasonHeader)).toBe(
+      'ACCOUNT_DISABLED',
+    );
+    expect(await response.json()).toMatchObject({
+      error: { code: 'ACCOUNT_DISABLED' },
+    });
+    expect(mocks.directoryForPublication).not.toHaveBeenCalled();
+    mocks.oauthReturn.mockResolvedValue({
+      organization_id: organizationId,
+      workspace_id: workspaceId,
+      person_id: context.actor.id,
+      login_session_id: context.sessionId,
+      app_key: 'feishu',
+      callback_origin: origin,
+      redirect_origin: origin,
+      remaining_ms: 10_000,
+    });
+    mocks.authority.mockRejectedValueOnce(frozen);
+    const popup = await getMcpOAuthCallback(
+      new Request(origin + callbackPath + '?state=' + state),
+      callbackRoute,
+    );
+    expect(popup.status).toBe(403);
+    expect(popup.headers.get('X-AllRice-MCP-Error-Code')).toBe(
+      'ACCOUNT_DISABLED',
+    );
+    expect(popup.headers.get(accountEntrySessionHeader)).toBe(
+      context.sessionId,
+    );
+    expect(await popup.text()).toContain('授权未完成');
   });
 
   it('publishes an empty private directory and blocks connect when hosted MCP is unconfigured', async () => {

@@ -1,4 +1,10 @@
-import { ApiErrorSchema } from '@allrice/contracts';
+import {
+  accountDisabledCode,
+  accountEntrySessionHeader,
+  ApiErrorSchema,
+  sessionRevocationReasonHeader,
+  UuidSchema,
+} from '@allrice/contracts';
 import type {
   ApiErrorCodeSchema,
   MemoryConflictDetails,
@@ -56,4 +62,41 @@ export function authorizationDeniedProblem(message = 'Access denied') {
     message,
     retryable: false,
   });
+}
+
+export function accountDisabledReply(loginSessionId?: string) {
+  return {
+    status: 403,
+    body: ApiErrorSchema.parse({
+      error: {
+        code: accountDisabledCode,
+        message: 'Account disabled',
+        requestId: crypto.randomUUID(),
+        retryable: false,
+      },
+    }),
+    headers: {
+      'cache-control': 'private, no-store',
+      'content-type': 'application/json',
+      ...(loginSessionId && {
+        [accountEntrySessionHeader]: loginSessionId,
+        [sessionRevocationReasonHeader]: accountDisabledCode,
+      }),
+    },
+  };
+}
+
+export function accountDisabledProblem(loginSessionId?: string) {
+  const { body, ...init } = accountDisabledReply(loginSessionId);
+  return Response.json(body, init);
+}
+
+export function accountDisabledLoginId(response: Response) {
+  if (
+    response.status !== 403 ||
+    response.headers.get(sessionRevocationReasonHeader) !== accountDisabledCode
+  )
+    return undefined;
+  return UuidSchema.safeParse(response.headers.get(accountEntrySessionHeader))
+    .data;
 }

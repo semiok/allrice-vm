@@ -9,7 +9,12 @@ export const dynamic = 'force-dynamic';
 
 export async function GET(request: Request) {
   try {
-    const context = await getRequestContext(request, undefined, request.signal);
+    const context = await getRequestContext(
+      request,
+      undefined,
+      request.signal,
+      true,
+    );
     if (!context) {
       return authenticationRequiredProblem();
     }

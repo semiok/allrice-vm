@@ -26,6 +26,14 @@ import { getDatabase, withDatabaseShortRead } from './core/client.ts';
 import { synchronizeTenantMembershipAccess } from './tenant-employee-access.ts';
 
 const passwordParameters = { N: 16_384, r: 8, p: 1 } as const;
+const missingPasswordHash = [
+  'scrypt',
+  passwordParameters.N,
+  passwordParameters.r,
+  passwordParameters.p,
+  Buffer.alloc(16).toString('base64url'),
+  Buffer.alloc(64).toString('base64url'),
+].join('$');
 const sessionLifetimeMs = 7 * 24 * 60 * 60 * 1000;
 
 interface UserRow {
@@ -59,6 +67,7 @@ export class IdentityError extends Error {
   constructor(
     public readonly code:
       | 'authentication_failed'
+      | 'account_disabled'
       | 'authorization_denied'
       | 'portal_account_mismatch'
       | 'tenant_context_invalid',
@@ -128,25 +137,20 @@ async function encodePassword(parsed: string) {
 
 export async function verifyPassword(password: string, encoded: string) {
   const [algorithm, n, r, p, saltValue, hashValue] = encoded.split('$');
-  if (
-    algorithm !== 'scrypt' ||
-    !n ||
-    !r ||
-    !p ||
-    !saltValue ||
-    !hashValue ||
-    Number(n) !== passwordParameters.N ||
-    Number(r) !== passwordParameters.r ||
-    Number(p) !== passwordParameters.p
-  ) {
-    return false;
-  }
-  const expected = Buffer.from(hashValue, 'base64url');
+  const supported =
+    algorithm === 'scrypt' &&
+    Number(n) === passwordParameters.N &&
+    Number(r) === passwordParameters.r &&
+    Number(p) === passwordParameters.p;
+  const hash = Buffer.from(hashValue ?? '', 'base64url');
+  const salt = Buffer.from(saltValue ?? '', 'base64url');
+  const valid = supported && hash.length === 64 && salt.length === 16;
   const actual = await derivePassword(
     ExistingPasswordSchema.parse(password),
-    Buffer.from(saltValue, 'base64url'),
+    valid ? salt : Buffer.alloc(16),
   );
-  return expected.length === actual.length && timingSafeEqual(expected, actual);
+  const matches = timingSafeEqual(valid ? hash : Buffer.alloc(64), actual);
+  return valid && matches;
 }
 
 export function hashOpaqueToken(token: string) {
@@ -155,6 +159,43 @@ export function hashOpaqueToken(token: string) {
 
 function makeOpaqueToken() {
   return randomBytes(32).toString('base64url');
+}
+
+/** Denial-only lookup. The caller supplies the original cookie or the
+ * already-authorized login and its owner. No tenant authority is returned. */
+export async function readAccountDisabledLogin(
+  login:
+    | { token: string; personId?: string }
+    | { loginSessionId: string; personId: string },
+  sql: ReturnType<typeof getDatabase> | postgres.TransactionSql = getDatabase(),
+) {
+  const [disabled] = await sql<{ id: string }[]>`
+    select s.id from allrice_sessions s
+    join allrice_users u on u.id=s.user_id and u.status='disabled'
+    where ${
+      'token' in login
+        ? sql`s.token_hash=${hashOpaqueToken(login.token)}`
+        : sql`s.id=${login.loginSessionId}`
+    }
+      and (${login.personId ?? null}::uuid is null or s.user_id=${login.personId ?? null})
+      and s.revocation_reason='account_disabled' and s.expires_at>clock_timestamp()`;
+  return disabled?.id;
+}
+
+export async function readAccountDisabledLogins(
+  logins: readonly { loginSessionId: string; personId: string }[],
+) {
+  const sql = getDatabase();
+  const rows = await sql<{ id: string }[]>`
+    select s.id
+    from unnest(
+      ${logins.map(({ loginSessionId }) => loginSessionId)}::uuid[],
+      ${logins.map(({ personId }) => personId)}::uuid[]
+    ) principal(session_id, person_id)
+    join allrice_sessions s on s.id=principal.session_id and s.user_id=principal.person_id
+    join allrice_users u on u.id=s.user_id and u.status='disabled'
+    where s.revocation_reason='account_disabled' and s.expires_at>clock_timestamp()`;
+  return new Set(rows.map(({ id }) => id));
 }
 
 async function recordAudit(input: {
@@ -321,21 +362,39 @@ export async function login(
   expectedAccountKind?: 'employee' | 'platform_admin',
 ) {
   const credentials = LoginInputSchema.parse(input);
-  return getDatabase().begin(async (transaction) => {
-    // Password verification and session creation serialize with password reset.
+  const sql = getDatabase();
+  const [candidate] = await sql<UserRow[]>`
+    select id, username, email, display_name, password_hash, status
+    from allrice_users
+    where (${credentials.username ?? null}::text is not null and username=${credentials.username ?? null})
+       or (${credentials.email ?? null}::text is not null and lower(email)=${credentials.email ?? null})`;
+  const verified = await verifyPassword(
+    credentials.password,
+    candidate?.password_hash ?? missingPasswordHash,
+  );
+  if (
+    !verified ||
+    !candidate ||
+    (expectedEmail &&
+      candidate.email.toLowerCase() !== EmailSchema.parse(expectedEmail))
+  )
+    throw new IdentityError('authentication_failed');
+
+  return sql.begin(async (transaction) => {
+    // Pin the verified credentials and current status against password reset
+    // and account freeze. Password hashing is outside the transaction.
     const [user] = await transaction<UserRow[]>`
       select id, username, email, display_name, password_hash, status
-      from allrice_users
-      where (${credentials.username ?? null}::text is not null and username=${credentials.username ?? null})
-         or (${credentials.email ?? null}::text is not null and lower(email)=${credentials.email ?? null})
-      for update`;
+      from allrice_users where id=${candidate.id} for update`;
     if (
       !user ||
-      user.status !== 'active' ||
-      (expectedEmail &&
-        user.email.toLowerCase() !== EmailSchema.parse(expectedEmail)) ||
-      !(await verifyPassword(credentials.password, user.password_hash))
+      user.password_hash !== candidate.password_hash ||
+      user.username !== candidate.username ||
+      user.email !== candidate.email
     )
+      throw new IdentityError('authentication_failed');
+    if (user.status === 'disabled') throw new IdentityError('account_disabled');
+    if (user.status !== 'active')
       throw new IdentityError('authentication_failed');
     if (expectedAccountKind) {
       const admin = await isPlatformAdmin(
@@ -699,7 +758,7 @@ export async function authenticateSession(
   token: string,
   tenant?: SessionTenant,
   expectedAccountKind?: 'employee',
-  options?: { recordActivity: boolean },
+  options?: { recordActivity?: boolean; reportAccountDisabled?: boolean },
 ): Promise<RequestContext | null> {
   const record = options?.recordActivity === true;
   const login = await resolveSessionContext(
@@ -709,6 +768,10 @@ export async function authenticateSession(
     record ? { auditTenantDenials: true } : undefined,
   );
   const context = login?.context ?? null;
+  if (!context && options?.reportAccountDisabled) {
+    const frozen = await readAccountDisabledLogin({ token });
+    if (frozen) throw new IdentityError('account_disabled', frozen);
+  }
   // An execution may hold a share lock on this login while awaiting another
   // authenticated request. Activity recording must never wait for that lock.
   if (context && record)

@@ -1,6 +1,6 @@
 import type { RequestContext, RunEvent } from '@allrice/contracts';
-import { DataAccessError } from '@allrice/database';
-import { describe, expect, it, vi } from 'vitest';
+import { DataAccessError, IdentityError } from '@allrice/database';
+import { beforeEach, describe, expect, it, vi } from 'vitest';
 
 const {
   chatFlowRealtimeEnabled,
@@ -8,18 +8,24 @@ const {
   getRequestContext,
   getRunForRead,
   listRunEvents,
+  publishLogins,
+  subscribeAuthority,
 } = vi.hoisted(() => ({
   chatFlowRealtimeEnabled: vi.fn(),
   authenticate: vi.fn(),
   getRequestContext: vi.fn(),
   getRunForRead: vi.fn(),
   listRunEvents: vi.fn(),
+  publishLogins: vi.fn(),
+  subscribeAuthority: vi.fn(),
 }));
 
 vi.mock(import('@allrice/database'), async (importOriginal) => ({
   ...(await importOriginal()),
   getRunForRead,
   listRunEvents,
+  publishCurrentDEntryLogins: publishLogins,
+  subscribeDEntryAccountRouteChanges: subscribeAuthority,
 }));
 
 vi.mock('../../../../../../lib/identity/session', () => ({
@@ -87,6 +93,12 @@ const replayedEvent: RunEvent = {
 };
 
 describe('GET /api/v1/runs/:id/events', () => {
+  beforeEach(() => {
+    subscribeAuthority.mockResolvedValue({ close: () => {} });
+    publishLogins.mockImplementation(async (_, __, enqueue) =>
+      enqueue(new Set([ids.session])),
+    );
+  });
   it('replays a terminal event after Last-Event-ID using the v3 SSE contract', async () => {
     authenticate.mockResolvedValue(context);
     chatFlowRealtimeEnabled.mockReturnValue(false);
@@ -209,6 +221,41 @@ describe('GET /api/v1/runs/:id/events', () => {
         },
       ],
     });
+  });
+
+  it('retires an idle stream on its exact login freeze notification', async () => {
+    authenticate.mockResolvedValue(context);
+    chatFlowRealtimeEnabled.mockReturnValue(false);
+    getRunForRead.mockResolvedValue({ status: 'running' });
+    listRunEvents.mockClear().mockResolvedValue([]);
+    const close = vi.fn();
+    subscribeAuthority.mockResolvedValue({ close });
+    const abort = new AbortController();
+    const response = await GET(
+      new Request(
+        `http://localhost/api/v1/runs/${ids.run}/events?workspaceId=${ids.workspace}`,
+        { signal: abort.signal },
+      ),
+      { params: Promise.resolve({ id: ids.run }) },
+    );
+    try {
+      await vi.waitFor(() =>
+        expect(listRunEvents.mock.calls.length).toBeGreaterThanOrEqual(2),
+      );
+      authenticate.mockRejectedValue(
+        new IdentityError('account_disabled', ids.session),
+      );
+      subscribeAuthority.mock.calls.at(-1)![1]({
+        table: 'allrice_sessions',
+        id: ids.session,
+      });
+      expect(await response.text()).toContain(
+        `event: account-disabled\ndata: {"code":"ACCOUNT_DISABLED","loginSessionId":"${ids.session}"}`,
+      );
+      expect(close).toHaveBeenCalledOnce();
+    } finally {
+      abort.abort();
+    }
   });
 
   it.each(['login', 'workspace membership'] as const)(

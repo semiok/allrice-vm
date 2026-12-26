@@ -1,8 +1,13 @@
 'use client';
 import { useEffect, useLayoutEffect, useRef, useState } from 'react';
+import {
+  accountDisabledLoginId,
+  retireAccountDisabledLogin,
+} from '../../lib/d-entry/auth-revocation-boundary';
 import { beginEmployeePageWrite } from '../../lib/d-entry/page-write-safety';
 import {
   EmployeeInstanceSchema,
+  withheldWriteReceiptHeader,
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Workspace } from './chatflow-types';
@@ -136,7 +141,15 @@ export function EmployeeCreateDialog({
           requestId: request.current.id,
         }),
       });
-      // Employee creation's 4xx responses reject before committing.
+      if (response.headers.get(withheldWriteReceiptHeader) === '1') {
+        // The create transaction committed. Rediscover the persisted employee
+        // in a fresh document before another create can be submitted.
+        confirmed = true;
+        const frozen = accountDisabledLoginId(response);
+        if (!frozen || !(await retireAccountDisabledLogin(frozen)))
+          window.location.reload();
+        return;
+      }
       confirmed = response.status >= 400 && response.status < 500;
       if (personal) {
         if (response.status === 401 && window !== window.parent) {

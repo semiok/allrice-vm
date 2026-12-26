@@ -90,12 +90,30 @@ async function fixture(connect, installPublisher = true) {
     peers = [];
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
+  const loginSessionId = randomUUID();
   const probe = vi.fn(async () =>
-    Response.json({
-      mount: dEntryClientMount(worker.identity, '4.0', worker.owner.bindingRef),
-      controlReady: true,
-    }),
+    Response.json(
+      {
+        mount: dEntryClientMount(
+          worker.identity,
+          '4.0',
+          worker.owner.bindingRef,
+        ),
+        controlReady: true,
+      },
+      { headers: { [accountEntrySessionHeader]: loginSessionId } },
+    ),
   );
+  const sendLoginFrame = vi.fn(async (login, signal, send) => {
+    signal.throwIfAborted();
+    expect(login).toMatchObject({
+      loginSessionId,
+      personId: worker.identity.personId,
+      organizationId: worker.identity.organizationId,
+      workspaceId: worker.identity.workspaceId,
+    });
+    return send();
+  });
   const publishAccount = vi.fn(async (_proof, _token, signal, write) => {
     signal.throwIfAborted();
     write();
@@ -105,6 +123,7 @@ async function fixture(connect, installPublisher = true) {
     port: server.address().port,
     probe,
     connect,
+    sendLoginFrame,
     ...(installPublisher && { publishAccount }),
   });
   const next = vi.fn((_request, socket) => socket.destroy());
@@ -1144,6 +1163,8 @@ it('uses the same Web listener and original Bearer to Worker, whose Mux gate blo
       organizationId: f.worker.identity.organizationId,
       workspaceId: f.worker.identity.workspaceId,
     },
+    undefined,
+    { reportAccountDisabled: true },
   );
   const [url, options] = f.probe.mock.calls[0];
   expect(url).toBe(`${f.origin}/api/v1/d-entry/native-owner`);

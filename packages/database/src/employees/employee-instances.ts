@@ -1402,7 +1402,12 @@ export async function createEmployeeInstance(
         workspaceId: scope.workspaceId,
       },
       created.ownerId,
-    );
+    ).catch((error: unknown) => {
+      console.warn('Employee browser preparation after commit', {
+        requestId: value.requestId,
+        error: error instanceof Error ? error.name : 'unknown',
+      });
+    });
   return created.result;
 }
 

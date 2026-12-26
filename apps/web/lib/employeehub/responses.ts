@@ -2,6 +2,7 @@ import { CodexSubscriptionError } from '@allrice/database';
 import { workflowSkillInvalidMessage } from '@allrice/contracts';
 import {
   DataAccessError,
+  IdentityError,
   EmployeeAccessBusyError,
   EmployeeHubError,
   EmployeeInstanceError,
@@ -14,12 +15,15 @@ import {
   type ApiProblemCode,
   isRequestValidationError,
 } from '../api-error-response';
+import { accountDisabledProblem } from '../api-problem';
 import { pgConcurrencyErrorResponse } from '../execution/responses';
 
 export function employeeHubErrorResponse(
   error: unknown,
   { logUnhandled = true, lockUnavailable = false } = {},
 ) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledProblem(error.loginSessionId);
   if (
     error instanceof EmployeeContentError &&
     error.code === 'workflow_invalid'

@@ -14,7 +14,7 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
-import { bridgeDeviceStatus } from './bridge.ts';
+import { bridgeDeviceStatus, lockCurrentBridgeDevice } from './bridge.ts';
 import { bridgeCapabilityReadinessView } from './bridge-settings.ts';
 import { DataAccessError, getStoredFile, markStorageReady } from './data.ts';
 import { runtimePolicyDigest } from './runtime-policy.ts';
@@ -394,6 +394,7 @@ export async function recordFolderTriggerObservation(
     { device } = await bridgeDeviceStatus(token),
     db = getDatabase();
   await db.begin(async (tx) => {
+    await lockCurrentBridgeDevice(tx, device.id);
     const [rule] =
       await tx`select id from allrice_automations where id=${observation.ruleId} and organization_id=${device.organizationId} and workspace_id=${device.workspaceId} and owner_id=${device.ownerId}
       and trigger_type='folder' and revision=${observation.revision} and folder->>'deviceId'=${device.id} and deleted_at is null for share`;

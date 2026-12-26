@@ -3,7 +3,7 @@
 ## Cline Web Diff adapter
 
 Copyright 2026 Cline Bot Inc. Licensed under Apache-2.0; a full copy is included
-in the repository [LICENSE](LICENSE).
+in [LICENSES/Apache-2.0.txt](LICENSES/Apache-2.0.txt).
 
 `apps/web/app/chatflow/cline-adapter/tool-file-diff.tsx` is adapted from
 `sdk/packages/ui/components/agent-chat/tool-diff.tsx` at
@@ -161,3 +161,31 @@ The earlier top-level theme/style sources remain independently pinned. Exact
 sources, patches, published assets and dependency resolution checks are recorded
 in `apps/web/app/dsh-upstream/upstream.json`; this upgrade does not replace
 AllRice authentication, stores, file permissions or Worker execution services.
+
+## LibreOffice Kit and font assets
+
+`@deepseek-ai/libreoffice-kit` ships its MPL-2.0 license and package
+`NOTICE`, including the MIT notices for DeepSeek-derived code and the
+Apache attribution for the font-name data. Its engine packages retain
+`licenses/LibreOffice-MPL-2.0.txt`,
+`licenses/LibreOffice-third-party.html`, the DeepSeek MIT notice and the
+applicable binary notices. Keep these files with their respective packages
+and retain source availability for the covered code.
+
+The Manrope font in the login page retains its
+[original SIL Open Font License](apps/web/app/login/fonts/Manrope-OFL.txt).
+The Worker image retains the distribution copyright notices for Noto CJK
+and DejaVu in `/usr/share/licenses/allrice-fonts/`.
+
+## Skills and dependency packages
+
+The [vocational skills inventory](skills/vocational/SOURCES-LICENSES.tsv)
+and [materials skills inventory](skills/industry/materials-phase1/SOURCES-LICENSES.tsv)
+record original authors and license sources. Preserve their checked-in
+reference license files and each separately licensed bundle's notices.
+
+Dependencies retain their original package copyright and license files,
+including MIT, Apache-2.0, BSD and other applicable terms. The published
+`buffers@0.1.1` tarball lacks the original attribution. Its
+[MIT notice](LICENSES/buffers-MIT.txt) is included here based on the
+[upstream license record and Debian copyright file](https://sources.debian.org/copyright/license/node-buffers/0.1.1-2/).

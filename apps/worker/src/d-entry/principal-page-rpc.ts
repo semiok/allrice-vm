@@ -134,7 +134,11 @@ export function createDEntryPageRpc(
           if (searchParams.size !== 1 || searchParams.get('carrier') !== 'page')
             throw new SyntaxError('Invalid page carrier');
           const token = dEntryBearer(request);
-          if (!(await authenticate(token)))
+          if (
+            !(await authenticate(token, undefined, undefined, {
+              reportAccountDisabled: true,
+            }))
+          )
             throw new DataAccessError('authentication_required');
           signal.throwIfAborted();
           const input = await readRequest(request, signal);

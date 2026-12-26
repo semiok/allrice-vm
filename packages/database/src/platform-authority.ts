@@ -40,11 +40,16 @@ export async function requireCurrentPlatformAdmin(
   if (context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
   const actor = context.actor.id;
-  const [session] = await sql`select s.id,u.email from allrice_sessions s
-    join allrice_users u on u.id=s.user_id and u.status='active'
-    where s.id=${UuidSchema.parse(context.sessionId)} and s.user_id=${actor}
+  const [session] = await sql`
+    with person as materialized (
+      select id,email from allrice_users where id=${actor} and status='active'
+      ${lock ? sql`for share` : sql``}
+    )
+    select s.id,u.email from person u
+    join allrice_sessions s on s.user_id=u.id
+    where s.id=${UuidSchema.parse(context.sessionId)}
       and s.revoked_at is null and s.expires_at>clock_timestamp()
-    ${lock ? sql`for share of s,u` : sql``}`;
+    ${lock ? sql`for share of s` : sql``}`;
   // Use the email from this current session/user read. Publication additionally
   // locks that version until its transaction finishes.
   if (!session || !platformAdminEmail(session.email))

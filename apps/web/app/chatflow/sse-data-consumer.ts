@@ -1,12 +1,19 @@
 /** Wire framing only; callers retain their own event reducers and ownership. */
-export function createSseDataConsumer(eventName?: string) {
+export function createSseFrameConsumer() {
   const decoder = new TextDecoder();
   let buffer = '';
   return (chunk: Uint8Array) => {
     buffer += decoder.decode(chunk, { stream: true });
     const blocks = buffer.split(/\r?\n\r?\n/);
     buffer = blocks.pop() ?? '';
-    return blocks.flatMap((block) => {
+    return blocks;
+  };
+}
+
+export function createSseDataConsumer(eventName?: string) {
+  const consume = createSseFrameConsumer();
+  return (chunk: Uint8Array) =>
+    consume(chunk).flatMap((block) => {
       const lines = block.split(/\r?\n/);
       if (
         eventName !== undefined &&
@@ -22,5 +29,4 @@ export function createSseDataConsumer(eventName?: string) {
         .join('\n');
       return data ? [data] : [];
     });
-  };
 }
