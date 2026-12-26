@@ -105,6 +105,7 @@ import {
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
+import { createEmployeeArchiveSettingsNavigation } from './employee-settings-port';
 import { UnavailableSavedSession } from './employee-account-navigation-panels';
 import {
   bindEmployeeAutomationNavigation,
@@ -547,6 +548,7 @@ export function bindEmployeeAccountWorkbench(
       } | null = null;
       let catalogRefresh: Promise<void> | undefined;
       let withdrawn = false;
+      let mobileDirectoryVisible = false;
       let expired: (DEntrySelectionInput & { threadId: string }) | null = null;
       let guideCatalog:
         ReturnType<typeof bindEmployeeNewSessionGuide> | undefined;
@@ -607,6 +609,7 @@ export function bindEmployeeAccountWorkbench(
         () => {
           if (
             active.aborted ||
+            mobileDirectoryVisible ||
             native.layout.panelInfo.getSnapshot().activePanelId !== null ||
             document.visibilityState !== 'visible' ||
             !document.hasFocus()
@@ -4315,10 +4318,28 @@ export function bindEmployeeAccountWorkbench(
         }),
       });
       let prefetchVocationalSkillsRef: (() => void) | undefined;
+      const management = port.sidebar.management;
+      const archiveSettings =
+        port.loginSessionId && management
+          ? {
+              navigation: createEmployeeArchiveSettingsNavigation(active),
+              management,
+              getWorkspace: () => port.getDirectory()?.workspace,
+              subscribe: port.subscribeDirectory,
+            }
+          : undefined;
+      if (archiveSettings)
+        native.provide('allriceEmployeeArchiveSettings', archiveSettings);
       bindEmployeeSidebar(
         native,
         {
           ...port.sidebar,
+          signal: active,
+          openSettingsArchive: archiveSettings?.navigation.open,
+          onMobileDirectoryVisibilityChange(visible) {
+            mobileDirectoryVisible = visible;
+            syncSidebarReading();
+          },
           inspectEmployee: features.inspectEmployee,
           getSnapshot: () => sidebarSnapshot,
           subscribe,
@@ -4484,25 +4505,36 @@ export function bindEmployeeAccountWorkbench(
             });
             const stopRead = port.subscribeQueryReadAuthority?.(syncIndustry);
             const stopAccess = queryDocument.subscribeAccess(syncIndustry);
-            let revalidateWorkspace: string | undefined;
             const revalidateIndustry = () => {
               const panel = native.layout.panelInfo.getSnapshot().activePanelId;
-              if (panel !== null && panel !== employeeNewSessionPendingPanel)
-                return;
-              const workspaceId = revalidateWorkspace;
-              revalidateWorkspace = undefined;
               if (
-                workspaceId &&
-                port.getDirectory()?.workspace.workspaceId === workspaceId
+                panel === null ||
+                panel === employeeNewSessionPendingPanel ||
+                panel === vocationalSkillsPanel
               )
-                void binding.industry.refresh().catch(() => {});
+                void binding.industry.refreshPending()?.catch(() => {});
             };
+            const refreshVisibleIndustry = () => {
+              if (document.hidden) return;
+              binding.industry.markStale();
+              revalidateIndustry();
+            };
+            document.addEventListener(
+              'visibilitychange',
+              refreshVisibleIndustry,
+              {
+                signal: active,
+              },
+            );
             const stopPanel =
               native.layout.panelInfo.subscribe(revalidateIndustry);
-            const stopIndustry = subscribeIndustryPackChanges(() => {
-              revalidateWorkspace = port.getDirectory()?.workspace.workspaceId;
-              revalidateIndustry();
-            }, active);
+            const stopIndustry = subscribeIndustryPackChanges(
+              (_source, confirmed) => {
+                binding.industry.invalidate(confirmed);
+                revalidateIndustry();
+              },
+              active,
+            );
             syncIndustry();
             return () => {
               stopDirectory();
@@ -4511,6 +4543,10 @@ export function bindEmployeeAccountWorkbench(
               stopAccess();
               stopPanel();
               stopIndustry();
+              document.removeEventListener(
+                'visibilitychange',
+                refreshVisibleIndustry,
+              );
               if (guideCatalog === binding) guideCatalog = undefined;
               binding.dispose();
             };

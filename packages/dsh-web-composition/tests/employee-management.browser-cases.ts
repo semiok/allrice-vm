@@ -475,7 +475,7 @@ export function registerEmployeeManagementBrowserCases() {
             exact: true,
           });
           const team = details.getByRole('button', {
-            name: '团队任务',
+            name: '团队协作',
             exact: true,
           });
           await brand.waitFor();
@@ -503,7 +503,7 @@ export function registerEmployeeManagementBrowserCases() {
           const frame = await details.elementHandle();
 
           await team.click();
-          const guide = dialog('团队任务');
+          const guide = dialog('团队协作');
           await preset(guide, 'default', width);
           expect(
             await guide.evaluate((node, original) => node === original, frame),

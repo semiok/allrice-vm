@@ -4,6 +4,8 @@ import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-sett
 import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
 import { SidebarSettingsButton } from '../../../apps/web/app/chatflow/sidebar-settings-trigger';
+import { OpenEmployeeArchiveSettings } from '../../../apps/web/app/chatflow/4.0/employee-sidebar-management';
+import { archiveSettingsSection } from './employee-settings-port';
 import {
   pageWorkbenchCommand,
   pageWorkbenchState,
@@ -126,6 +128,7 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
     ['allriceEmployeeWorkbenchSettings', 'sidebarRight', 'layout'],
     (scope) => {
       const port = scope.allriceEmployeeWorkbenchSettings;
+      const archive = scope.get('allriceEmployeeArchiveSettings');
       const lifetime = new AbortController();
       const signal = AbortSignal.any([port.signal, lifetime.signal]);
       const right = scope.sidebarRight;
@@ -168,6 +171,12 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
         openSettings,
       }: SettingsLauncherOwnerProps) {
         const binding = useSyncExternalStore(subscribe, current);
+        useLayoutEffect(() => {
+          if (!archive || outer || binding === null || signal.aborted) return;
+          return archive.navigation.bind((sectionId) => {
+            if (current() === binding) openSettings(sectionId);
+          });
+        }, [binding, openSettings]);
         useLayoutEffect(() => {
           if (!outer || binding === null) return;
           const receive = (event: MessageEvent) => {
@@ -239,6 +248,54 @@ export function applyEmployeeWorkbenchSettings(ctx: Context) {
             loginSessionId={port.loginSessionId}
             signal={operation.signal}
           />
+        );
+      }
+
+      if (archive) {
+        const {
+          navigation,
+          getWorkspace,
+          management,
+          subscribe: subscribeDirectory,
+        } = archive;
+        function ArchiveSection() {
+          const workspace = useSyncExternalStore(
+            subscribeDirectory,
+            getWorkspace,
+          );
+          const live = useSyncExternalStore(
+            (notify) => {
+              signal.addEventListener('abort', notify, { once: true });
+              return () => signal.removeEventListener('abort', notify);
+            },
+            () => !signal.aborted,
+          );
+          const opening = navigation.getRequest();
+          const [initialTab] = useState(() => opening?.tab);
+          useLayoutEffect(() => navigation.consume(opening), [opening]);
+          if (!workspace?.viewerId || !live || management.lifetime?.aborted)
+            return null;
+          return (
+            <OpenEmployeeArchiveSettings
+              key={`${workspace.workspaceId}/${management.scopeId}`}
+              workspace={workspace}
+              management={management}
+              lifetime={signal}
+              initialTab={initialTab}
+            />
+          );
+        }
+
+        scope.slots.inject('settings.section', () =>
+          scope.slots.register(
+            {
+              name: 'settings.section',
+              id: archiveSettingsSection,
+              order: 20,
+              label: '归档',
+            },
+            ArchiveSection,
+          ),
         );
       }
 

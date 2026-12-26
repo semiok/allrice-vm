@@ -19,13 +19,16 @@ import {
 } from '@allrice/ui/workbench';
 import {
   IconArchiveOutlineRegular,
+  IconChevronLeftOutlineRegular,
   IconCloseOutlineRegular,
+  IconFlatListOutlineRegular,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import type {
   EmployeeDetailsProfile,
   EmployeeInstance,
 } from '@allrice/contracts';
 import type { Session, SessionActivity, Workspace } from './chatflow-types';
+import type { EmployeeArchiveTab } from '../../../../packages/dsh-web-composition/src/employee-settings-port';
 import { EmployeeSidebarView } from './employee-sidebar-view';
 import { EmployeeSidebar } from './employee-sidebar';
 import { EmployeeAvatar } from './employee-avatar';
@@ -152,6 +155,320 @@ export function EmployeeArchiveConfirmation({
         </DialogFooter>
       </DialogContent>
     </Dialog>
+  );
+}
+
+function archivedEmployeePresentation(
+  workspace: Workspace,
+  archive: Archive,
+  instance: EmployeeInstance,
+) {
+  const profile = employeeChoiceProfile(
+    {
+      ...workspace,
+      employees: workspace.employees.map((employee) =>
+        employee.id === instance.assignmentId
+          ? { ...employee, instances: [instance] }
+          : employee,
+      ),
+    },
+    instance.id,
+  );
+  const identity = archive.identities?.get(instance.id);
+  const name =
+    identity?.name ??
+    profile?.name ??
+    (instance.kind === 'custom' ? instance.profile.name : undefined) ??
+    workspace.sessions.find(
+      (session) => sessionEmployeeKey(session) === instance.id,
+    )?.employeeName ??
+    'AI 员工';
+  const appearance =
+    profile?.appearance ??
+    (instance.kind === 'custom' ? instance.profile.appearance : undefined);
+  return {
+    name,
+    accentColor: identity?.accentColor ?? appearance?.accentColor,
+  };
+}
+
+const archiveDateFormat = new Intl.DateTimeFormat('zh-CN', {
+  month: 'long',
+  day: 'numeric',
+});
+
+function ArchiveDate({ value }: { value?: string | null }) {
+  if (!value) return null;
+  const date = new Date(value);
+  if (!Number.isFinite(date.getTime())) return null;
+  return <time dateTime={value}>{archiveDateFormat.format(date)}</time>;
+}
+
+export function EmployeeArchiveSettings({
+  workspace,
+  headers,
+  lifetime,
+  initialTab = 'conversations',
+  isCurrentAccount,
+  onAuthenticationRequired,
+  acceptSessionChangeReply,
+  onEmployeeChanged,
+  onSessionUpdated,
+  captureSessionChange,
+}: {
+  workspace: Workspace;
+  headers: Record<string, string>;
+  lifetime?: AbortSignal;
+  initialTab?: EmployeeArchiveTab;
+  isCurrentAccount(): boolean;
+  onAuthenticationRequired?: () => void;
+  acceptSessionChangeReply?: (reply: Response) => Response;
+  onEmployeeChanged(instance: EmployeeInstance): void;
+  onSessionUpdated(session: Session): void | Promise<void>;
+  captureSessionChange?: Parameters<
+    typeof useSessionArchive
+  >[0]['captureSessionChange'];
+}) {
+  const [tab, setTab] = useState<EmployeeArchiveTab>(initialTab);
+  const [employee, setEmployee] = useState<{ id: string; name: string }>();
+  const [restoring, setRestoring] = useState<ReadonlySet<string>>(new Set());
+  const archive = useEmployeeArchive({
+    workspace,
+    headers,
+    lifetime,
+    historyEnabled: tab === 'employees',
+    isCurrentAccount,
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+    onChanged: onEmployeeChanged,
+  });
+  const sessions = useSessionArchive({
+    workspace,
+    headers,
+    lifetime,
+    isCurrentAccount,
+    entry: '4.0',
+    onAuthenticationRequired,
+    acceptSessionChangeReply,
+    captureSessionChange,
+    onUpdated: onSessionUpdated,
+    onActivities: () => {},
+    enabled: tab === 'conversations',
+    initialFilter: 'only',
+    includeArchivedEmployeeHistory: true,
+    employeeInstanceId: employee?.id,
+  });
+  const changeTab = (next: EmployeeArchiveTab) => {
+    setEmployee(undefined);
+    sessions.setFilter('only');
+    setTab(next);
+  };
+  const rows = employee
+    ? sessions.sessions.filter((row) => sessionEmployeeKey(row) === employee.id)
+    : sessions.sessions.filter((row) => row.archivedAt !== null);
+  const writable = workspace.writable === true;
+
+  async function restoreSession(id: string) {
+    if (restoring.has(id)) return;
+    setRestoring((current) => new Set(current).add(id));
+    try {
+      await sessions.restore(id);
+    } finally {
+      setRestoring((current) => {
+        const next = new Set(current);
+        next.delete(id);
+        return next;
+      });
+    }
+  }
+
+  return (
+    <section className={css.settingsArchive} aria-label="归档">
+      <Tabs value={tab} onValueChange={changeTab}>
+        <TabsList className={css.settingsArchiveTabs} aria-label="归档内容">
+          <TabsTrigger value="conversations">已归档会话</TabsTrigger>
+          <TabsTrigger value="employees">已归档员工</TabsTrigger>
+        </TabsList>
+        <TabsContent value="conversations">
+          {employee && (
+            <div className={css.settingsArchiveFilter}>
+              <Button
+                variant="ghost"
+                size="md"
+                startIcon={<IconChevronLeftOutlineRegular size={14} />}
+                onClick={() => changeTab('employees')}
+              >
+                返回员工列表
+              </Button>
+              <span>{employee.name}的对话</span>
+              <Button
+                variant="ghost"
+                size="md"
+                onClick={() => changeTab('conversations')}
+              >
+                显示全部
+              </Button>
+            </div>
+          )}
+          {(sessions.error || sessions.loadError) && (
+            <div className={css.settingsArchiveNotice}>
+              <StatusNotice tone="danger">
+                {sessions.error || sessions.loadError}
+              </StatusNotice>
+              {!sessions.denied && sessions.loadError && (
+                <Button
+                  variant="outline"
+                  size="md"
+                  onClick={sessions.reload}
+                  disabled={sessions.loading}
+                >
+                  重试
+                </Button>
+              )}
+            </div>
+          )}
+          {sessions.loading && !rows.length ? (
+            <div aria-busy="true">
+              <WorkbenchListLoading label="正在读取归档会话" />
+            </div>
+          ) : rows.length ? (
+            <ul className={css.settingsArchiveRows} aria-label="归档会话列表">
+              {rows.map((row) => (
+                <li className={css.settingsArchiveRow} key={row.id}>
+                  <div className={css.settingsArchiveIdentity}>
+                    <span className={css.settingsArchiveIcon}>
+                      <IconFlatListOutlineRegular size={16} />
+                    </span>
+                    <div>
+                      <p>{row.title}</p>
+                      <div className={css.settingsArchiveMeta}>
+                        {row.employeeName}
+                        {row.employeeName && row.archivedAt && ' · '}
+                        <ArchiveDate value={row.archivedAt} />
+                      </div>
+                    </div>
+                  </div>
+                  {row.archivedAt && writable && (
+                    <Button
+                      variant="outline"
+                      size="md"
+                      aria-label={`恢复 ${row.title}`}
+                      loading={restoring.has(row.id)}
+                      onClick={() => void restoreSession(row.id)}
+                    >
+                      {restoring.has(row.id) ? '恢复中…' : '恢复'}
+                    </Button>
+                  )}
+                </li>
+              ))}
+            </ul>
+          ) : (
+            !sessions.error &&
+            !sessions.loadError && (
+              <ArchiveSettingsEmpty
+                label={employee ? '暂无会话' : '暂无已归档会话'}
+              />
+            )
+          )}
+          {sessions.hasMoreRows && (
+            <Button
+              variant="outline"
+              size="md"
+              onClick={sessions.loadMoreRows}
+              disabled={sessions.loading}
+            >
+              加载更多会话
+            </Button>
+          )}
+        </TabsContent>
+        <TabsContent value="employees">
+          {archive.loading ? (
+            <div aria-busy="true">
+              <WorkbenchListLoading label="正在读取归档员工" />
+            </div>
+          ) : archive.error ? (
+            <div className={css.settingsArchiveNotice}>
+              <StatusNotice tone="danger">{archive.error}</StatusNotice>
+              <Button variant="outline" size="md" onClick={archive.reload}>
+                重试
+              </Button>
+            </div>
+          ) : archive.restorableInstances.length ? (
+            <ul className={css.settingsArchiveRows} aria-label="归档员工列表">
+              {archive.restorableInstances.map((instance) => {
+                const { name, accentColor } = archivedEmployeePresentation(
+                  workspace,
+                  archive,
+                  instance,
+                );
+                const busy = Boolean(archive.mutation?.busy);
+                const restoringEmployee =
+                  busy && archive.mutation?.instanceId === instance.id;
+                return (
+                  <li className={css.settingsArchiveRow} key={instance.id}>
+                    <div className={css.settingsArchiveIdentity}>
+                      <EmployeeAvatar
+                        name={name}
+                        accentColor={accentColor}
+                        size={32}
+                      />
+                      <div>
+                        <p>{name}</p>
+                        <div className={css.settingsArchiveMeta}>
+                          <ArchiveDate value={instance.archivedAt} />
+                        </div>
+                      </div>
+                    </div>
+                    <div className={css.settingsArchiveActions}>
+                      <Button
+                        variant="ghost"
+                        size="md"
+                        onClick={() => {
+                          setEmployee({ id: instance.id, name });
+                          sessions.setFilter('show');
+                          setTab('conversations');
+                        }}
+                      >
+                        查看对话
+                      </Button>
+                      {writable && (
+                        <Button
+                          variant="outline"
+                          size="md"
+                          aria-label={`恢复 ${name}`}
+                          disabled={busy}
+                          loading={restoringEmployee}
+                          onClick={() => void archive.restore(instance)}
+                        >
+                          {restoringEmployee ? '恢复中…' : '恢复'}
+                        </Button>
+                      )}
+                    </div>
+                    {!restoringEmployee && (
+                      <MutationFeedback
+                        archive={archive}
+                        instanceId={instance.id}
+                      />
+                    )}
+                  </li>
+                );
+              })}
+            </ul>
+          ) : (
+            <ArchiveSettingsEmpty label="暂无已归档员工" />
+          )}
+        </TabsContent>
+      </Tabs>
+    </section>
+  );
+}
+
+function ArchiveSettingsEmpty({ label }: { label: string }) {
+  return (
+    <div className={css.empty}>
+      <IconArchiveOutlineRegular size={24} />
+      <StatusNotice>{label}</StatusNotice>
+    </div>
   );
 }
 
@@ -322,42 +639,17 @@ export function EmployeeArchiveDialog({
                           // History contains raw overrides. Reuse the normal
                           // assignment/profile projection with this real instance,
                           // including the general/custom override rules.
-                          const profile = employeeChoiceProfile(
-                            {
-                              ...workspace,
-                              employees: workspace.employees.map((employee) =>
-                                employee.id === instance.assignmentId
-                                  ? { ...employee, instances: [instance] }
-                                  : employee,
-                              ),
-                            },
-                            instance.id,
-                          );
-                          const identity = archive.identities?.get(instance.id);
-                          const name =
-                            identity?.name ??
-                            profile?.name ??
-                            (instance.kind === 'custom'
-                              ? instance.profile.name
-                              : undefined) ??
-                            workspace.sessions.find(
-                              (session) =>
-                                sessionEmployeeKey(session) === instance.id,
-                            )?.employeeName ??
-                            'AI 员工';
-                          const appearance =
-                            profile?.appearance ??
-                            (instance.kind === 'custom'
-                              ? instance.profile.appearance
-                              : undefined);
+                          const { name, accentColor } =
+                            archivedEmployeePresentation(
+                              workspace,
+                              archive,
+                              instance,
+                            );
                           return (
                             <article className={css.employee} key={instance.id}>
                               <EmployeeAvatar
                                 name={name}
-                                accentColor={
-                                  identity?.accentColor ??
-                                  appearance?.accentColor
-                                }
+                                accentColor={accentColor}
                                 size={28}
                               />
                               <h3 className={css.identity}>{name}</h3>

@@ -16,6 +16,7 @@ import {
 } from '@allrice/ui/workbench';
 import {
   IconArchiveOutlineRegular,
+  Toast,
   Tooltip,
 } from '@deepseek-ai/dsh-client-ui-primitives';
 import css from '../employee-create.module.css';
@@ -25,9 +26,11 @@ import {
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Session, Workspace } from '../chatflow-types';
+import type { EmployeeArchiveTab } from '../../../../../packages/dsh-web-composition/src/employee-settings-port';
 import {
   EmployeeArchiveConfirmation,
   EmployeeArchiveDialog,
+  EmployeeArchiveSettings,
 } from '../employee-archive';
 import { EmployeeDetailsDialog } from '../employee-details-dialog';
 import { saveEmployeeDetailsOpener } from '../employee-details-modal';
@@ -119,13 +122,17 @@ export interface EmployeeSidebarManagement {
 function useArchiveAccount(management?: EmployeeSidebarManagement) {
   const headers = management?.headers ?? noHeaders;
   const accountId = headers['x-allrice-account-id'];
+  const scopeId = management?.scopeId;
   const accountPort = useRef(management);
   accountPort.current = management;
   const isCurrentAccount = useCallback(
     // The workbench getter reflects carrier renewal even after this dialog
     // unmounts or before the directory publishes its next React snapshot.
-    () => accountPort.current?.headers['x-allrice-account-id'] === accountId,
-    [accountId],
+    () =>
+      accountPort.current?.headers['x-allrice-account-id'] === accountId &&
+      accountPort.current?.scopeId === scopeId &&
+      !accountPort.current?.lifetime?.aborted,
+    [accountId, scopeId],
   );
   return { headers, isCurrentAccount };
 }
@@ -197,6 +204,34 @@ export function OpenEmployeeArchive({
   );
 }
 
+export function OpenEmployeeArchiveSettings({
+  workspace,
+  management,
+  lifetime,
+  initialTab,
+}: {
+  workspace: Workspace;
+  management: EmployeeSidebarManagement;
+  lifetime: AbortSignal;
+  initialTab?: EmployeeArchiveTab;
+}) {
+  const { headers, isCurrentAccount } = useArchiveAccount(management);
+  return (
+    <EmployeeArchiveSettings
+      workspace={workspace}
+      headers={headers}
+      lifetime={lifetime}
+      initialTab={initialTab}
+      isCurrentAccount={isCurrentAccount}
+      onEmployeeChanged={management.onEmployeeChanged}
+      onSessionUpdated={management.onSessionChanged}
+      captureSessionChange={management.captureSessionChange}
+      onAuthenticationRequired={management.onAuthenticationRequired}
+      acceptSessionChangeReply={management.acceptSessionChangeReply}
+    />
+  );
+}
+
 export function useEmployeeSidebarManagement(
   workspace: Workspace | null,
   management?: EmployeeSidebarManagement,
@@ -207,8 +242,10 @@ export function useEmployeeSidebarManagement(
     | WorkbenchQueryScope
     | { scope?: WorkbenchQueryScope; denied?: boolean }
     | undefined,
+  openSettingsArchive?: (tab: EmployeeArchiveTab) => void,
 ) {
   const [showArchive, setShowArchive] = useState(false);
+  const [archivedEmployeeScope, setArchivedEmployeeScope] = useState<string>();
   const [inspection, setInspection] = useState<{
     scope: string;
     instanceId: string;
@@ -294,7 +331,10 @@ export function useEmployeeSidebarManagement(
     onUpdated: management?.onSessionChanged ?? noop,
     captureSessionChange: management?.captureSessionChange,
     onActivities: noop,
-    onShowArchived: () => setShowArchive(true),
+    onShowArchived: () => {
+      if (openSettingsArchive) openSettingsArchive('conversations');
+      else setShowArchive(true);
+    },
   });
   const employeeArchive = useEmployeeArchive({
     workspace: confirmation ? workspace : null,
@@ -442,7 +482,23 @@ export function useEmployeeSidebarManagement(
     overlays: (
       <>
         {archive.overlays}
-        {showArchive && (
+        {openSettingsArchive && archivedEmployeeScope === scope && (
+          <Toast
+            text="员工已归档"
+            tone="success"
+            actions={[
+              {
+                label: '查看归档',
+                onClick: () => {
+                  setArchivedEmployeeScope(undefined);
+                  openSettingsArchive('employees');
+                },
+              },
+            ]}
+            onDone={() => setArchivedEmployeeScope(undefined)}
+          />
+        )}
+        {!openSettingsArchive && showArchive && (
           <OpenEmployeeArchive
             workspace={workspace}
             management={management}
@@ -488,6 +544,8 @@ export function useEmployeeSidebarManagement(
             }}
             onArchived={() => {
               setInspection((old) => (old === details ? undefined : old));
+              if (openSettingsArchive && isCurrentAccount())
+                setArchivedEmployeeScope(scope);
               if (details.shortcut) restoreFocus(details.returnFocus);
             }}
           />

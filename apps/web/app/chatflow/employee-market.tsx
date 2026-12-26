@@ -57,11 +57,25 @@ type MarketReadResult =
   | { catalog: EmployeeMarketCatalog; error?: never }
   | { catalog?: never; error: string };
 
+function readMarketJson<T>(
+  reply: Response,
+  management: EmployeeSidebarManagement,
+  read = false,
+) {
+  const { onAuthenticationRequired, acceptSessionChangeReply } = management;
+  return readJson<T>(reply, {
+    read,
+    onAuthenticationRequired:
+      onAuthenticationRequired ??
+      (acceptSessionChangeReply && (() => acceptSessionChangeReply(reply))),
+  });
+}
+
 export function employeeMarketCatalogRead(
   workspaceId: string,
   management: EmployeeSidebarManagement,
 ): WorkbenchRead<MarketReadResult> {
-  const { headers, scopeId, lifetime, onAuthenticationRequired } = management;
+  const { headers, scopeId, lifetime } = management;
   return {
     resource: 'catalog',
     params: [scopeId],
@@ -69,22 +83,31 @@ export function employeeMarketCatalogRead(
     gcTime: Infinity,
     async read(caller) {
       const signal = lifetime ? AbortSignal.any([caller, lifetime]) : caller;
-      signal.throwIfAborted();
+      const assertCurrent = () => {
+        signal.throwIfAborted();
+        if (scopeId !== management.scopeId)
+          throw new DOMException(
+            'Employee market carrier replaced',
+            'AbortError',
+          );
+      };
+      assertCurrent();
       const query = new URLSearchParams({ workspaceId });
       const reply = await fetch('/api/v1/employee-market?' + query, {
         headers,
         signal,
         cache: 'no-store',
       });
-      signal.throwIfAborted();
+      assertCurrent();
       try {
         const catalog = EmployeeMarketCatalogSchema.parse(
-          await readJson(reply, { read: true, onAuthenticationRequired }),
+          await readMarketJson(reply, management, true),
         );
-        signal.throwIfAborted();
+        assertCurrent();
         return { catalog };
       } catch (error) {
-        if (!signal.aborted && [401, 403, 404].includes(reply.status))
+        assertCurrent();
+        if ([401, 403, 404].includes(reply.status))
           return {
             error:
               error instanceof Error ? error.message : '暂时无法读取员工市场。',
@@ -304,7 +327,7 @@ export function EmployeeMarket({
   onCreateEmployee?(): void;
   onBack(): void;
 }) {
-  const { headers, lifetime, onAuthenticationRequired } = management;
+  const { headers, lifetime } = management;
   const receiptStorage = () =>
     management.marketReceiptStorage ?? sessionStorage;
   const read = employeeMarketCatalogRead(workspaceId, management);
@@ -500,7 +523,7 @@ export function EmployeeMarket({
           // Preserve the original ID if the commit cannot yet be found.
           if (response.status === 404) return null;
           const receipt = EmployeeMarketReceiptSchema.parse(
-            await readJson(response, { read: true, onAuthenticationRequired }),
+            await readMarketJson(response, management, true),
           );
           if (receipt.requestId !== id) throw Error('暂时无法核对招聘结果。');
           return { key, count: receipt.employees.length };
@@ -576,7 +599,7 @@ export function EmployeeMarket({
         forgetReceiptId(key);
       }
       const receipt = EmployeeMarketHireReplySchema.parse(
-        await readJson(reply, { onAuthenticationRequired }),
+        await readMarketJson(reply, management),
       );
       if (receipt.status === 'confirm_skills') {
         if (!outstanding) {

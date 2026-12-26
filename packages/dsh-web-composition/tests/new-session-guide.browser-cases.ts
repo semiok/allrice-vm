@@ -68,7 +68,7 @@ export async function verifyDraftComposerParity(
   const draft = nativeConversation(page).locator(
     '[data-composer-card]:visible',
   );
-  const switchName = '当前会话的团队任务';
+  const switchName = '当前会话的团队协作';
   const states = [
     { text: '' },
     { text: '核对目录\n保留上下文\n记录结果' },

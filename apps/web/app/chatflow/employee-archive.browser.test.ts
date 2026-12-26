@@ -198,7 +198,7 @@ function extraSessions(n: number, count: number) {
 const loginScopeFixture = `
   import { useEffect, useState } from 'react';
   import { createRoot } from 'react-dom/client';
-  import { OpenEmployeeArchive, useEmployeeSidebarManagement } from '../app/chatflow/4.0/employee-sidebar-management';
+  import { OpenEmployeeArchive, OpenEmployeeArchiveSettings, useEmployeeSidebarManagement } from '../app/chatflow/4.0/employee-sidebar-management';
   import { EmployeeArchiveDialog } from '../app/chatflow/employee-archive';
   import { createWorkbenchQueryDocument } from '@allrice/ui/workbench';
   import { installPageWriteFence, sealIdlePageWrites } from '../lib/d-entry/page-write-safety';
@@ -292,6 +292,11 @@ const loginScopeFixture = `
     const currentWorkspace = {...workspace, loginSessionId, sessions};
     if (params.has('confirmation-scope'))
       return <ConfirmationFixture workspace={currentWorkspace} />;
+    if (params.has('embedded'))
+      return <section role="dialog" aria-label="设置" style={{ margin: '0 auto', maxWidth: 640, padding: 16 }}>
+        <OpenEmployeeArchiveSettings workspace={{...currentWorkspace, writable:true}}
+          management={management} lifetime={lifetime.signal} />
+      </section>;
     if (!open) return <button onClick={() => setOpen(true)}>查看归档</button>;
     if (carrier)
       return <OpenEmployeeArchive workspace={currentWorkspace}
@@ -415,6 +420,7 @@ suite('U1 employee archive lifecycle', () => {
       accountGuard?: boolean;
       carrier?: boolean;
       confirmationScope?: boolean;
+      embedded?: boolean;
     } = {},
   ) {
     const page = await browser.newPage({
@@ -890,7 +896,7 @@ suite('U1 employee archive lifecycle', () => {
       );
     });
     await page.goto(
-      `${origin}/${options.loginScope ? 'login-scope' : ''}?${options.shared ? '&shared=1' : ''}${options.dark ? '&theme=dark' : ''}${options.zero ? '&zero=1' : ''}${options.accountGuard ? '&account-guard=1' : ''}${options.carrier ? '&carrier=1' : ''}${options.confirmationScope ? '&confirmation-scope=1' : ''}`,
+      `${origin}/${options.loginScope || options.embedded ? 'login-scope' : ''}?${options.shared ? '&shared=1' : ''}${options.dark ? '&theme=dark' : ''}${options.zero ? '&zero=1' : ''}${options.accountGuard ? '&account-guard=1' : ''}${options.carrier ? '&carrier=1' : ''}${options.confirmationScope ? '&confirmation-scope=1' : ''}${options.embedded ? '&embedded=1' : ''}`,
     );
     const openDetails = async (name = flowName) => {
       const sidebar = page.locator('#chat-sidebar');
@@ -1260,6 +1266,99 @@ suite('U1 employee archive lifecycle', () => {
       await f.close();
     }
   });
+
+  it.each([
+    [1440, false],
+    [1440, true],
+    [390, false],
+    [390, true],
+  ] as const)(
+    'restores inline archive rows and keeps the employee actions on one line (%i, dark=%s)',
+    async (width, dark) => {
+      const { page, state, close } = await fixture({
+        width,
+        dark,
+        embedded: true,
+        archived: true,
+        sessionArchived: true,
+      });
+      try {
+        const dialog = page.getByRole('dialog', { name: '设置', exact: true });
+        const conversations = dialog.getByRole('tab', {
+          name: '已归档会话',
+          exact: true,
+        });
+        const employees = dialog.getByRole('tab', {
+          name: '已归档员工',
+          exact: true,
+        });
+        const row = dialog
+          .getByRole('list', { name: '归档会话列表' })
+          .getByRole('listitem')
+          .first();
+        await row.waitFor();
+        expect(await row.getByRole('button').count()).toBe(1);
+        await employees.click();
+        const employee = dialog
+          .getByRole('listitem')
+          .filter({ hasText: '流程哥' });
+        const view = employee.getByRole('button', {
+          name: '查看对话',
+          exact: true,
+        });
+        const restore = employee.getByRole('button', {
+          name: '恢复 流程哥',
+          exact: true,
+        });
+        await view.waitFor();
+        const geometry = await employee.evaluate((node) => {
+          const box = (element: Element) => element.getBoundingClientRect();
+          const [view, restore] = node.querySelectorAll('button');
+          return {
+            identity: box(node.firstElementChild!).toJSON(),
+            view: box(view!).toJSON(),
+            restore: box(restore!).toJSON(),
+            row: box(node).toJSON(),
+          };
+        });
+        expect(geometry.view.x).toBeGreaterThanOrEqual(geometry.identity.right);
+        expect(geometry.restore.right).toBeLessThanOrEqual(geometry.row.right);
+        expect(geometry.view.y + geometry.view.height / 2).toBeCloseTo(
+          geometry.identity.y + geometry.identity.height / 2,
+          0,
+        );
+        await mkdir(evidence, { recursive: true });
+        await page.screenshot({
+          path: resolve(
+            evidence,
+            `settings-archive-employees-${width}-${dark ? 'dark' : 'light'}.png`,
+          ),
+        });
+        await view.click();
+        await dialog.getByText('流程哥的对话', { exact: true }).waitFor();
+        await row.waitFor();
+        expect(await page.getByRole('dialog').count()).toBe(1);
+        expect(
+          state.sessionReads.some(({ employeeId }) => employeeId === id(17)),
+        ).toBe(true);
+        await dialog
+          .getByRole('button', { name: '返回员工列表', exact: true })
+          .click();
+        await restore.click();
+        await dialog.getByText('暂无已归档员工', { exact: true }).waitFor();
+        expect(
+          state.writes.some(({ body }) => body.operation === 'restore'),
+        ).toBe(true);
+        await conversations.click();
+        await row.getByRole('button', { name: /^恢复 / }).click();
+        await dialog.getByText('暂无已归档会话', { exact: true }).waitFor();
+        expect(state.sessionWrites).toEqual([{ archived: false }]);
+        expect(state.errors).toEqual([]);
+      } finally {
+        await close();
+      }
+    },
+  );
 
   it('restores an eligible employee from the paginated 4.0 workbench archive', async () => {
     const { page, state, close } = await fixture({

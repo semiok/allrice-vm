@@ -68,8 +68,8 @@ export const capabilityLabels: Record<
     description: '更深入的协作攻关方式，尚未开放。',
   },
   teamwork: {
-    title: '团队任务',
-    description: '团队任务协作方式，尚未开放。',
+    title: '团队协作',
+    description: '团队协作方式，尚未开放。',
   },
 };
 export const capabilityStateLabels = {

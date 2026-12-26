@@ -398,7 +398,7 @@ export function bindEmployeeDelegationTeam(
         panelClassName={
           compact ? css.panel + ' ' + css.panelCompact : css.panel
         }
-        ariaLabel="智能体团队"
+        ariaLabel="团队协作"
         shouldFocusOnOpen={() => pinned.current}
         onOpenChange={(nextOpen, details) => {
           if (nextOpen) {
@@ -444,28 +444,22 @@ export function bindEmployeeDelegationTeam(
         onRootMouseLeave={scheduleClose}
         onPanelMouseEnter={stopHover}
         onPanelMouseLeave={scheduleClose}
-        trigger={
-          <Button
-            ref={trigger}
-            className={css.trigger}
-            variant="ghost"
-            size="sm"
-            aria-label="智能体团队"
-            aria-haspopup="dialog"
-            aria-expanded={open}
-            onMouseEnter={scheduleOpen}
-            onClick={() => {
-              stopHover();
-              pinned.current = true;
-              if (open) panel.current?.focus();
-              else reveal();
-            }}
-          >
+        triggerRef={trigger}
+        triggerClassName={css.trigger}
+        onTriggerMouseEnter={scheduleOpen}
+        onTriggerClick={() => {
+          stopHover();
+          pinned.current = true;
+          if (open) panel.current?.focus();
+          else reveal();
+        }}
+        triggerContent={
+          <>
             <IconUsersOutlineRegular size={14} />
             <span ref={label} className={css.triggerLabel}>
-              智能体团队
+              团队协作
             </span>
-          </Button>
+          </>
         }
       >
         <div
@@ -522,7 +516,7 @@ export function bindEmployeeDelegationTeam(
               {view.tasks.length ? (
                 <>
                   <h3>
-                    共享任务 <span>{view.tasks.length}</span>
+                    协作任务 <span>{view.tasks.length}</span>
                   </h3>
                   <div className={css.tasks}>
                     {view.tasks.map((task) => (
@@ -538,7 +532,7 @@ export function bindEmployeeDelegationTeam(
                 </>
               ) : (
                 <p className={css.emptyNotice}>
-                  暂无共享任务，可以通过对话创建
+                  暂无协作任务，可以通过对话创建
                 </p>
               )}
             </section>
@@ -607,7 +601,7 @@ export function bindEmployeeDelegationTeam(
                 aria-hidden="true"
               >
                 <IconUsersOutlineRegular size={14} />
-                <span className={css.triggerLabel}>智能体团队</span>
+                <span className={css.triggerLabel}>团队协作</span>
               </span>
             ) : null}
           </div>

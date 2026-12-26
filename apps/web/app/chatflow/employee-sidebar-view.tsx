@@ -147,7 +147,12 @@ export function EmployeeSidebarView({
   ): NonNullable<typeof archive>['renderActions'] | undefined {
     if (foreignSessionIds.has(id)) return;
     const unread = readings.get(id);
-    if (archived || unread === undefined || !onMarkSession)
+    if (
+      archived ||
+      archive?.isArchiving?.(id) ||
+      unread === undefined ||
+      !onMarkSession
+    )
       return archive?.renderActions;
     const Icon = unread
       ? IconMailReadOutlineRegular
@@ -156,7 +161,7 @@ export function EmployeeSidebarView({
       <>
         {archive?.renderActions(name, props, context)}
         {name === 'sidebar.workspaces.session.menu.item' && context && (
-          <div className={css.menuItems}>
+          <div className={css.menuItems} role="presentation">
             <MenuItemButton
               icon={<Icon size={14} />}
               onSelect={() => {

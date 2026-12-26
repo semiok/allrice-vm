@@ -146,7 +146,7 @@ const brandExample: Example = {
 };
 const teamExample: Example = {
   kind: 'team',
-  title: '团队任务',
+  title: '团队协作',
   description: '可以把一项工作交给有权限的同事，并在对话中查看结果。',
   example: '先看看有哪些同事，再把核对这份资料里关键结论的任务交给合适的同事。',
 };

@@ -654,13 +654,13 @@ suite('production settings owner in the installed rc.2 workbench', () => {
       await page.getByRole('button', { name: '员工详情', exact: true }).click();
       const outer = page.getByRole('dialog', { name: '员工详情', exact: true });
       const openGuide = outer.getByRole('button', {
-        name: '打开团队任务指南',
+        name: '打开团队协作指南',
         exact: true,
       });
       const frame = await outer.elementHandle();
       await page.screenshot({ path: join(artifacts, 'employee-dialog.png') });
       await openGuide.click();
-      const guide = page.getByRole('dialog', { name: '团队任务', exact: true });
+      const guide = page.getByRole('dialog', { name: '团队协作', exact: true });
       const back = guide.getByRole('button', {
         name: '返回员工详情',
         exact: true,
@@ -1005,7 +1005,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
             .toBe(true);
         }
       }
-      const longPrefix = '团队任务中的运营与数据分析岗位'.repeat(4);
+      const longPrefix = '团队协作中的运营与数据分析岗位'.repeat(4);
       const names = [longPrefix + '甲', longPrefix + '乙'];
       await publishDirectory({
         ...directory,
@@ -1225,7 +1225,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
             animations: 'disabled',
           });
           await account.click();
-          await password.click();
+          await password.waitFor();
           await currentPassword.waitFor();
           await logout.waitFor();
           await page.screenshot({
@@ -1270,7 +1270,7 @@ suite('production settings owner in the installed rc.2 workbench', () => {
         pendingPassword.resolve();
       }
       await account.click();
-      await password.click();
+      await password.waitFor();
       expect(await currentPassword.inputValue()).toBe('');
       await page.keyboard.press('Escape');
       await dialog.waitFor({ state: 'hidden' });

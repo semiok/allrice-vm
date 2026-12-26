@@ -31,6 +31,7 @@ function Page() {
   const [market, setMarket] = useState(parameters.get('market') !== 'closed');
   const [creating, setCreating] = useState(false);
   const [sidebar, setSidebar] = useState(innerWidth > 767);
+  const [collapsed, setCollapsed] = useState(false);
   const refresh = useCallback(() => setVersion((value) => value + 1), []);
   useEffect(() => {
     const refreshDirectory = () => setVersion((value) => value + 1);
@@ -104,8 +105,10 @@ function Page() {
   }, [access, workspaceId, owner]);
   const management = useEmployeeSidebarManagement(workspace, owner);
   if (!workspace?.viewerId) return <p>读取工作区</p>;
+  const createEmployee =
+    workspace.writable !== false ? () => setCreating(true) : undefined;
   return (
-    <main className="fixture" data-sidebar={sidebar}>
+    <main className="fixture" data-sidebar={sidebar} data-collapsed={collapsed}>
       {sidebar && (
         <aside aria-label="工作台侧栏">
           <ChatSidebarFrame
@@ -113,19 +116,22 @@ function Page() {
             archive={management?.archive}
             employeeArchiveOpen={management?.showArchive}
             onOpenArchive={management?.openArchive}
-            collapsed={false}
+            collapsed={collapsed}
             overlay={innerWidth < 768}
             mobilePage={innerWidth < 768}
             employeeMarketActive={market}
-            onCollapsedChange={() => setSidebar(false)}
-            onCreateEmployee={() => setCreating(true)}
+            onCollapsedChange={(next) => {
+              if (innerWidth < 768) setSidebar(false);
+              else setCollapsed(next);
+            }}
+            onCreateEmployee={createEmployee}
             onPrefetchEmployeeMarket={prefetch}
             onOpenEmployeeMarket={() => {
               setMarket(true);
               if (innerWidth < 768) setSidebar(false);
             }}
             settings={
-              <SidebarSettingsButton collapsed={false} onOpen={() => {}} />
+              <SidebarSettingsButton collapsed={collapsed} onOpen={() => {}} />
             }
             employeeTree={
               <>
@@ -138,7 +144,7 @@ function Page() {
                 <EmployeeSidebarView
                   workspace={workspace}
                   sessions={workspace.sessions}
-                  collapsed={false}
+                  collapsed={collapsed}
                   activeId={null}
                   onSelectSession={() => {}}
                   onDetails={management?.openDetails}
@@ -160,7 +166,7 @@ function Page() {
           writable={workspace.writable}
           management={owner}
           catalogQuery={access.query}
-          onCreateEmployee={() => setCreating(true)}
+          onCreateEmployee={createEmployee}
           onBack={() => setMarket(false)}
         />
       ) : (

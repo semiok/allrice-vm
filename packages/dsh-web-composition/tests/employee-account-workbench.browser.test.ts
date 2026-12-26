@@ -1501,7 +1501,7 @@ suite('A6 account workbench with the stock DSH AppFrame', () => {
             exact: true,
           });
           const receiptToggle = page.getByRole('button', {
-            name: /^数据分析 · 团队任务/,
+            name: /^数据分析 · 团队协作/,
           });
           const openDelegation = page.getByRole('button', {
             name: '打开数据分析的会话',
@@ -2563,7 +2563,7 @@ suite('Authored Skill cards in the stock DSH AppFrame', () => {
           .getByRole('button', { name: '打开运营助理的会话', exact: true })
           .waitFor();
         await page
-          .getByRole('button', { name: /^运营助理 · 团队任务/ })
+          .getByRole('button', { name: /^运营助理 · 团队协作/ })
           .click();
         await page.getByText('同事已完成独立复核。', { exact: true }).waitFor();
         const upgradeTurn = completedTurns.nth(turnsBeforeDelegating - 1);
@@ -5949,16 +5949,65 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 setItem.call(this, name, value);
               };
             });
+            let catalogReads = 0;
+            let catalogReplies = 0;
+            const marketPath = '/api/v1/employee-market';
+            page.on('response', (response) => {
+              if (
+                response.request().method() === 'GET' &&
+                new URL(response.url()).pathname === marketPath &&
+                response.ok()
+              )
+                catalogReplies++;
+            });
             let hiringRequests = 0;
             page.on('request', (request) => {
               if (
                 request.method() === 'POST' &&
-                new URL(request.url()).pathname === '/api/v1/employee-market'
+                new URL(request.url()).pathname === marketPath
               )
                 hiringRequests++;
+              if (
+                request.method() === 'GET' &&
+                new URL(request.url()).pathname === marketPath
+              )
+                catalogReads++;
             });
             await page.goto(origin, { waitUntil: 'domcontentloaded' });
             await waitForFocusedRoot(directory.roots[0]!);
+            await expect.poll(() => catalogReplies).toBeGreaterThan(0);
+            const prefetched = catalogReads;
+            await page.evaluate(async () => {
+              window.dispatchEvent(new Event('focus'));
+              await new Promise<void>((resolve) =>
+                requestAnimationFrame(() =>
+                  requestAnimationFrame(() => resolve()),
+                ),
+              );
+            });
+            expect(catalogReads).toBe(prefetched);
+            const desktopViewport = page.viewportSize()!;
+            await page.setViewportSize({ width: 390, height: 844 });
+            const shortcut = page
+              .locator('#chat-sidebar[data-mobile-page]')
+              .getByRole('button', { name: '新员工', exact: true });
+            const mobileDirectory = page.locator(
+              '#chat-sidebar[data-mobile-page]',
+            );
+            if (!(await mobileDirectory.isVisible()))
+              await page
+                .getByRole('button', { name: '展开侧边栏', exact: true })
+                .click();
+            await shortcut.click();
+            const employeeCreator = page.getByRole('dialog', {
+              name: '创建 AI 员工',
+              exact: true,
+            });
+            await employeeCreator.waitFor();
+            await employeeCreator.getByRole('button', { name: '关闭' }).click();
+            await employeeCreator.waitFor({ state: 'hidden' });
+            await shortcut.waitFor();
+            await page.setViewportSize(desktopViewport);
             await page
               .getByRole('button', { name: '员工市场', exact: true })
               .click();
@@ -6166,6 +6215,32 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               resumeCatalog.resolve();
               await page.unroute(selectUrl, delayCreation);
             }
+
+            await page
+              .getByRole('button', { name: '员工市场', exact: true })
+              .click();
+            await page
+              .getByRole('region', { name: '员工市场', exact: true })
+              .getByRole('tab', { name: /^团队招聘 \d/ })
+              .waitFor();
+            await page.route('**/api/v1/employee-market?*', (route) =>
+              route.fulfill({ status: 401, json: {} }),
+            );
+            const denied = page.waitForResponse(
+              (response) =>
+                new URL(response.url()).pathname === marketPath &&
+                response.status() === 401,
+            );
+            void denied.catch(() => {});
+            await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+            await denied;
+            await page.waitForFunction(
+              () =>
+                window.__ALLRICE_ACCOUNT_WORKBENCH__?.signal.reason ===
+                'sign-in',
+            );
+            await page.locator('#chat-sidebar').waitFor({ state: 'hidden' });
+            expect(new URL(page.url()).pathname).not.toBe('/login');
             return;
           }
           if (selectedScenario === 'automations-navigation') {
@@ -6349,7 +6424,6 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
 
               for (const [label, name] of [
                 ['创建员工', '创建 AI 员工'],
-                ['查看归档', '已归档'],
                 ['员工详情', '数据分析员工详情'],
                 ['设置', '设置'],
               ] as const) {
@@ -7934,10 +8008,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await clickEmployeeDetails(page, newEmployeeName);
             await page
               .getByRole('dialog', { name: newEmployeeName + '员工详情' })
-              .getByRole('button', { name: '团队任务', exact: true })
+              .getByRole('button', { name: '团队协作', exact: true })
               .click();
             await page
-              .getByRole('dialog', { name: '团队任务', exact: true })
+              .getByRole('dialog', { name: '团队协作', exact: true })
               .waitFor();
             expect(
               Object.fromEntries(new URL(page.url()).searchParams),
@@ -7947,7 +8021,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               employeeInstanceId: newEmployee!.id,
             });
             const team = page.getByRole('dialog', {
-              name: '团队任务',
+              name: '团队协作',
               exact: true,
             });
             const example = await team.locator('blockquote').innerText();
@@ -8026,14 +8100,122 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               settingsAccessReady.promise,
               10_000,
             );
-            await trigger.waitFor();
+            await expect.poll(() => trigger.isEnabled()).toBe(true);
             await expect
               .poll(slots)
               .toEqual({ shells: 1, launchers: 1, teardown: [] });
             await trigger.click();
             await modal.waitFor();
+            const originalSize = page.viewportSize()!;
+            for (const width of [1440, 390]) {
+              await page.setViewportSize({
+                width,
+                height: width === 390 ? 844 : 900,
+              });
+              if (!(await modal.isVisible())) {
+                await page
+                  .getByRole('button', { name: '展开侧边栏', exact: true })
+                  .click();
+                await trigger.click();
+                await modal.waitFor();
+              }
+              await modal
+                .getByRole('button', { name: '账号管理', exact: true })
+                .click();
+              await modal
+                .getByRole('heading', { name: '修改登录密码', exact: true })
+                .waitFor();
+              expect(await modal.locator('input[type=password]').count()).toBe(
+                3,
+              );
+              expect(
+                await modal
+                  .getByRole('button', { name: '修改登录密码', exact: true })
+                  .count(),
+              ).toBe(0);
+              await modal
+                .getByRole('button', { name: '归档', exact: true })
+                .click();
+              await modal
+                .getByRole('tab', { name: '已归档会话', exact: true })
+                .waitFor();
+              expect(await modal.getByRole('dialog').count()).toBe(0);
+              expect(
+                await page
+                  .getByRole('dialog', { name: '已归档', exact: true })
+                  .count(),
+              ).toBe(0);
+              expect(
+                await page
+                  .locator('#chat-sidebar')
+                  .getByRole('button', { name: '查看归档', exact: true })
+                  .count(),
+              ).toBe(0);
+              if (width === 390) {
+                const tabs = await modal
+                  .locator('nav button')
+                  .evaluateAll((buttons) =>
+                    buttons.map((button) => {
+                      const box = button.getBoundingClientRect();
+                      return {
+                        x: box.x,
+                        w: box.width,
+                        label: button.textContent?.trim(),
+                      };
+                    }),
+                  );
+                expect(tabs.map(({ label }) => label)).toEqual([
+                  '通用设置',
+                  '账号管理',
+                  '归档',
+                ]);
+                expect(tabs[0]!.w).toBeGreaterThan(75);
+                expect(
+                  Math.max(...tabs.map(({ w }) => w)) -
+                    Math.min(...tabs.map(({ w }) => w)),
+                ).toBeLessThanOrEqual(0.5);
+                expect(
+                  tabs[1]!.x - tabs[0]!.x - tabs[0]!.w,
+                ).toBeGreaterThanOrEqual(3);
+              }
+            }
+            await page.setViewportSize(originalSize);
             await page.keyboard.press('Escape');
             await modal.waitFor({ state: 'detached' });
+
+            const footerFrames = () =>
+              page.locator('#chat-sidebar').evaluateHandle((sidebar) => {
+                const foot = sidebar.querySelector(
+                  '[data-sidebar-footer]',
+                )?.parentElement;
+                const region = foot?.previousElementSibling;
+                if (!foot || !region)
+                  throw new Error('Settings footer is missing');
+                const frames: number[][] = [];
+                let frame = 0;
+                const pick = (element: Element) => {
+                  const { x, y, width, height } =
+                    element.getBoundingClientRect();
+                  return [x, y, width, height];
+                };
+                const sample = () => {
+                  const button = sidebar.querySelector(
+                    '[data-slot="sidebar.settings"] button[aria-label="设置"]',
+                  );
+                  frames.push(
+                    button
+                      ? [...pick(foot), ...pick(region), ...pick(button)]
+                      : [],
+                  );
+                  frame = requestAnimationFrame(sample);
+                };
+                sample();
+                return () => {
+                  cancelAnimationFrame(frame);
+                  return frames;
+                };
+              });
+            const fallback = page.locator('[data-sidebar-settings-fallback]');
 
             await waitForFocusedRoot(first);
             for (const root of [other, first, other, first]) {
@@ -8043,20 +8225,43 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               );
               await waitForFocusedRoot(root);
             }
-            await page.evaluate(() => window.__a6Observed!.toggleSidebar());
-            await trigger.click();
-            await modal.waitFor();
-            await setSettingsAccess!(false);
-            await modal.waitFor({ state: 'detached' });
-            await trigger.waitFor({ state: 'detached' });
+            for (const collapsed of [false, true]) {
+              if (collapsed)
+                await page.evaluate(() => window.__a6Observed!.toggleSidebar());
+              await trigger.click();
+              await modal.waitFor();
+              const frames = await footerFrames();
+              await setSettingsAccess!(false);
+              await modal.waitFor({ state: 'detached' });
+              await fallback.waitFor();
+              expect(await fallback.getAttribute('inert')).not.toBeNull();
+              await expect
+                .poll(slots)
+                .toMatchObject({ shells: 0, launchers: 0 });
+              await page.evaluate(
+                () =>
+                  new Promise((resolve) =>
+                    requestAnimationFrame(() => requestAnimationFrame(resolve)),
+                  ),
+              );
+              await setSettingsAccess!(true);
+              await fallback.waitFor({ state: 'detached' });
+              await expect.poll(() => trigger.isEnabled()).toBe(true);
+              const samples = await frames.evaluate((stop) => stop());
+              await frames.dispose();
+              expect(samples.length).toBeGreaterThan(2);
+              expect(samples[0]).toHaveLength(12);
+              for (const sample of samples) {
+                expect(sample).toHaveLength(12);
+                for (let index = 0; index < sample.length; index++)
+                  expect(
+                    Math.abs(sample[index]! - samples[0]![index]!),
+                  ).toBeLessThanOrEqual(0.5);
+              }
+            }
             await expect
               .poll(slots)
-              .toEqual({ shells: 0, launchers: 0, teardown: [0] });
-            await setSettingsAccess!(true);
-            await trigger.waitFor();
-            await expect
-              .poll(slots)
-              .toEqual({ shells: 1, launchers: 1, teardown: [0] });
+              .toEqual({ shells: 1, launchers: 1, teardown: [0, 0] });
             await page.evaluate(() => window.__a6Observed!.toggleSidebar());
             await trigger.click();
             await modal.waitFor();
@@ -10374,16 +10579,16 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             };
           }
           const teamGuide = page.getByRole('dialog', {
-            name: '团队任务',
+            name: '团队协作',
             exact: true,
           });
           const composerTeam = page.getByRole('switch', {
-            name: '当前会话的团队任务',
+            name: '当前会话的团队协作',
             exact: true,
           });
           async function openTeamGuide(employee = '产品策划') {
             await openDetails(employee);
-            await detailEntry(employee, '团队任务').click();
+            await detailEntry(employee, '团队协作').click();
             await teamGuide.waitFor();
           }
           async function closeTeamGuide(employee = '产品策划') {
@@ -10610,7 +10815,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             calls.filter(({ method }) => method === 'session/prompt'),
           ).toEqual([]);
           const nativeTeam = page.getByRole('button', {
-            name: /智能体团队|Agent Team/,
+            name: /团队协作|Agent Team/,
           });
           const teamRpcUrl = origin + '/api/v1/d-entry/account/rpc';
           const isRetiredTeamRequest = (request: PlaywrightRequest) =>
@@ -10637,7 +10842,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           });
           const vocational = page.getByRole('region', { name: '职业技能' });
           const teamCard = vocational.getByRole('article', {
-            name: '团队任务',
+            name: '团队协作',
             exact: true,
           });
           async function openTeamCatalog() {
@@ -10941,7 +11146,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             await installSubagent();
             await closeSubagentDialog(subagentDetails);
             await teamCard
-              .getByRole('button', { name: '查看团队任务详情', exact: true })
+              .getByRole('button', { name: '查看团队协作详情', exact: true })
               .click();
             await teamGuide.getByText('委派进度', { exact: true }).waitFor();
             expect(await teamGuide.getByRole('switch').count()).toBe(0);
@@ -11628,7 +11833,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
           await pluginShelf
             .getByRole('tab', { name: '应用插件 3', exact: true })
             .click();
-          for (const plugin of ['团队任务', '品牌自媒体', '子智能体'])
+          for (const plugin of ['团队协作', '品牌自媒体', '子智能体'])
             await pluginShelf
               .getByRole('article', { name: plugin, exact: true })
               .waitFor();
@@ -12306,11 +12511,11 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   record.confirmedUnavailable(),
                 ),
               ).toBe(false);
-              expect(await detailEntry('产品策划', '团队任务').count()).toBe(1);
+              expect(await detailEntry('产品策划', '团队协作').count()).toBe(1);
               await closeDetails('产品策划');
               await noGlobalPlugins();
               const bDetails = await openDetails('数据分析');
-              const bTeam = detailEntry('数据分析', '团队任务');
+              const bTeam = detailEntry('数据分析', '团队协作');
               await bTeam.waitFor();
               // The built-in Team shortcut can render before the modules read.
               await brandShortcut.waitFor();
@@ -12323,7 +12528,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               });
               expect(
                 await entries.getByRole('button').allTextContents(),
-              ).toEqual(['品牌自媒体', '团队任务']);
+              ).toEqual(['品牌自媒体', '团队协作']);
               // Reopen with the real module route held. The directory should
               // render synchronously and join that same request on another open.
               const catalogPath = `/api/v1/employee-instances/${pendingB.employeeInstanceId}/modules`;
@@ -12415,7 +12620,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 });
               expect(await style(brandShortcut)).toEqual(await style(bTeam));
               expect(await brandShortcut.textContent()).toBe('品牌自媒体');
-              expect(await bTeam.textContent()).toBe('团队任务');
+              expect(await bTeam.textContent()).toBe('团队协作');
               for (const [entry, OriginalIcon] of [
                 [brandShortcut, IconListPenOutlineRegular],
                 [bTeam, IconUsersOutlineRegular],
@@ -14853,7 +15058,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               expect(
                 await groups('应用插件')
                   .getByRole('switch', {
-                    name: '数据分析 · 团队任务',
+                    name: '数据分析 · 团队协作',
                     exact: true,
                   })
                   .count(),
@@ -15540,7 +15745,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                   const id = pane.getAttribute('data-conversation-session')!;
                   if (firstComposerPaint[id]) continue;
                   const toggle = pane.querySelector(
-                    '[role="switch"][aria-label="当前会话的团队任务"]',
+                    '[role="switch"][aria-label="当前会话的团队协作"]',
                   );
                   firstComposerPaint[id] = {
                     checked: toggle?.getAttribute('aria-checked') ?? null,
@@ -18861,7 +19066,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             const local = nativeConversation(coldPage);
             const field = local.getByRole('textbox');
             const toggle = local.getByRole('switch', {
-              name: '当前会话的团队任务',
+              name: '当前会话的团队协作',
             });
             await field.waitFor();
             expect(await toggle.count()).toBe(0);
@@ -18912,7 +19117,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               const loading = '正在读取应用插件…';
               const expectQuietDetails = async () => {
                 const team = detail.getByRole('button', {
-                  name: '团队任务',
+                  name: '团队协作',
                   exact: true,
                 });
                 await team.waitFor();

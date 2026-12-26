@@ -20,6 +20,6 @@
 
 ## WORKSPACE 产品标签
 
-展开侧栏在字标右侧显示小号大写 `WORKSPACE`：细描边、3px 圆角、随主题切换的中性色，金色继续只用于米粒和 i 点。折叠轨与 favicon 使用纯图标。
+工作台展开侧栏与手机员工目录使用上下排版。`WORKSPACE` 位于小写字标正下方，左对齐，字号 8.5px，使用随主题切换的中性色。金色用于右上米粒和 i 点。折叠轨与 favicon 使用纯图标。
 
-`allrice-workspace.svg` 和 `allrice-workspace-reverse.svg` 是包含标签的可移交矢量组合，字标与标签文字均转为路径，不依赖字体。网页使用同源 React 组件与 CSS，素材根据实际组件排版导出；更新排版时同步导出文件。`workspace-approved-preview.png` 为用户确认的视觉参考。
+`allrice-workspace.svg` 和 `allrice-workspace-reverse.svg` 是包含标签的可移交矢量组合，字标与标签文字均转为路径，不依赖字体。网页使用同源 React 组件与 CSS，素材根据实际组件排版导出；更新排版时同步导出文件。`workspace-approved-preview.png` 记录最初的横排确认稿。

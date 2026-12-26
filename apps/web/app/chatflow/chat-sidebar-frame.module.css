@@ -66,6 +66,21 @@
   }
 }
 
+.workspaceHeader:has(.headerBrand) {
+  gap: 10px;
+}
+
+.headerBrand.headerBrand {
+  justify-content: space-between;
+  gap: 6px;
+  overflow: visible;
+  cursor: default;
+}
+
+.mobileHeader:has(.headerBrand) {
+  gap: 12px;
+}
+
 .mobileHeader {
   flex: none;
   display: flex;
@@ -237,6 +252,24 @@
 }
 
 .settingsSeat {
+  display: grid;
+  align-content: center;
   flex: 1;
   min-inline-size: 0;
+  min-block-size: 50px;
+}
+
+.footerActions[data-rail] .settingsSeat {
+  min-inline-size: 36px;
+  min-block-size: 54px;
+}
+
+.footerActions:not([data-rail]) [data-sidebar-settings-fallback] {
+  inline-size: 100%;
+  margin-inline: 0;
+}
+
+.settingsSeat [data-sidebar-settings-fallback] button {
+  background: transparent;
+  cursor: default;
 }

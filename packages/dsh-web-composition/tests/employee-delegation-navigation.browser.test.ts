@@ -344,7 +344,7 @@ async function assertTeamSidebar(
   const draft = '先核对方案，保留这条未发送的草稿。';
   await leadEditor.fill(draft);
   const main = page.url();
-  const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
+  const trigger = page.getByRole('button', { name: '团队协作', exact: true });
   const subagents = page.locator(
     'header[data-window-drag] [data-session-panel-toggle]',
   );
@@ -352,7 +352,7 @@ async function assertTeamSidebar(
   expect((await trigger.boundingBox())!.x).toBeLessThan(
     (await subagents.boundingBox())!.x,
   );
-  const menu = page.getByRole('dialog', { name: '智能体团队' });
+  const menu = page.getByRole('dialog', { name: '团队协作' });
   const show = async () => {
     await trigger.click();
     await menu
@@ -906,7 +906,7 @@ async function assertDelegationCard(
       ? await createBrowserArtifacts()
       : undefined;
   const receipt = page.locator(`[data-delegation-receipt="${delegationId}"]`);
-  const summary = receipt.getByRole('button', { name: /数据分析 · 团队任务/ });
+  const summary = receipt.getByRole('button', { name: /数据分析 · 团队协作/ });
   const heading = receipt.getByRole('heading', {
     name: resultText,
     exact: true,
@@ -1011,7 +1011,7 @@ async function assertDelegationCard(
       expect(await receipt.locator('img').count()).toBe(0);
       expect(
         await page
-          .getByText('数据分析 · 团队任务', { exact: true })
+          .getByText('数据分析 · 团队协作', { exact: true })
           .filter({ visible: true })
           .count(),
       ).toBeGreaterThan(0);
@@ -1127,8 +1127,8 @@ async function assertTeamStop(
   releaseTurnEnd: () => void,
   switchLeadAndReturn: () => Promise<void>,
 ) {
-  const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
-  const menu = page.getByRole('dialog', { name: '智能体团队' });
+  const trigger = page.getByRole('button', { name: '团队协作', exact: true });
+  const menu = page.getByRole('dialog', { name: '团队协作' });
   const task = menu
     .getByRole('article')
     .filter({ hasText: '独立复核报告表中的数字' });
@@ -1409,9 +1409,9 @@ async function assertTeamRestored(
 
   const row = (threadId: string) =>
     page.locator(`[data-row-key="session:${threadId}"]`);
-  const trigger = page.getByRole('button', { name: '智能体团队', exact: true });
+  const trigger = page.getByRole('button', { name: '团队协作', exact: true });
   const preview = page.locator('[data-team-trigger-preview]');
-  const menu = page.getByRole('dialog', { name: '智能体团队' });
+  const menu = page.getByRole('dialog', { name: '团队协作' });
   const waitForGrant = (nativeId = first.nativeSessionId) =>
     page.waitForFunction(
       (id) => window.__delegationNavigation.teamGrantPending(id),
@@ -1548,7 +1548,7 @@ async function assertTeamRestored(
     await preview.waitFor();
     expect(await trigger.count()).toBe(0);
     expect(await preview.getAttribute('aria-hidden')).toBe('true');
-    const label = preview.getByText('智能体团队', { exact: true });
+    const label = preview.getByText('团队协作', { exact: true });
     await label.waitFor();
     expect(await preview.locator('svg').count()).toBe(1);
     expect(
@@ -1939,7 +1939,7 @@ async function assertTeamRestored(
 
   expect(
     await page
-      .getByRole('switch', { name: '当前会话的团队任务', exact: true })
+      .getByRole('switch', { name: '当前会话的团队协作', exact: true })
       .count(),
   ).toBe(0);
   expect(await reply.isVisible()).toBe(true);
@@ -2827,14 +2827,14 @@ suite(
                   const main = page.url();
                   expect(
                     await page
-                      .getByRole('switch', { name: '当前会话的团队任务' })
+                      .getByRole('switch', { name: '当前会话的团队协作' })
                       .count(),
                   ).toBe(0);
                   await page
-                    .getByRole('button', { name: '智能体团队', exact: true })
+                    .getByRole('button', { name: '团队协作', exact: true })
                     .click();
                   await page
-                    .getByRole('dialog', { name: '智能体团队' })
+                    .getByRole('dialog', { name: '团队协作' })
                     .getByRole('button', { name: /^产品策划/ })
                     .click();
                   await page
@@ -2898,10 +2898,10 @@ suite(
                 if (mode === 'teamPromotion') {
                   release.resolve();
                   await page
-                    .getByRole('button', { name: '智能体团队', exact: true })
+                    .getByRole('button', { name: '团队协作', exact: true })
                     .click();
                   await page
-                    .getByRole('dialog', { name: '智能体团队' })
+                    .getByRole('dialog', { name: '团队协作' })
                     .getByRole('button', { name: /^数据分析/ })
                     .click();
                   await page
@@ -3109,7 +3109,7 @@ suite(
                 });
                 if (viaCard) {
                   await page
-                    .getByRole('button', { name: '智能体团队', exact: true })
+                    .getByRole('button', { name: '团队协作', exact: true })
                     .waitFor();
                   if (revokedCard) {
                     const main = page.url();
@@ -3235,7 +3235,7 @@ suite(
                     expect(reads.sources).toHaveLength(beforeReopen);
                     reads.hold = releaseRoster.promise;
                     await page
-                      .getByRole('button', { name: '智能体团队', exact: true })
+                      .getByRole('button', { name: '团队协作', exact: true })
                       .click();
                     await expect
                       .poll(() => reads.sources.length)
@@ -3287,7 +3287,7 @@ suite(
                       exact: true,
                     });
                     const summary = receipt.getByRole('button', {
-                      name: /^团队任务/,
+                      name: /^团队协作/,
                     });
                     const beforeExpansion = delegationRequests;
                     await summary.click();

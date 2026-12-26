@@ -693,9 +693,9 @@ async function clickTeamCancel(input: {
     content: bundle.outputFiles.find(({ path }) => path.endsWith('.js'))!.text,
   });
   await page.goto(profile.origin);
-  const roster = page.getByRole('dialog', { name: '智能体团队' });
+  const roster = page.getByRole('dialog', { name: '团队协作' });
   const openRoster = () =>
-    page.getByRole('button', { name: '智能体团队', exact: true }).click();
+    page.getByRole('button', { name: '团队协作', exact: true }).click();
   await openRoster().catch(async (cause: unknown) => {
     throw Error(
       JSON.stringify({

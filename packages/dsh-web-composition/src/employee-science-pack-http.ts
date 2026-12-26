@@ -15,7 +15,14 @@ import {
 } from './employee-vocational-skills-http';
 
 export const industryPackChangedEvent = 'allrice:industry-pack-changed';
-const industryPackChangeOrigins = new WeakMap<Event, object>();
+export type ConfirmedIndustryPackChange = {
+  scope: SciencePackWorkspaceScope;
+  receipt: UpdateIndustryPackEmployeesResponse;
+};
+const industryPackChanges = new WeakMap<
+  Event,
+  { source?: object; confirmed?: ConfirmedIndustryPackChange }
+>();
 
 export type SciencePackClientScope = Readonly<{
   organizationId: string;
@@ -600,6 +607,7 @@ export async function updateMeIndustryPackEmployees(
         packId,
       },
       source,
+      { scope, receipt: parsed },
     );
   }
   return parsed;
@@ -613,24 +621,27 @@ export function notifyIndustryPackChanged(
     packId: IndustryPackId;
   },
   source?: object,
+  confirmed?: ConfirmedIndustryPackChange,
 ) {
   if (typeof window === 'undefined') return;
   const event = new CustomEvent(industryPackChangedEvent, { detail });
-  if (source) industryPackChangeOrigins.set(event, source);
+  industryPackChanges.set(event, { source, confirmed });
   try {
     window.dispatchEvent(event);
   } finally {
-    industryPackChangeOrigins.delete(event);
+    industryPackChanges.delete(event);
   }
 }
 
 export function subscribeIndustryPackChanges(
-  listener: (source?: object) => void,
+  listener: (source?: object, confirmed?: ConfirmedIndustryPackChange) => void,
   signal?: AbortSignal,
 ) {
   if (typeof window === 'undefined') return () => undefined;
-  const handler = (event: Event) =>
-    listener(industryPackChangeOrigins.get(event));
+  const handler = (event: Event) => {
+    const change = industryPackChanges.get(event);
+    listener(change?.source, change?.confirmed);
+  };
   window.addEventListener(industryPackChangedEvent, handler, { signal });
   return () => window.removeEventListener(industryPackChangedEvent, handler);
 }

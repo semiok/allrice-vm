@@ -23,6 +23,7 @@ import type { EmployeePluginScope } from './employee-plugin-carrier-authority';
 import {
   readIndustryPackCatalog,
   readScopedIndustryPacks,
+  type ConfirmedIndustryPackChange,
   type SciencePackWorkspaceScope,
 } from './employee-science-pack-http';
 import {
@@ -318,10 +319,12 @@ export function createGuideIndustryCatalog() {
   let workspace: GuideIndustryWorkspace | undefined;
   let unsubscribe: (() => void) | undefined;
   let readRevision = 0;
+  let refreshNeeded = false;
+  let refreshing: Promise<WorkspacePacks | undefined> | undefined;
   const listeners = new Set<() => void>();
   const notify = () => listeners.forEach((listener) => listener());
 
-  function ensure() {
+  function fetchCatalog() {
     if (!workspace || workspace.query.signal.aborted) return;
     const { query, scope, versions } = workspace;
     return query.fetch<WorkspacePacks>({
@@ -346,15 +349,74 @@ export function createGuideIndustryCatalog() {
     });
   }
 
-  async function refresh(clear = false) {
+  function ensure() {
     const query = workspace?.query;
     if (!query || query.signal.aborted) return;
-    const revision = ++readRevision;
-    if (clear) query.clearData(resource);
-    await query.cancel(resource);
-    if (revision !== readRevision || query.signal.aborted) return;
-    await query.revalidateResource(resource, { refetchType: 'none' });
-    if (revision === readRevision && !query.signal.aborted) await ensure();
+    if (!refreshNeeded) return fetchCatalog();
+    if (refreshing) return refreshing;
+    const revision = readRevision;
+    const read = (async () => {
+      await query.revalidateResource(resource, { refetchType: 'none' });
+      if (revision !== readRevision || query.signal.aborted) return;
+      const data = await fetchCatalog();
+      if (revision === readRevision && data) refreshNeeded = false;
+      return data;
+    })().finally(() => {
+      if (refreshing === read) refreshing = undefined;
+    });
+    refreshing = read;
+    return read;
+  }
+
+  function invalidate(change?: ConfirmedIndustryPackChange) {
+    if (!workspace || workspace.query.signal.aborted) return;
+    const { query, scope } = workspace;
+    if (
+      change &&
+      (change.scope.loginSessionId !== scope.loginSessionId ||
+        change.scope.workspaceId !== scope.workspaceId ||
+        change.scope.organizationId !== scope.organizationId ||
+        change.scope.personId !== scope.personId)
+    )
+      return;
+    readRevision++;
+    refreshNeeded = true;
+    refreshing = undefined;
+    void query.cancel(resource).catch(() => {});
+    const current = query.getData<WorkspacePacks>(resource);
+    if (!change || !current) {
+      query.clearData(resource);
+      return;
+    }
+    const { receipt } = change;
+    // The confirmed write carries the complete matrix for this pack. Keep
+    // unrelated packs visible while the workspace directory is revalidated.
+    const packs = current.packs.flatMap((pack) => {
+      if (pack.packId !== receipt.packId) return [pack];
+      if (pack.revision !== receipt.revision) return [];
+      const previous = new Map(
+        pack.employees.map((employee) => [employee.instanceId, employee]),
+      );
+      return [
+        {
+          ...pack,
+          employees: receipt.employees.map((employee) => {
+            const before = previous.get(employee.instanceId);
+            return before &&
+              (before.bindingRevision ?? 0) > (employee.bindingRevision ?? 0)
+              ? before
+              : employee;
+          }),
+        },
+      ];
+    });
+    void query.setData(resource, { ...current, packs }).catch(() => {});
+  }
+
+  function refresh(clear = false) {
+    if (clear) invalidate();
+    else refreshNeeded = true;
+    return ensure();
   }
 
   return {
@@ -366,15 +428,23 @@ export function createGuideIndustryCatalog() {
         return;
       const sameWorkspace = next?.query === workspace?.query;
       readRevision++;
+      refreshing = undefined;
+      refreshNeeded = sameWorkspace;
       unsubscribe?.();
       workspace = next;
       unsubscribe = next?.query.subscribe(notify);
       notify();
-      if (sameWorkspace) void refresh().catch(() => {});
-      else void ensure()?.catch(() => {});
+      void ensure()?.catch(() => {});
     },
     ensure,
     refresh,
+    invalidate,
+    markStale() {
+      refreshNeeded = true;
+    },
+    refreshPending() {
+      if (refreshNeeded) return ensure();
+    },
     subscribe(listener: () => void) {
       listeners.add(listener);
       return () => listeners.delete(listener);
@@ -383,7 +453,11 @@ export function createGuideIndustryCatalog() {
       target: Pick<VocationalSkillScope, 'workspaceId' | 'employeeInstanceId'>,
       version: string,
     ) {
-      if (workspace?.scope.workspaceId !== target.workspaceId) return;
+      if (
+        workspace?.scope.workspaceId !== target.workspaceId ||
+        workspace.versions.get(target.employeeInstanceId) !== version
+      )
+        return;
       const data = workspace.query.getData<WorkspacePacks>(resource);
       if (data?.versions.get(target.employeeInstanceId) === version)
         return data.packs;
@@ -478,6 +552,7 @@ export function createGuideCatalogCache(
   const projected = new WeakMap<
     AbortSignal,
     {
+      readonly key: string;
       readonly packs: readonly MeIndustryPackView[];
       readonly plugins: GuideCatalog;
       readonly catalog: GuideCatalog;
@@ -500,16 +575,20 @@ export function createGuideCatalogCache(
       const packs = target && industry?.get(target, target.employeeVersionId);
       if (!target || !packs) return plugins;
       const previous = projected.get(authority);
-      if (previous?.packs === packs && previous.plugins === plugins)
+      if (
+        previous?.key === key &&
+        previous.packs === packs &&
+        previous.plugins === plugins
+      )
         return previous.catalog;
       const catalog: GuideCatalog = {
         ...plugins,
         industry: employeeGuideIndustry(target, packs, authority, () => {
-          void industry?.refresh(true).catch(() => {});
+          void industry?.refresh(true)?.catch(() => {});
         }),
         industryStatus: 'ready',
       };
-      projected.set(authority, { packs, plugins, catalog });
+      projected.set(authority, { key, packs, plugins, catalog });
       return catalog;
     },
     subscribe(listener: () => void) {

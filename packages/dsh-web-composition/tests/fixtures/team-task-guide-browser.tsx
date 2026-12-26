@@ -30,12 +30,12 @@ function Fixture() {
           focusEditor={false}
         >
           <Button ref={opener} onClick={() => setGuide(true)}>
-            打开团队任务指南
+            打开团队协作指南
           </Button>
           <Button onClick={close}>返回工作台</Button>
           {guide && (
             <EmployeeDetailsSubview
-              title="团队任务"
+              title="团队协作"
               onBack={back}
               opener={opener.current}
             >

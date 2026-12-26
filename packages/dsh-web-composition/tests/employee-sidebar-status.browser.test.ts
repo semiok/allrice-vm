@@ -369,6 +369,19 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
             .waitFor({ state: 'hidden' });
         else await bRow.locator(`[data-session-outcome="${state}"]`).waitFor();
         if (state === 'failed') await expectDotSlot('thread-b', 'error');
+        if (state === 'cancelled') {
+          await bRow.hover();
+          await bRow.getByRole('button', { name: /分析工作/ }).click();
+          await page
+            .getByRole('menuitem', { name: '标为已读', exact: true })
+            .click();
+          await bRow.hover();
+          await bRow.getByRole('button', { name: /分析工作/ }).click();
+          await page
+            .getByRole('menuitem', { name: '标为未读', exact: true })
+            .click();
+          await expectDotSlot('thread-b', 'done');
+        }
       }
       await page.evaluate(() => window.__setSidebarTaskOutcome('succeeded'));
       await bRow.locator(dot('done')).waitFor();
@@ -406,6 +419,26 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await aClock.waitFor();
       await composer(a.nativeSessionId).hover();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
+      await page.setViewportSize({ width: 390, height: 844 });
+      const openDirectory = page.getByRole('button', {
+        name: '展开侧边栏',
+        exact: true,
+      });
+      if (!(await page.locator('#chat-sidebar[data-mobile-page]').isVisible()))
+        await openDirectory.click();
+      await aRow.hover();
+      await aRow.getByRole('button', { name: /策划工作/ }).click();
+      await page
+        .getByRole('menuitem', { name: '标为未读', exact: true })
+        .click();
+      await aRow.locator(dot('done')).waitFor();
+      await page
+        .getByRole('button', { name: '收起侧边栏', exact: true })
+        .click();
+      await composer(a.nativeSessionId).waitFor();
+      await openDirectory.click();
+      await aRow.locator(dot('done')).waitFor({ state: 'hidden' });
+      await page.setViewportSize({ width: 1440, height: 900 });
       expect(
         await page.evaluate(
           (id) => window.__sidebarStatusFixture.deleteSchedule(id),

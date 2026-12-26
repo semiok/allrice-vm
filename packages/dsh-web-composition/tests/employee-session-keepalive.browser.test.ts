@@ -1697,7 +1697,7 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
           })
           .locator('header[data-window-drag="true"]');
         const teamAction = teamHeader.getByRole('button', {
-          name: '智能体团队',
+          name: '团队协作',
           exact: true,
         });
         const activityToggle = teamHeader.locator(

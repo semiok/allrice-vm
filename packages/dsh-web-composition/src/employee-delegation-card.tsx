@@ -485,7 +485,7 @@ export function bindEmployeeDelegationCard(
       <div className={css.receipt} data-delegation-receipt={id}>
         <DisclosureRow
           icon={<StateDot state={dot} />}
-          title={name ? `${name} · 团队任务` : '团队任务'}
+          title={name ? `${name} · 团队协作` : '团队协作'}
           open={expandable && disclosure.expanded}
           expandable={expandable}
           onToggle={() => {
@@ -585,7 +585,7 @@ export function bindEmployeeDelegationCard(
     const status = (label: string, dot: StateDotState) => (
       <DisclosureRow
         icon={<StateDot state={dot} />}
-        title="团队任务"
+        title="团队协作"
         open={false}
         expandable={false}
         onToggle={disclosure.toggle}

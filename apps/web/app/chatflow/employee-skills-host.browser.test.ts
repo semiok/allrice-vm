@@ -278,7 +278,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           animations: 'disabled',
         });
         const team = page.getByRole('article', {
-          name: '团队任务',
+          name: '团队协作',
           exact: true,
         });
         await team.getByText('已内置', { exact: true }).waitFor();
@@ -390,7 +390,7 @@ suite('U1 scoped employee Skill HTTP host candidate', () => {
           .getByRole('button', { name: '已安装', exact: true })
           .waitFor();
         await page
-          .getByRole('heading', { name: '团队任务', exact: true })
+          .getByRole('heading', { name: '团队协作', exact: true })
           .waitFor();
         expect(
           await page.getByText('品牌自媒体', { exact: true }).count(),

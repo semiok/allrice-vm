@@ -429,10 +429,12 @@ export function createEmployeeSidebarStatus(
           : undefined;
       // The Host's reading record can arrive without a turn outline or a
       // queue receipt. It also covers explicit unread marks on older turns.
+      const manuallyUnread = root && readings.get(root)?.manualUnread === true;
       const completed =
         unread &&
         (completionOutcome === 'succeeded' ||
-          (completionOutcome === 'unknown' && terminalOutcome === undefined));
+          (completionOutcome === 'unknown' && terminalOutcome === undefined) ||
+          (showCompletion && manuallyUnread && completionOutcome !== 'failed'));
       const children =
         projections?.subagentCatalog ??
         nativeRow?.projectionValues?.subagentCatalog;

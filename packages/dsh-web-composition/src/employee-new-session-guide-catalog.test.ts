@@ -329,7 +329,7 @@ it('projects even an unwatched employee from one workspace prefetch and rejects 
       expect(allowed().map(({ id }) => id)).toEqual([release.packId]),
     );
     expect(
-      cache.get('another/v1', new AbortController().signal, {
+      cache.get('another/v1', owner.signal, {
         ...target,
         employeeInstanceId: 'employee-0',
       }).industry,
@@ -337,9 +337,36 @@ it('projects even an unwatched employee from one workspace prefetch and rejects 
     expect(watchPlugins).not.toHaveBeenCalled();
     expect(read).toHaveBeenCalledOnce();
     const current = allowed();
-    const background = industry.refresh().catch(() => {});
+    const background = industry.refresh()?.catch(() => {});
     await vi.waitFor(() => expect(read).toHaveBeenCalledTimes(2));
     expect(allowed()).toBe(current);
+    const pack = response.packs[0]!;
+    industry.invalidate({
+      scope,
+      receipt: {
+        organizationId: scope.organizationId,
+        workspaceId: scope.workspaceId,
+        viewerId: scope.personId,
+        packId: pack.packId,
+        revision: pack.revision,
+        employees: pack.employees.map((employee) => ({
+          ...employee,
+          enabled: false,
+        })),
+      },
+    });
+    expect(allowed()).toEqual([]);
+    read.mockReset();
+    read.mockRejectedValueOnce(new Error('Temporary catalog error'));
+    await expect(industry.refreshPending()).rejects.toThrow(
+      'Temporary catalog error',
+    );
+    expect(allowed()).toEqual([]);
+    read.mockResolvedValueOnce({ ...response, packs: [] });
+    await industry.refreshPending();
+    expect(read).toHaveBeenCalledTimes(2);
+    expect(allowed()).toEqual([]);
+    read.mockReturnValueOnce(refreshed.promise);
     const changed = new Map(versions).set(target.employeeInstanceId, 'v2');
     industry.setWorkspace({
       scope,

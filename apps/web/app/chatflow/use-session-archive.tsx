@@ -157,6 +157,7 @@ export function useSessionArchive({
   const listRequest = useRef<{
     controller: AbortController;
     refresh: object;
+    cursor?: string;
     done: Promise<void>;
   } | null>(null);
   const employeeRequests = useRef(
@@ -404,91 +405,119 @@ export function useSessionArchive({
       ),
     [scope],
   );
-  const load = useCallback(() => {
-    if (
-      !mounted.current ||
-      !canRead ||
-      activeRead.current !== readKey ||
-      !isCurrentDocument()
-    )
-      return;
-    const refresh = listRefresh.current;
-    const previous = listRequest.current;
-    if (previous?.refresh === refresh) return previous.done;
-    previous?.controller.abort();
+  const loadPage = useCallback(
+    (cursor?: string) => {
+      if (
+        !mounted.current ||
+        !canRead ||
+        activeRead.current !== readKey ||
+        !isCurrentDocument()
+      )
+        return;
+      const refresh = listRefresh.current;
+      const previous = listRequest.current;
+      if (
+        previous &&
+        (cursor || (previous.refresh === refresh && !previous.cursor))
+      )
+        return previous.done;
+      previous?.controller.abort();
 
-    const controller = new AbortController();
-    const current = () =>
-      !controller.signal.aborted &&
-      isCurrentDocument() &&
-      activeRead.current === readKey &&
-      listRefresh.current === refresh;
-    setLoading(true);
-    setError('');
-    const done = (async () => {
-      try {
-        const result = await readPage(controller, current, employeeInstanceId);
-        if (!result || !current()) return;
-        publishActivities(result.sessions);
-        if (revoked.current === documentScope) revoked.current = null;
-        setLoadError(null);
-        setPage((old) => {
-          const first = { ...result, key: readKey, firstPage: result.sessions };
-          // A global index proves its own rows only. Group counts cannot
-          // prove the membership of a cached tail. The sidebar requests a
-          // first scoped page only for an expanded group missing its preview.
-          if (old?.key !== readKey || result.employeeGroups) return first;
-          const samePrefix =
-            result.nextCursor &&
-            old.nextCursor === result.nextCursor &&
-            result.sessions.length === old.firstPage.length &&
-            result.sessions.every((row, index) => {
-              const previous = old.firstPage[index];
-              return (
-                row.id === previous?.id &&
-                row.updatedAt === previous.updatedAt &&
-                row.archivedAt === previous.archivedAt &&
-                row.pinnedAt === previous.pinnedAt
-              );
-            });
-          return samePrefix
-            ? {
-                ...first,
-                employees: old.employees,
-                sessions: mergeSessionRows(old.sessions, result.sessions),
-              }
-            : first;
-        });
-      } catch (cause) {
-        if (current())
-          setLoadError((old) =>
-            old?.denied && old.scope === documentScope
-              ? old
-              : {
-                  scope: documentScope,
-                  key: readKey,
-                  message:
-                    cause instanceof Error ? cause.message : '工作记录加载失败',
-                },
+      const controller = new AbortController();
+      const current = () =>
+        !controller.signal.aborted &&
+        isCurrentDocument() &&
+        activeRead.current === readKey &&
+        listRefresh.current === refresh;
+      setLoading(true);
+      setError('');
+      const done = (async () => {
+        try {
+          const result = await readPage(
+            controller,
+            current,
+            employeeInstanceId,
+            cursor,
           );
-      } finally {
-        if (listRequest.current?.controller === controller) {
-          listRequest.current = null;
-          if (current()) setLoading(false);
+          if (!result || !current()) return;
+          publishActivities(result.sessions);
+          if (revoked.current === documentScope) revoked.current = null;
+          setLoadError(null);
+          setPage((old) => {
+            if (cursor) {
+              return old?.key === readKey && old.nextCursor === cursor
+                ? {
+                    ...old,
+                    nextCursor: result.nextCursor,
+                    sessions: mergeSessionRows(old.sessions, result.sessions),
+                  }
+                : old;
+            }
+            const first = {
+              ...result,
+              key: readKey,
+              firstPage: result.sessions,
+            };
+            // A global index proves its own rows only. Group counts cannot
+            // prove the membership of a cached tail. The sidebar requests a
+            // first scoped page only for an expanded group missing its preview.
+            if (old?.key !== readKey || result.employeeGroups) return first;
+            const samePrefix =
+              result.nextCursor &&
+              old.nextCursor === result.nextCursor &&
+              result.sessions.length === old.firstPage.length &&
+              result.sessions.every((row, index) => {
+                const previous = old.firstPage[index];
+                return (
+                  row.id === previous?.id &&
+                  row.updatedAt === previous.updatedAt &&
+                  row.archivedAt === previous.archivedAt &&
+                  row.pinnedAt === previous.pinnedAt
+                );
+              });
+            return samePrefix
+              ? {
+                  ...first,
+                  employees: old.employees,
+                  sessions: mergeSessionRows(old.sessions, result.sessions),
+                }
+              : first;
+          });
+        } catch (cause) {
+          if (current())
+            setLoadError((old) =>
+              old?.denied && old.scope === documentScope
+                ? old
+                : {
+                    scope: documentScope,
+                    key: readKey,
+                    message:
+                      cause instanceof Error
+                        ? cause.message
+                        : '工作记录加载失败',
+                  },
+            );
+        } finally {
+          if (listRequest.current?.controller === controller) {
+            listRequest.current = null;
+            if (current()) setLoading(false);
+          }
         }
-      }
-    })();
-    listRequest.current = { controller, refresh, done };
-    return done;
-  }, [
-    canRead,
-    readKey,
-    isCurrentDocument,
-    readPage,
-    employeeInstanceId,
-    publishActivities,
-    documentScope,
-  ]);
+      })();
+      listRequest.current = { controller, refresh, cursor, done };
+      return done;
+    },
+    [
+      canRead,
+      readKey,
+      isCurrentDocument,
+      readPage,
+      employeeInstanceId,
+      publishActivities,
+      documentScope,
+    ],
+  );
+  const load = useCallback(() => loadPage(), [loadPage]);
 
   useEffect(() => {
     if (!canRead) {
@@ -808,7 +837,7 @@ export function useSessionArchive({
     displayTitle?: string,
   ) => {
     const epoch = accessEpoch.current;
-    void mutate(id, archived, false, employeeId, displayTitle).catch(
+    return mutate(id, archived, false, employeeId, displayTitle).catch(
       (cause) => {
         if (isCurrentDocument() && accessEpoch.current === epoch)
           setError(cause instanceof Error ? cause.message : '归档操作失败');
@@ -942,7 +971,7 @@ export function useSessionArchive({
       filter === 'only' &&
       !session.archivedAt;
     return (
-      <div className={employeeMenu.menuItems}>
+      <div className={employeeMenu.menuItems} role="presentation">
         {!readOnlyHistory && !entry && !session.archivedAt ? (
           <MenuItemButton
             icon={<IconPinOutlineRegular size={14} />}
@@ -1025,6 +1054,11 @@ export function useSessionArchive({
     loadError: currentLoadError?.message ?? '',
     denied,
     reload: load,
+    hasMoreRows: Boolean(currentPage?.nextCursor),
+    loadMoreRows() {
+      const cursor = currentPage?.nextCursor;
+      if (cursor) return loadPage(cursor);
+    },
     employeeGroups: currentPage?.employeeGroups,
     employeePages: currentPage?.employees,
     hasMore,

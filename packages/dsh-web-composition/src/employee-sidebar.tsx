@@ -30,6 +30,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
 import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import type { SidebarNativeSessionId } from './employee-sidebar-status';
+import type { EmployeeArchiveTab } from './employee-settings-port';
 import { registerEmployeeSlotView } from './employee-slot-lifetime';
 import {
   useEmployeeSidebarManagement,
@@ -127,10 +128,13 @@ export interface EmployeeSidebarSnapshot {
 }
 
 export interface EmployeeSidebarPort {
+  signal?: AbortSignal;
+  onMobileDirectoryVisibilityChange?: (visible: boolean) => void;
   getSnapshot: () => EmployeeSidebarSnapshot | null;
   subscribe: (listener: () => void) => () => void;
   createEmployee: (() => void) | PersonalCreation;
   openArchive?: () => void;
+  openSettingsArchive?: (tab: EmployeeArchiveTab) => void;
   inspectEmployee?(target: {
     workspaceId: string;
     employeeInstanceId: string;
@@ -264,6 +268,7 @@ export const EmployeeSidebar = memo(function EmployeeSidebar({
           }
         }
       : undefined,
+    port.openSettingsArchive,
   );
   const inspectedEmployeeId = management?.inspectedEmployeeId;
   const workspaceId = workspace?.workspaceId;
@@ -278,6 +283,14 @@ export const EmployeeSidebar = memo(function EmployeeSidebar({
   const openedFromPanelMenu = useRef(false);
   const mobileHidden = compact && collapsed;
   const mobilePage = compact && !collapsed;
+  const showingDirectory = mobilePage && snapshot !== null;
+  const onMobileDirectoryVisibilityChange =
+    port.onMobileDirectoryVisibilityChange;
+  useLayoutEffect(() => {
+    if (!showingDirectory || !onMobileDirectoryVisibilityChange) return;
+    onMobileDirectoryVisibilityChange(true);
+    return () => onMobileDirectoryVisibilityChange(false);
+  }, [onMobileDirectoryVisibilityChange, showingDirectory]);
   useEffect(() => {
     if (!mobilePage && openedFromPanelMenu.current) {
       openedFromPanelMenu.current = false;
@@ -294,6 +307,7 @@ export const EmployeeSidebar = memo(function EmployeeSidebar({
     <>
       <ChatSidebarFrame
         archive={archive}
+        archiveInSettings={Boolean(port.openSettingsArchive)}
         employeeArchiveOpen={
           management?.showArchive ?? snapshot.employeeArchiveOpen
         }
@@ -306,12 +320,16 @@ export const EmployeeSidebar = memo(function EmployeeSidebar({
           if (mobilePage) cancelAutomationsNavigation?.();
           ctx.layout.toggleSidebar();
         }}
-        onCreateEmployee={() => {
-          cancelAutomationsNavigation?.();
-          if (typeof creation === 'function') return creation();
-          if (collapsed) ctx.layout.toggleSidebar();
-          setCreating(true);
-        }}
+        onCreateEmployee={
+          workspace?.writable !== false
+            ? () => {
+                cancelAutomationsNavigation?.();
+                if (typeof creation === 'function') return creation();
+                if (collapsed) ctx.layout.toggleSidebar();
+                setCreating(true);
+              }
+            : undefined
+        }
         onOpenArchive={
           openArchive
             ? () => {
@@ -428,7 +446,18 @@ export const EmployeeSidebar = memo(function EmployeeSidebar({
             </>
           )
         }
-        settings={renderSlot('sidebar.settings', { wide: !collapsed })}
+        settings={renderSlot(
+          'sidebar.settings',
+          { wide: !collapsed },
+          {
+            fallback: port.signal && (
+              <SettingsSlotFallback
+                collapsed={collapsed}
+                signal={port.signal}
+              />
+            ),
+          },
+        )}
       />
       {compact &&
         activePanelId !== null &&
@@ -623,32 +652,52 @@ export function bindEmployeeSidebar(
   };
   ctx.provide('allriceEmployeeSidebar', { ...port, prefetchEmployeeMarket });
   ctx.effect(() => {
-    let observedWorkspace: ReturnType<typeof currentWorkspace>;
-    let fingerprint: string | undefined;
+    const rosterKey = (workspace: ReturnType<typeof currentWorkspace>) =>
+      workspace &&
+      JSON.stringify([
+        workspace.workspaceId,
+        workspace.writable,
+        workspace.materialsScienceEnabled,
+        employeeChoices(workspace).map(employeeChoiceId).sort(),
+      ]);
+    let observedWorkspace = currentWorkspace();
+    let observedScope = management.scopeId;
+    let fingerprint = rosterKey(observedWorkspace);
     const refresh = () => {
       const workspaceId = currentWorkspace()?.workspaceId;
       if (workspaceId)
         void catalogQuery(workspaceId)
-          ?.revalidateResource('catalog', { refetchType: 'all' })
+          ?.revalidateResource('catalog', { refetchType: 'active' })
           .catch(() => {});
     };
     const offDirectory = port.subscribe(() => {
       const workspace = currentWorkspace();
-      if (workspace === observedWorkspace) return;
+      const scopeId = management.scopeId;
+      const renewed = scopeId !== observedScope;
+      if (workspace === observedWorkspace && !renewed) return;
+      const previousWorkspace = observedWorkspace;
       observedWorkspace = workspace;
-      if (!workspace) {
+      observedScope = scopeId;
+      if (
+        renewed ||
+        previousWorkspace?.workspaceId !== workspace?.workspaceId
+      ) {
         standaloneCatalog?.controller.abort();
         standaloneCatalog = undefined;
       }
-      const next =
+      if (renewed && previousWorkspace)
+        catalogQuery(previousWorkspace.workspaceId)?.evictResource('catalog', {
+          excludeParams: [scopeId],
+        });
+      if (
+        renewed &&
         workspace &&
-        JSON.stringify([
-          management.scopeId,
-          workspace.workspaceId,
-          workspace.writable,
-          workspace.materialsScienceEnabled,
-          employeeChoices(workspace).map(employeeChoiceId).sort(),
-        ]);
+        workspace.workspaceId !== previousWorkspace?.workspaceId
+      )
+        catalogQuery(workspace.workspaceId)?.evictResource('catalog', {
+          excludeParams: [scopeId],
+        });
+      const next = rosterKey(workspace);
       if (fingerprint && next && fingerprint !== next) refresh();
       fingerprint = next;
     });
@@ -703,6 +752,26 @@ export function bindEmployeeSidebar(
       },
     ),
   );
+}
+
+/** Keep the seat painted while native access is being re-established. */
+function SettingsSlotFallback({
+  collapsed,
+  signal,
+}: {
+  collapsed: boolean;
+  signal: AbortSignal;
+}) {
+  const live = useSyncExternalStore(
+    (listener) => {
+      signal.addEventListener('abort', listener, { once: true });
+      return () => signal.removeEventListener('abort', listener);
+    },
+    () => !signal.aborted,
+  );
+  return live ? (
+    <SidebarSettingsTrigger collapsed={collapsed} expanded={false} fallback />
+  ) : null;
 }
 
 /** Native SettingsRoot supplies the row and the authoritative open/state. */
