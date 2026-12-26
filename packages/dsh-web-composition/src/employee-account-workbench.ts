@@ -105,7 +105,7 @@ import {
 import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { trackEmployeePluginSelection } from './employee-plugin-carrier-selection';
 import { bindEmployeeAccountPanels } from './employee-account-panels';
-import { createEmployeeArchiveSettingsNavigation } from './employee-settings-port';
+import { createEmployeeArchiveSettingsNavigation } from './employee-archive-settings-port';
 import { UnavailableSavedSession } from './employee-account-navigation-panels';
 import {
   bindEmployeeAutomationNavigation,

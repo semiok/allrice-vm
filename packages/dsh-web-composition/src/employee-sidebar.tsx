@@ -30,7 +30,7 @@ import type {} from '@deepseek-ai/dsh-client-ui-renderer/client';
 import type { SettingsLauncherOwnerProps } from '@deepseek-ai/dsh-client-ui-settings/client';
 import type { EmployeeWorkbenchQueryHub } from './employee-account-workbench';
 import type { SidebarNativeSessionId } from './employee-sidebar-status';
-import type { EmployeeArchiveTab } from './employee-settings-port';
+import type { EmployeeArchiveTab } from './employee-archive-settings-port';
 import { registerEmployeeSlotView } from './employee-slot-lifetime';
 import {
   useEmployeeSidebarManagement,

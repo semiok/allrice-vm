@@ -26,7 +26,7 @@ import {
   type EmployeeInstance,
 } from '@allrice/contracts';
 import type { Session, Workspace } from '../chatflow-types';
-import type { EmployeeArchiveTab } from '../../../../../packages/dsh-web-composition/src/employee-settings-port';
+import type { EmployeeArchiveTab } from '../../../../../packages/dsh-web-composition/src/employee-archive-settings-port';
 import {
   EmployeeArchiveConfirmation,
   EmployeeArchiveDialog,

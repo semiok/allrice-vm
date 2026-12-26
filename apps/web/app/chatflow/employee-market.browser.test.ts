@@ -148,8 +148,20 @@ suite('employee market with Chromium and the real recruitment API', () => {
       if (pathname === '/') {
         outgoing.setHeader('Content-Type', 'text/html; charset=utf-8');
         outgoing.end(
-          // The standalone fixture uses the same heading token as the DSH theme.
-          '<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css"><style>body{margin:0;font:14px system-ui;--dsw-font-xl-24:600 24px/32px var(--dsw-font-family)}.fixture{display:grid;grid-template-columns:var(--fixture-sidebar-width,280px) minmax(0,1fr);height:100dvh}.fixture[data-collapsed=true]{grid-template-columns:56px minmax(0,1fr)}.fixture[data-sidebar=false]{grid-template-columns:minmax(0,1fr)}aside{display:flex;flex-direction:column;background:var(--ar-surface-subtle);color:var(--ar-text)}aside p{padding-inline:12px}</style><body>' +
+          `<!doctype html><html lang="zh-CN"><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/employee-market-page.css">
+          <style>
+            /* The workbench locks document scrolling under the mobile directory. */
+            html:has(#chat-sidebar[data-mobile-page]) {
+              overflow: hidden;
+              scrollbar-gutter: auto;
+            }
+            body { margin: 0; font: 14px system-ui; --dsw-font-xl-24: 600 24px/32px var(--dsw-font-family); }
+            .fixture { display: grid; grid-template-columns: var(--fixture-sidebar-width, 280px) minmax(0, 1fr); height: 100dvh; }
+            .fixture[data-collapsed=true] { grid-template-columns: 56px minmax(0, 1fr); }
+            .fixture[data-sidebar=false] { grid-template-columns: minmax(0, 1fr); }
+            aside { display: flex; flex-direction: column; background: var(--ar-surface-subtle); color: var(--ar-text); }
+            aside p { padding-inline: 12px; }
+          </style><body>` +
             iconSprite +
             '<div id="root"></div><script type="module" src="/employee-market-page.js"></script></body>',
         );
@@ -1136,6 +1148,14 @@ suite('employee market with Chromium and the real recruitment API', () => {
           expect((await visibleSidebar.boundingBox())!.width).toBe(
             mobile ? 390 : 264,
           );
+          if (mobile)
+            expect(
+              await visibleSidebar.evaluate((directory) => ({
+                viewport: document.documentElement.clientWidth,
+                document: document.documentElement.scrollWidth,
+                directory: directory.scrollWidth,
+              })),
+            ).toEqual({ viewport: 390, document: 390, directory: 390 });
           const logo = await brand.evaluate((element) => {
             const [mark, wordmark, label] = element.children;
             const word = wordmark!.getBoundingClientRect();

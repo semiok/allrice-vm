@@ -5,7 +5,7 @@ import { useLayoutEffect, useState, useSyncExternalStore } from 'react';
 import { AccountPasswordSettings } from '../../../apps/web/app/chatflow/account-password-settings';
 import { SidebarSettingsButton } from '../../../apps/web/app/chatflow/sidebar-settings-trigger';
 import { OpenEmployeeArchiveSettings } from '../../../apps/web/app/chatflow/4.0/employee-sidebar-management';
-import { archiveSettingsSection } from './employee-settings-port';
+import { archiveSettingsSection } from './employee-archive-settings-port';
 import {
   pageWorkbenchCommand,
   pageWorkbenchState,

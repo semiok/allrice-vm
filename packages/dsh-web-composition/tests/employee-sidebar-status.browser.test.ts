@@ -420,25 +420,35 @@ it.skipIf(process.env.ALLRICE_RUN_BROWSER_INTEGRATION !== '1')(
       await composer(a.nativeSessionId).hover();
       await aRow.getByRole('img', { name: '已置顶' }).waitFor();
       await page.setViewportSize({ width: 390, height: 844 });
-      const openDirectory = page.getByRole('button', {
-        name: '展开侧边栏',
-        exact: true,
-      });
-      if (!(await page.locator('#chat-sidebar[data-mobile-page]').isVisible()))
-        await openDirectory.click();
-      await aRow.hover();
-      await aRow.getByRole('button', { name: /策划工作/ }).click();
+      const drawer = page.locator('[data-sidebar-drawer]');
+      const directory = drawer.locator('#chat-sidebar[data-mobile-page]');
+      const hiddenDirectory = drawer.locator(
+        '#chat-sidebar[data-mobile-hidden]',
+      );
+      const openDirectory = drawer
+        .locator('[data-conversation-header-leading]')
+        .getByRole('button', { name: '展开侧边栏', exact: true });
+      // The frame and the sidebar consume the new viewport separately.
+      await directory.or(hiddenDirectory).waitFor({ state: 'attached' });
+      if (await hiddenDirectory.count()) await openDirectory.click();
+      await directory.waitFor();
+      const mobileRow = directory.locator('[data-row-key="session:thread-a"]');
+      await mobileRow.hover();
+      await mobileRow.getByRole('button', { name: /策划工作/ }).click();
       await page
         .getByRole('menuitem', { name: '标为未读', exact: true })
         .click();
-      await aRow.locator(dot('done')).waitFor();
-      await page
+      await mobileRow.locator(dot('done')).waitFor();
+      await directory
         .getByRole('button', { name: '收起侧边栏', exact: true })
         .click();
+      await hiddenDirectory.waitFor({ state: 'attached' });
       await composer(a.nativeSessionId).waitFor();
       await openDirectory.click();
-      await aRow.locator(dot('done')).waitFor({ state: 'hidden' });
+      await mobileRow.waitFor();
+      await mobileRow.locator(dot('done')).waitFor({ state: 'hidden' });
       await page.setViewportSize({ width: 1440, height: 900 });
+      await drawer.waitFor({ state: 'detached' });
       expect(
         await page.evaluate(
           (id) => window.__sidebarStatusFixture.deleteSchedule(id),
