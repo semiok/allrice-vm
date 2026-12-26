@@ -355,29 +355,32 @@ export async function verifyDraftComposerParity(
           await page.setViewportSize({ width: 390, height: 360 });
           try {
             const lastCard = guide.locator('[data-guide-page]').last();
-            const usable = await lastCard.evaluate((card) => {
-              const scroll = card.closest<HTMLElement>(
-                '[data-allrice-guide-scroll]',
-              )!;
-              const area = scroll.getBoundingClientRect();
-              const button = card.getBoundingClientRect();
-              scroll.scrollBy({
-                top: button.y + button.height / 2 - area.y - area.height / 2,
-                behavior: 'instant',
-              });
-              const { x, y, width, height } = card.getBoundingClientRect();
-              return {
-                height: area.height,
-                clickable: card.contains(
-                  document.elementFromPoint(x + width / 2, y + height / 2),
-                ),
-              };
-            });
-            expect(usable).toMatchObject({
-              height: expect.any(Number),
-              clickable: true,
-            });
-            expect(usable.height).toBeGreaterThan(0);
+            // The mobile viewport and the guide's scroll area settle on browser
+            // frames after the resize. Require a usable scroll area and hit target.
+            await expect
+              .poll(
+                () =>
+                  lastCard.evaluate((card) => {
+                    const scroll = card.closest<HTMLElement>(
+                      '[data-allrice-guide-scroll]',
+                    )!;
+                    const area = scroll.getBoundingClientRect();
+                    if (area.height <= 0) return false;
+                    const button = card.getBoundingClientRect();
+                    scroll.scrollBy({
+                      top:
+                        button.y + button.height / 2 - area.y - area.height / 2,
+                      behavior: 'instant',
+                    });
+                    const { x, y, width, height } =
+                      card.getBoundingClientRect();
+                    return card.contains(
+                      document.elementFromPoint(x + width / 2, y + height / 2),
+                    );
+                  }),
+                { timeout: 8_000 },
+              )
+              .toBe(true);
             await lastCard.click();
             await back.waitFor();
             await back.click();

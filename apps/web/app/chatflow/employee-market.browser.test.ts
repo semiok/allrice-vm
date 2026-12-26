@@ -1114,164 +1114,169 @@ suite('employee market with Chromium and the real recruitment API', () => {
     }
   });
 
-  it('fits the new employee shortcut across sidebar widths and opens the existing creator', async () => {
-    for (const width of [1440, 390]) {
-      for (const theme of ['light', 'dark'] as const) {
-        const mobile = width === 390;
-        const page = await browser.newPage({
-          viewport: { width, height: mobile ? 844 : 900 },
-          colorScheme: theme,
+  it.each([
+    [1440, 'light'],
+    [1440, 'dark'],
+    [390, 'light'],
+    [390, 'dark'],
+  ] as const)(
+    'fits the new employee shortcut and opens the existing creator at %ipx %s',
+    { timeout: 20_000 },
+    async (width, theme) => {
+      const mobile = width === 390;
+      const page = await browser.newPage({
+        viewport: { width, height: mobile ? 844 : 900 },
+        colorScheme: theme,
+      });
+      page.setDefaultTimeout(8_000);
+      try {
+        await page.goto(`${origin}/?theme=${theme}&market=closed`);
+        if (mobile)
+          await page.getByRole('button', { name: '切换侧栏' }).click();
+        const sidebar = page.locator('#chat-sidebar');
+        const brand = sidebar.getByRole('img', { name: 'Allrice Workspace' });
+        const shortcut = sidebar.getByRole('button', {
+          name: '新员工',
+          exact: true,
         });
-        try {
-          await page.goto(`${origin}/?theme=${theme}&market=closed`);
-          if (mobile)
-            await page.getByRole('button', { name: '切换侧栏' }).click();
-          const sidebar = page.locator('#chat-sidebar');
-          const brand = sidebar.getByRole('img', { name: 'Allrice Workspace' });
-          const shortcut = sidebar.getByRole('button', {
-            name: '新员工',
-            exact: true,
+        const collapse = sidebar.getByRole('button', {
+          name: '收起侧边栏',
+          exact: true,
+        });
+        await shortcut.waitFor();
+        if (!mobile) expect((await sidebar.boundingBox())!.width).toBe(280);
+        if (!mobile)
+          await page.locator('main.fixture').evaluate((main) => {
+            main.style.setProperty('--fixture-sidebar-width', '264px');
           });
-          const collapse = sidebar.getByRole('button', {
-            name: '收起侧边栏',
-            exact: true,
-          });
-          await shortcut.waitFor();
-          if (!mobile) expect((await sidebar.boundingBox())!.width).toBe(280);
-          if (!mobile)
-            await page.locator('main.fixture').evaluate((main) => {
-              main.style.setProperty('--fixture-sidebar-width', '264px');
-            });
-          const visibleSidebar = mobile
-            ? sidebar.locator(':scope > div').last()
-            : sidebar;
-          expect((await visibleSidebar.boundingBox())!.width).toBe(
-            mobile ? 390 : 264,
-          );
-          if (mobile)
-            expect(
-              await visibleSidebar.evaluate((directory) => ({
-                viewport: document.documentElement.clientWidth,
-                document: document.documentElement.scrollWidth,
-                directory: directory.scrollWidth,
-              })),
-            ).toEqual({ viewport: 390, document: 390, directory: 390 });
-          const logo = await brand.evaluate((element) => {
-            const [mark, wordmark, label] = element.children;
-            const word = wordmark!.getBoundingClientRect();
-            const subtitle = label!.getBoundingClientRect();
-            return {
-              starWidth: mark!.getBoundingClientRect().width,
-              starHeight: mark!.getBoundingClientRect().height,
-              wordBottom: word.bottom,
-              labelTop: subtitle.top,
-              labelIndent: subtitle.left - word.left,
-              subtitle: label!.textContent,
-              font: getComputedStyle(label!.querySelector('text')!).fontSize,
-              border: getComputedStyle(label!).borderLeftWidth,
-            };
-          });
-          expect(logo).toMatchObject({
-            starWidth: 28,
-            starHeight: 28,
-            labelIndent: 0,
-            subtitle: 'WORKSPACE',
-            font: '8.5px',
-            border: '0px',
-          });
-          expect(logo.labelTop).toBeGreaterThan(logo.wordBottom);
-          const [logoBox, actionBox, collapseBox] = await Promise.all([
-            brand.boundingBox(),
-            shortcut.boundingBox(),
-            collapse.boundingBox(),
-          ]);
-          expect(actionBox).toMatchObject({
-            width: mobile ? 86 : 76,
-            height: mobile ? 32 : 28,
-          });
-          expect(actionBox!.x).toBeGreaterThan(logoBox!.x + logoBox!.width);
+        const visibleSidebar = mobile
+          ? sidebar.locator(':scope > div').last()
+          : sidebar;
+        expect((await visibleSidebar.boundingBox())!.width).toBe(
+          mobile ? 390 : 264,
+        );
+        if (mobile)
           expect(
-            collapseBox!.x - actionBox!.x - actionBox!.width,
-          ).toBeGreaterThanOrEqual(9.5);
-          expect(
-            Math.abs(
-              actionBox!.y +
-                actionBox!.height / 2 -
-                logoBox!.y -
-                logoBox!.height / 2,
+            await visibleSidebar.evaluate((directory) => ({
+              viewport: document.documentElement.clientWidth,
+              document: document.documentElement.scrollWidth,
+              directory: directory.scrollWidth,
+            })),
+          ).toEqual({ viewport: 390, document: 390, directory: 390 });
+        const logo = await brand.evaluate((element) => {
+          const [mark, wordmark, label] = element.children;
+          const word = wordmark!.getBoundingClientRect();
+          const subtitle = label!.getBoundingClientRect();
+          return {
+            starWidth: mark!.getBoundingClientRect().width,
+            starHeight: mark!.getBoundingClientRect().height,
+            wordBottom: word.bottom,
+            labelTop: subtitle.top,
+            labelIndent: subtitle.left - word.left,
+            subtitle: label!.textContent,
+            font: getComputedStyle(label!.querySelector('text')!).fontSize,
+            border: getComputedStyle(label!).borderLeftWidth,
+          };
+        });
+        expect(logo).toMatchObject({
+          starWidth: 28,
+          starHeight: 28,
+          labelIndent: 0,
+          subtitle: 'WORKSPACE',
+          font: '8.5px',
+          border: '0px',
+        });
+        expect(logo.labelTop).toBeGreaterThan(logo.wordBottom);
+        const [logoBox, actionBox, collapseBox] = await Promise.all([
+          brand.boundingBox(),
+          shortcut.boundingBox(),
+          collapse.boundingBox(),
+        ]);
+        expect(actionBox).toMatchObject({
+          width: mobile ? 86 : 76,
+          height: mobile ? 32 : 28,
+        });
+        expect(actionBox!.x).toBeGreaterThan(logoBox!.x + logoBox!.width);
+        expect(
+          collapseBox!.x - actionBox!.x - actionBox!.width,
+        ).toBeGreaterThanOrEqual(9.5);
+        expect(
+          Math.abs(
+            actionBox!.y +
+              actionBox!.height / 2 -
+              logoBox!.y -
+              logoBox!.height / 2,
+          ),
+        ).toBeLessThanOrEqual(0.5);
+        const style = await shortcut.evaluate((button) => {
+          const paint = getComputedStyle(button, '::before');
+          return {
+            font: getComputedStyle(button).fontSize,
+            gap: getComputedStyle(button).columnGap,
+            radius: paint.borderRadius,
+            border: paint.borderColor,
+            fill: paint.backgroundColor,
+          };
+        });
+        expect(style).toMatchObject({
+          font: mobile ? '13px' : '12px',
+          gap: '3px',
+          radius: '999px',
+          border: 'rgba(0, 0, 0, 0)',
+        });
+        expect(style.fill).not.toBe('rgba(0, 0, 0, 0)');
+        await visibleSidebar.screenshot({
+          path: resolve(
+            evidence,
+            `new-employee-${mobile ? 390 : 264}-${theme}.png`,
+          ),
+          animations: 'disabled',
+        });
+        await shortcut.hover();
+        await expect
+          .poll(() =>
+            shortcut.evaluate(
+              (button) => getComputedStyle(button, '::before').backgroundColor,
             ),
-          ).toBeLessThanOrEqual(0.5);
-          const style = await shortcut.evaluate((button) => {
-            const paint = getComputedStyle(button, '::before');
-            return {
-              font: getComputedStyle(button).fontSize,
-              gap: getComputedStyle(button).columnGap,
-              radius: paint.borderRadius,
-              border: paint.borderColor,
-              fill: paint.backgroundColor,
-            };
-          });
-          expect(style).toMatchObject({
-            font: mobile ? '13px' : '12px',
-            gap: '3px',
-            radius: '999px',
-            border: 'rgba(0, 0, 0, 0)',
-          });
-          expect(style.fill).not.toBe('rgba(0, 0, 0, 0)');
-          await visibleSidebar.screenshot({
-            path: resolve(
-              evidence,
-              `new-employee-${mobile ? 390 : 264}-${theme}.png`,
-            ),
-            animations: 'disabled',
-          });
-          await shortcut.hover();
-          await expect
-            .poll(() =>
-              shortcut.evaluate(
-                (button) =>
-                  getComputedStyle(button, '::before').backgroundColor,
-              ),
-            )
-            .not.toBe(style.fill);
+          )
+          .not.toBe(style.fill);
 
-          await shortcut.click();
-          const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
-          await dialog.waitFor();
-          await dialog.getByRole('button', { name: '关闭' }).click();
-          await dialog.waitFor({ state: 'hidden' });
-          await expect
-            .poll(() =>
-              shortcut.evaluate((button) => button === document.activeElement),
-            )
-            .toBe(true);
-          await collapse.click();
-          await shortcut.waitFor({ state: 'hidden' });
-          await brand.waitFor({ state: 'hidden' });
-          if (mobile) {
-            await sidebar.waitFor({ state: 'hidden' });
-          } else {
-            await page.mouse.move(300, 300);
-            const expand = sidebar.getByRole('button', {
-              name: '展开侧边栏',
-              exact: true,
-            });
-            const rail = (await sidebar.boundingBox())!;
-            const mark = (await expand.locator('svg').boundingBox())!;
-            expect(rail.width).toBe(56);
-            expect(mark.width).toBe(24);
-            expect(
-              Math.abs(mark.x + mark.width / 2 - rail.x - rail.width / 2),
-            ).toBeLessThanOrEqual(0.5);
-            await expand.click();
-            await shortcut.waitFor();
-          }
-        } finally {
-          await page.close();
+        await shortcut.click();
+        const dialog = page.getByRole('dialog', { name: '创建 AI 员工' });
+        await dialog.waitFor();
+        await dialog.getByRole('button', { name: '关闭' }).click();
+        await dialog.waitFor({ state: 'hidden' });
+        await expect
+          .poll(() =>
+            shortcut.evaluate((button) => button === document.activeElement),
+          )
+          .toBe(true);
+        await collapse.click();
+        await shortcut.waitFor({ state: 'hidden' });
+        await brand.waitFor({ state: 'hidden' });
+        if (mobile) {
+          await sidebar.waitFor({ state: 'hidden' });
+        } else {
+          await page.mouse.move(300, 300);
+          const expand = sidebar.getByRole('button', {
+            name: '展开侧边栏',
+            exact: true,
+          });
+          const rail = (await sidebar.boundingBox())!;
+          const mark = (await expand.locator('svg').boundingBox())!;
+          expect(rail.width).toBe(56);
+          expect(mark.width).toBe(24);
+          expect(
+            Math.abs(mark.x + mark.width / 2 - rail.x - rail.width / 2),
+          ).toBeLessThanOrEqual(0.5);
+          await expand.click();
+          await shortcut.waitFor();
         }
+      } finally {
+        await page.close();
       }
-    }
-  });
+    },
+  );
 
   it('withholds both creation entries in a read-only workbench', async () => {
     const page = await browser.newPage({
