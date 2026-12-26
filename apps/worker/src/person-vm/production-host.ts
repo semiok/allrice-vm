@@ -1,6 +1,15 @@
 import { isDeepStrictEqual } from 'node:util';
 import { deploymentProfile } from '@allrice/contracts/deployment';
 import {
+  createStoppedThreadJournalReader,
+  createThreadTrajectorySource,
+} from '../thread-diagnostics/source.js';
+import type { ThreadTrajectorySourcePort } from '../thread-diagnostics/http.js';
+import {
+  recordThreadDiagnostic,
+  threadDiagnosticScope,
+} from '@allrice/database/thread-diagnostics';
+import {
   createAccountUpgradeMaintenance,
   reclaimStoppedAccountPermits,
   type UpgradeMaintenanceRequest,
@@ -297,6 +306,7 @@ type UpgradeDrainReceipt = Readonly<{
 }>;
 
 export interface ProductionPersonVmHost {
+  readonly threadTrajectory?: ThreadTrajectorySourcePort;
   readonly upgradeDrainTimeoutMs?: number;
   isUpgradeQuiescing?(): boolean;
   upgradeMaintenance?: ReturnType<typeof createAccountUpgradeMaintenance>;
@@ -1630,6 +1640,26 @@ export function createProductionPersonVmHost(input: {
         withTrustedContext: memory && modelSource.withMemoryIndex,
         prepareReferences: modelSource.prepareReferences,
         store: storeModel,
+        observeFailure(binding, failure) {
+          recordThreadDiagnostic({
+            key: binding.native.callId,
+            scope: threadDiagnosticScope(
+              binding.context,
+              binding.allriceThreadRef,
+              binding.vm.vmId,
+            ),
+            source: 'model',
+            status: 'failed',
+            code:
+              failure.code === 'UNKNOWN'
+                ? failure.stage.startsWith('provider-')
+                  ? 'PROVIDER_FAILED'
+                  : 'MODEL_GATEWAY_FAILED'
+                : failure.code,
+            stage: failure.stage,
+            durationMs: failure.durationMs,
+          });
+        },
         confirmTransportStopped:
           modelSource.confirmTransportStopped ??
           modelSource.transport?.stoppedEvidence,
@@ -2277,6 +2307,15 @@ export function createProductionPersonVmHost(input: {
         });
       }
       return Object.freeze({
+        ...(accountControl && {
+          threadTrajectory: createThreadTrajectorySource(
+            accountControl.readThreadTrajectory,
+            createStoppedThreadJournalReader(
+              store,
+              providers.storage.maintenance,
+            ),
+          ),
+        }),
         ...(accountWorkbench && {
           upgradeDrainTimeoutMs: UPGRADE_WAIT_MS,
           upgradeMaintenance(

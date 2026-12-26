@@ -1,3 +1,6 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
+import { createPersonVmStartupTimingScope } from '@allrice/person-vm';
+import { dEntryStartupTiming } from '../d-entry/startup-timing.js';
 import { createHash } from 'node:crypto';
 import { addAbortListener } from 'node:events';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -176,15 +179,34 @@ export function createProductionScheduledWakeSource(
       signal.throwIfAborted();
     },
     async start(claim, assertClaim, signal) {
+      const timing = dEntryStartupTiming('scheduled-wake', (report) => {
+        recordThreadDiagnostic({
+          key: claim.claimId,
+          scope: claim,
+          source: 'startup',
+          status: report.outcome === 'ready' ? 'observed' : 'failed',
+          code:
+            report.outcome === 'ready'
+              ? 'STARTUP_READY'
+              : (report.failureCode ?? 'STARTUP_FAILED'),
+          durationMs: report.elapsedMs,
+          phases: report.phases,
+        });
+      });
+      const scope = createPersonVmStartupTimingScope(timing.observePersonVm);
       try {
-        await vm.startRetainedForSchedule(
-          claim,
-          claim.claimId,
-          claimAuthority(store, claim, assertClaim),
-          signal,
+        await scope.run(() =>
+          vm.startRetainedForSchedule(
+            claim,
+            claim.claimId,
+            claimAuthority(store, claim, assertClaim),
+            signal,
+          ),
         );
+        timing.ready();
         return 'ready';
       } catch (error) {
+        if (!signal.aborted) timing.fail('start', error);
         if (error instanceof PersonVmError) {
           if (error.code === 'AUTHORIZATION_DENIED') return 'denied';
           if (error.code === 'LEASE_LOST') return 'stale';
@@ -195,6 +217,8 @@ export function createProductionScheduledWakeSource(
             return 'not-started';
         }
         return 'unknown';
+      } finally {
+        scope.close();
       }
     },
   };

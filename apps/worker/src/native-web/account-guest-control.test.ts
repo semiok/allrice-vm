@@ -1126,6 +1126,26 @@ it('withholds ask_user_question and exit_plan_mode in the staged production Gues
     await expect(proveResponse.json()).resolves.toMatchObject({
       value: { toolPrompt: 'account-employee-tool-prompt-v24' },
     });
+    const trajectory = await controlRoute!(
+      new Request('http://127.0.0.1/api/allrice-account/control', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-allrice-account-control': secret,
+        },
+        body: JSON.stringify({
+          generation: host.generation,
+          command: 'read-thread-trajectory',
+          args: {
+            nativeSessionId: 'session-fixture',
+            cwd: '/unowned-root',
+            at: 0,
+          },
+        }),
+      }),
+    );
+    expect(trajectory.status).toBe(200);
+    await expect(trajectory.json()).resolves.toEqual({ value: null });
   } finally {
     try {
       await ctx.fiber.dispose();

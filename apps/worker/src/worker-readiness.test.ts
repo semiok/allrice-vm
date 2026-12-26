@@ -83,6 +83,7 @@ async function host(options: { detail?: string; arrivals?: number } = {}) {
     dEntryAccount: { handle: async () => false },
     scienceCitationRecheck: async () => false,
     dEntryHttp: async () => false,
+    threadTrajectoryHttp: async () => false,
     nativeRunDiagnosticsHttp: async () => false,
     stopping: false,
     readDevMaintenance: vi.fn(async () => ({ state: 'open' })),

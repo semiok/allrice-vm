@@ -9,6 +9,7 @@ import { isDeepStrictEqual } from 'node:util';
 import process from 'node:process';
 import { clearTimeout, setTimeout } from 'node:timers';
 import { WebSocket, WebSocketServer } from 'ws';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import {
   parseRemoteStreamClientMessage,
   parseRemoteStreamServerMessage,
@@ -480,6 +481,7 @@ export function createDEntryNativeGateway({
   const wss = new WebSocketServer({ noServer: true });
   const work = createPendingWork(),
     owners = new Map();
+  const interruptedRoots = new Map();
   const cleanupErrors = [];
   let stopping = false,
     closing;
@@ -811,6 +813,7 @@ export function createDEntryNativeGateway({
             : undefined;
           let requestedCloseCode;
           let firstDownlinkFailure;
+          let publishedRoot;
           let downlinkFrame;
           const closeAccountPeer = (code, reason) => {
             if (peer?.readyState !== WebSocket.OPEN) return;
@@ -1224,6 +1227,30 @@ export function createDEntryNativeGateway({
             if (account) {
               offerReadyClaims();
               peer.once('close', (code) => {
+                if (
+                  publishedRoot &&
+                  !stopping &&
+                  (!firstCloseCause ||
+                    firstCloseCause === 'browser-pong-timeout') &&
+                  !requestedCloseCode &&
+                  (code === 1006 || code === 1011)
+                ) {
+                  if (interruptedRoots.size >= 256)
+                    interruptedRoots.delete(
+                      interruptedRoots.keys().next().value,
+                    );
+                  interruptedRoots.set(publishedRoot.key, {
+                    connectionRef,
+                    at: globalThis.performance.now(),
+                  });
+                  recordThreadDiagnostic({
+                    key: connectionRef,
+                    scope: publishedRoot.scope,
+                    source: 'ws',
+                    status: 'observed',
+                    code: 'WS_TRANSPORT_CLOSED',
+                  });
+                }
                 if (code === 1000 && !firstCloseCause && !firstDownlinkFailure)
                   return;
                 console.info('[d-entry] account mux closed', {
@@ -1340,6 +1367,8 @@ export function createDEntryNativeGateway({
                 );
             };
             function denyStream(streamId, releasedAccess = false) {
+              if (publishedRoot?.streamId === streamId)
+                publishedRoot = undefined;
               if (deniedStreams.size >= 256)
                 deniedStreams.delete(deniedStreams.keys().next().value);
               deniedStreams.set(streamId, releasedAccess);
@@ -1390,6 +1419,8 @@ export function createDEntryNativeGateway({
                   // Forwarding a new open transfers the ID to that endpoint.
                   retiredAccessStreams.delete(frame.streamId);
                 } else if (frame.type === 'cancel') {
+                  if (publishedRoot?.streamId === frame.streamId)
+                    publishedRoot = undefined;
                   const stream = sharedStreams.get(frame.streamId);
                   retireAccessStream(frame.streamId, stream);
                   sharedStreams.delete(frame.streamId);
@@ -2067,6 +2098,48 @@ export function createDEntryNativeGateway({
                 if (sent === undefined && discardAccessDelivery()) continue;
                 frameLog.phase = 'browser-send';
                 await sent;
+                if (
+                  sent &&
+                  pinnedStreamId &&
+                  !activity &&
+                  proof.owner &&
+                  singleFrame
+                ) {
+                  const opening = item ?? streamFrames?.[0];
+                  const snapshot = opening?.type === 'item' && opening.value;
+                  const source =
+                    snapshot?.type === 'snapshot' &&
+                    proof.sources.find(
+                      ({ threadId, nativeSessionId }) =>
+                        threadId && nativeSessionId === snapshot.header?.id,
+                    );
+                  if (source && !abort.signal.aborted) {
+                    const scope = {
+                      organizationId: proof.organizationId,
+                      workspaceId: proof.workspaceId,
+                      personId: proof.personId,
+                      vmId: proof.owner.vmId,
+                      threadId: source.threadId,
+                    };
+                    const key = `${proof.loginSessionId}/${proof.owner.accountId}/${scope.vmId}/${scope.threadId}`;
+                    publishedRoot = { key, scope, streamId: pinnedStreamId };
+                    const prior = interruptedRoots.get(key);
+                    if (prior) {
+                      interruptedRoots.delete(key);
+                      const durationMs =
+                        globalThis.performance.now() - prior.at;
+                      if (durationMs <= 120_000)
+                        recordThreadDiagnostic({
+                          key: prior.connectionRef,
+                          scope,
+                          source: 'ws',
+                          status: 'recovered',
+                          code: 'WS_RECONNECTED',
+                          durationMs,
+                        });
+                    }
+                  }
+                }
                 if (
                   accountFrame?.type === 'directory' &&
                   (!publishedDirectory ||

@@ -4,6 +4,7 @@ import {
   EmployeeAccessBusyError,
   EmployeeInstanceError,
   IdentityError,
+  type getDatabase,
 } from '@allrice/database';
 import {
   apiProblem,
@@ -16,12 +17,16 @@ import { getRequestContext } from './session';
 
 export const administrationHeaders = { 'Cache-Control': 'private, no-store' };
 
-export async function requireAdministrationLogin(request: Request) {
+export async function requireAdministrationLogin(
+  request: Request,
+  db?: ReturnType<typeof getDatabase>,
+) {
   const context = await getRequestContext(
     request,
     undefined,
     request.signal,
     true,
+    db,
   );
   if (!context || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');

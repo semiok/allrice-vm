@@ -510,8 +510,8 @@ async function readPlatformPortalAccount(
 export async function authenticatePlatformSession(
   token: string,
   signal?: AbortSignal,
+  sql = getDatabase(),
 ): Promise<RequestContext | null> {
-  const sql = getDatabase();
   const login = await (signal
     ? withDatabaseShortRead(signal, (tx) => readPlatformSession(token, tx), sql)
     : readPlatformSession(token, sql));
@@ -581,9 +581,12 @@ async function resolveSessionContext(
   token: string,
   tenant: SessionTenant = {},
   expectedAccountKind?: 'employee',
-  options?: { auditTenantDenials: true },
+  options?: {
+    auditTenantDenials?: true;
+    sql?: ReturnType<typeof getDatabase>;
+  },
 ): Promise<AuthenticatedLogin | null> {
-  const sql = getDatabase();
+  const sql = options?.sql ?? getDatabase();
   const sessions = await sql<SessionRow[]>`
     select s.id, s.user_id, s.created_at, s.expires_at, s.revoked_at, u.status
     from allrice_sessions s
@@ -730,9 +733,10 @@ export async function readAuthenticatedSession(
   token: string,
   tenant?: SessionTenant,
   expectedAccountKind?: 'employee',
+  sql?: ReturnType<typeof getDatabase>,
 ): Promise<RequestContext | null> {
   return (
-    (await resolveSessionContext(token, tenant, expectedAccountKind))
+    (await resolveSessionContext(token, tenant, expectedAccountKind, { sql }))
       ?.context ?? null
   );
 }

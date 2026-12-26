@@ -31,6 +31,9 @@ import { randomUUID } from 'node:crypto';
 import { mkdir } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { closeOfficePreviewRuntime } from '@allrice/office-runtime/preview';
+import { createThreadTrajectoryHttp } from './thread-diagnostics/http.js';
+import { cleanStoppedThreadJournalScratch } from './thread-diagnostics/source.js';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { createNativeRunDiagnosticsHttpHandler } from './native-run-diagnostics-http.js';
 import { createDEntryHttpHandler, dEntryHttpDefaults } from './d-entry/http.js';
 import { createDEntryAccountWorkbenchHandlers } from './d-entry/account-workbench-http.js';
@@ -623,6 +626,7 @@ export async function recoverProductionPersonVmModelOwner(
       try {
         if (endpoint) await (await endpoint).close();
         if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
+        await recordThreadDiagnostic.close();
         await closeDatabase();
         process.exitCode = 0;
       } catch {
@@ -635,6 +639,13 @@ export async function recoverProductionPersonVmModelOwner(
   }
   return released;
 }
+const threadTrajectoryHttp = createThreadTrajectoryHttp(async () => {
+  const vm = await personVmHost;
+  return vm.state === 'installed' ? vm.host.threadTrajectory : undefined;
+}, httpAborter.signal);
+const threadScratchCleanup = cleanStoppedThreadJournalScratch().catch(() => {
+  console.warn('[thread-diagnostics] abandoned scratch cleanup failed');
+});
 const nativeRunDiagnosticsHttp = createNativeRunDiagnosticsHttpHandler(
   undefined,
   undefined,
@@ -705,6 +716,7 @@ const server = createServer(async (request, response) => {
   if (await dEntryAccount.handle(request, response, stopping)) return;
   if (await scienceCitationRecheck(request, response, stopping)) return;
   if (await dEntryHttp(request, response, stopping)) return;
+  if (await threadTrajectoryHttp(request, response, stopping)) return;
   if (await nativeRunDiagnosticsHttp(request, response, stopping)) return;
   response.setHeader('content-type', 'application/json; charset=utf-8');
   if (/^[a-f0-9]{40}$/.test(process.env.ALLRICE_RELEASE_SHA ?? ''))
@@ -1205,6 +1217,8 @@ function shutdown(signal: string) {
       { name: 'd_entry_page_rpc', run: () => dEntryPageRpc.close() },
       { name: 'd_entry_profile', run: () => dEntryProfile.close() },
       { name: 'd_entry_http', run: () => dEntryHttp.close() },
+      { name: 'thread_trajectory', run: threadTrajectoryHttp.close },
+      { name: 'thread_scratch_cleanup', run: () => threadScratchCleanup },
       {
         name: 'sidebar_browser_socket',
         run: () => sidebarBrowserSocket.close(),
@@ -1372,6 +1386,7 @@ function shutdown(signal: string) {
           await (await endpoint).close();
           if (recoveryEndpoint === endpoint) recoveryEndpoint = undefined;
         }
+        await recordThreadDiagnostic.close();
         await closeDatabase();
       },
     });

@@ -1,3 +1,6 @@
+import { ThreadTrajectory } from '@allrice/contracts/thread-diagnostics';
+import { z } from 'zod';
+import type { ThreadJournalPin } from '@allrice/database/thread-diagnostics';
 import { mcpServicesConfiguration } from '../mcp-services/oauth/callback.js';
 import {
   createAccountMcpGateway,
@@ -94,6 +97,39 @@ export function createProductionStageAAccountControl(input: AccountHostInput) {
     recover,
     recoverPromptAcceptance,
     close,
+    async readThreadTrajectory(
+      pin: ThreadJournalPin,
+      at: number,
+      signal: AbortSignal,
+    ) {
+      const entry = entries.get(pin.personId);
+      const owner = entry?.owner;
+      if (
+        !entry ||
+        !owner ||
+        !entry.guest ||
+        owner.revoked.aborted ||
+        entry.host.organizationId !== pin.organizationId ||
+        entry.host.vmId !== pin.vmId ||
+        entry.host.instanceId !== pin.instanceId ||
+        String(entry.host.leaseEpoch) !== pin.leaseEpoch
+      )
+        return null;
+      const raw = await native.call(
+        entry,
+        'read-thread-trajectory',
+        { nativeSessionId: pin.nativeSessionId, cwd: pin.cwd, at },
+        signal,
+        owner,
+        (active) => native.assertCarrier(entry, owner, active),
+      );
+      if (raw == null) return null;
+      return ThreadTrajectory.pick({ events: true })
+        .extend({
+          journal: z.enum(['available', 'partial']),
+        })
+        .parse(raw);
+    },
     openNativeDocument: createAccountHostDocument(
       input,
       state,

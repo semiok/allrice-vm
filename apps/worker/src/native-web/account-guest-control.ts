@@ -1,3 +1,4 @@
+import { readThreadTrajectoryCommand } from './account-capabilities/thread-diagnostics/journal.js';
 import { scanMcpHistory } from './account-capabilities/mcp/history.js';
 import { registerAccountMcp } from './account-capabilities/mcp/registration.js';
 import {
@@ -939,9 +940,13 @@ export async function apply(ctx: Context, config: Configuration) {
   const sdk = createRequire(
     nativeRequire.resolve('@deepseek-ai/dsh-sdk-minimal/package.json'),
   );
-  const { createUserMessage } = (await import(
-    pathToFileURL(sdk.resolve('@deepseek-ai/dsh-llm')).href
-  )) as Pick<typeof NativeLlm, 'createUserMessage'>;
+  const { createUserMessage, expandAssistantStream, chunkHasVisibleText } =
+    (await import(
+      pathToFileURL(sdk.resolve('@deepseek-ai/dsh-llm')).href
+    )) as Pick<
+      typeof NativeLlm,
+      'createUserMessage' | 'expandAssistantStream' | 'chunkHasVisibleText'
+    >;
   const { createScope } = (await import(
     pathToFileURL(sdk.resolve('@deepseek-ai/dsh-scope')).href
   )) as Pick<typeof NativeScope, 'createScope'>;
@@ -2058,6 +2063,11 @@ export async function apply(ctx: Context, config: Configuration) {
         return { kind: 'unknown' };
       return outcome;
     },
+    'read-thread-trajectory': async (input: unknown, signal: AbortSignal) =>
+      readThreadTrajectoryCommand(ctx.sessionPersistence, input, signal, {
+        expand: expandAssistantStream,
+        visible: chunkHasVisibleText,
+      }),
     'read-inbox': async (
       args: NativeInboxLookup & { id: string },
       signal: AbortSignal,

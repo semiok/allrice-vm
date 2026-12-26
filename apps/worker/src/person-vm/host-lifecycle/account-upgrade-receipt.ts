@@ -472,7 +472,11 @@ export class AccountUpgradeVmStore extends PostgresPersonVmStore {
     // The previous owner may have released normally after an incomplete
     // detach. Maintenance can replay its join under a regular new lease.
     const scope = stop.getStore();
-    if (!scope?.active || scope.binding.personId !== personId)
+    if (
+      options.readOnlyInspection ||
+      !scope?.active ||
+      scope.binding.personId !== personId
+    )
       return super.withLease(personId, options, work);
     return this.withBoundedClaim<T>(
       (joined) =>

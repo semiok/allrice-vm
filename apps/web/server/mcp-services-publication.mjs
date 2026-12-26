@@ -11,6 +11,9 @@ const organizationFeishu =
   /^\/api\/v1\/admin\/organizations\/[^/]+\/feishu-app$/u;
 const operationReceipt =
   /^\/api\/v1\/me\/mcp-services\/[^/]+\/receipts\/[^/]+$/u;
+const threadDiagnostics = '/api/v1/admin/thread-diagnostics';
+const threadTrajectory =
+  /^\/api\/v1\/admin\/thread-diagnostics\/[0-9a-f]{64}$/u;
 
 export function handleMcpServicesHttpPublication(request, response, handle) {
   let path;
@@ -23,7 +26,11 @@ export function handleMcpServicesHttpPublication(request, response, handle) {
   } catch {
     return handle();
   }
+  const diagnostic =
+    request.method === 'GET' &&
+    (path === threadDiagnostics || threadTrajectory.test(path));
   if (!(
+    diagnostic ||
     (request.method === 'GET' &&
       (path === directory ||
         oauthCallback.test(path) ||
@@ -88,7 +95,9 @@ export function handleMcpServicesHttpPublication(request, response, handle) {
       void prepare(send).catch(() =>
         send({
           status: 503,
-          body: '{"code":"MCP_TEMPORARILY_UNAVAILABLE"}',
+          body: diagnostic
+            ? '{"error":"TRAJECTORY_UNAVAILABLE"}'
+            : '{"code":"MCP_TEMPORARILY_UNAVAILABLE"}',
         }),
       );
       return response;

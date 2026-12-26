@@ -1,3 +1,4 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import {
   accountToolAdmissions,
   accountWriteClockSkewMs,
@@ -299,6 +300,25 @@ export function createAccountMcpGateway(options: {
     const admission = createMcpRuntimeAdmission(db(), config);
     let registration: { id: string; scope: McpServiceAppScope } | undefined;
     let mayHaveDispatched = false;
+    let writeOutcome: 'succeeded' | 'rejected' | 'unknown' | undefined;
+    let diagnosticKey: string | undefined;
+    const diagnose = (code: string, unknown = false) => {
+      const origin = request.origin?.binding;
+      if (
+        !origin ||
+        !diagnosticKey ||
+        !['tools/call', 'allrice/recover'].includes(rpc.method)
+      )
+        return;
+      recordThreadDiagnostic({
+        key: diagnosticKey,
+        scope: origin,
+        source: 'mcp',
+        status: unknown ? 'unknown' : 'failed',
+        code,
+        durationMs: performance.now() - request.receivedAt,
+      });
+    };
     try {
       switch (rpc.method) {
         case 'server/discover':
@@ -380,6 +400,7 @@ export function createAccountMcpGateway(options: {
       const tool = controlledTools[appKey].find((tool) => tool.name === name);
       const authorizedCall = { request, pin: mount, proof: call, signal };
       const id = accountMcpOperationId(call);
+      diagnosticKey = id;
       if (rpc.method === 'allrice/recover') {
         if (tool?.access !== 'write') throw new EgressError('DENIED');
         const receipt = await admission.withCall(
@@ -387,6 +408,8 @@ export function createAccountMcpGateway(options: {
           (_scope, context, _current, tx) =>
             readMcpRuntimeReceipt(context, appKey, id, tx),
         );
+        if (receipt?.outcome === 'unknown')
+          diagnose('TOOL_OUTCOME_UNKNOWN', true);
         return send({ receipt: receipt && { outcome: receipt.outcome } });
       }
       if (rpc.method === 'allrice/ack') {
@@ -587,6 +610,18 @@ export function createAccountMcpGateway(options: {
           return receipt;
         },
       );
+      if (
+        dispatch?.claimed === false &&
+        dispatch.receipt.outcome === 'unknown'
+      ) {
+        const sameOperation = dispatch.receipt.id === id;
+        diagnose(
+          sameOperation
+            ? 'TOOL_OUTCOME_UNKNOWN'
+            : 'MCP_PENDING_OUTCOME_BLOCKED',
+          sameOperation,
+        );
+      }
       if (dispatch?.claimed === false) {
         const { receipt } = dispatch;
         if (receipt.outcome === 'unknown')
@@ -670,18 +705,22 @@ export function createAccountMcpGateway(options: {
             'succeeded',
             reference,
           );
+          writeOutcome = 'succeeded';
         }
       } catch (error) {
         const refused =
           !mayHaveDispatched || error instanceof McpProviderNotAccepted;
-        if (writing)
-          await settleMcpRuntimeOperation(
-            db(),
-            ledger,
-            id,
-            refused ? 'rejected' : 'unknown',
-            null,
-          );
+        if (writing) {
+          const outcome = refused ? 'rejected' : 'unknown';
+          await settleMcpRuntimeOperation(db(), ledger, id, outcome, null);
+          writeOutcome = outcome;
+        }
+        diagnose(
+          writing && !refused
+            ? 'TOOL_OUTCOME_UNKNOWN'
+            : 'MCP_PROVIDER_REJECTED',
+          writing && !refused,
+        );
         return await publish(
           writing && !refused
             ? pendingReceipt(id)
@@ -735,9 +774,26 @@ export function createAccountMcpGateway(options: {
           'rejected',
           null,
         ).catch(() => {});
-      if (signal.aborted || response.headersSent || response.destroyed)
+      const unknown =
+        writeOutcome === 'unknown' ||
+        Boolean(
+          registration && mayHaveDispatched && writeOutcome === undefined,
+        );
+      if (signal.aborted || response.headersSent || response.destroyed) {
+        if (unknown) diagnose('TOOL_OUTCOME_UNKNOWN', true);
         throw error;
+      }
       const { code, status } = mcpServiceProblem(error);
+      diagnose(
+        unknown
+          ? 'TOOL_OUTCOME_UNKNOWN'
+          : error instanceof EgressError || status === 401 || status === 403
+            ? 'MCP_GRANT_REQUIRED'
+            : code === 'MCP_PROVIDER_UNAVAILABLE'
+              ? 'MCP_PROVIDER_REJECTED'
+              : 'MCP_CALL_FAILED',
+        unknown,
+      );
       // Do not reflect RPC input, provider responses, token or PG diagnostics.
       if (status >= 500 && code !== 'MCP_PROVIDER_UNAVAILABLE')
         console.warn('[mcp-services] runtime request failed', { code });

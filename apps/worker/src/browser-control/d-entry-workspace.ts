@@ -1,4 +1,5 @@
 import { inFlightHeartbeat } from '../cloud-runner/service-diagnostics.js';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { setTimeout as delay } from 'node:timers/promises';
 import {
   sidebarBrowserEnabled,
@@ -275,8 +276,24 @@ export function openDEntryBrowserWorkspace(
               error.message !== 'BROWSER_LOGIN_REQUIRED'
             )
               throw error;
+            const waitingSince = performance.now();
+            recordThreadDiagnostic({
+              key: op.snapshot.binding.attempt.operationId,
+              scope: op.claim.session,
+              source: 'browser',
+              status: 'observed',
+              code: 'BROWSER_LOGIN_WAIT',
+            });
             await live.pauseForLogin();
             observation = await live.waitForReturn();
+            recordThreadDiagnostic({
+              key: op.snapshot.binding.attempt.operationId,
+              scope: op.claim.session,
+              source: 'browser',
+              status: 'recovered',
+              code: 'BROWSER_LOGIN_WAIT',
+              durationMs: performance.now() - waitingSince,
+            });
           }
         } else {
           const frame = await driver.observe(fence);
@@ -364,7 +381,7 @@ export async function actDEntryBrowserWorkspace(
   const admission = createRuntimePolicyAdmission(op.ledger.policyOptions);
   controller.busy = true;
   let stopRenewal: (() => Promise<void>) | undefined;
-  let loginWait = false;
+  let loginWaitSince: number | undefined;
   let answer: BrowserObservation | null = null;
   try {
     endAgent = live?.beginAgent(op.command.fence);
@@ -474,8 +491,15 @@ export async function actDEntryBrowserWorkspace(
         error instanceof Error &&
         error.message === 'BROWSER_LOGIN_REQUIRED'
       ) {
+        recordThreadDiagnostic({
+          key: operationId,
+          scope: op.claim.session,
+          source: 'browser',
+          status: 'observed',
+          code: 'BROWSER_LOGIN_WAIT',
+        });
+        loginWaitSince = performance.now();
         await live.pauseForLogin();
-        loginWait = true;
       } else if (
         !needsObservation &&
         (!live || live.canView(op.command.fence))
@@ -509,7 +533,7 @@ export async function actDEntryBrowserWorkspace(
     await stopRenewal();
     stopRenewal = undefined;
     signal.throwIfAborted();
-    if (!latest && !loginWait) throw unavailable();
+    if (!latest && loginWaitSince === undefined) throw unavailable();
     if (live && latest && live.canView(op.command.fence)) live.latest = latest;
     if (latest && live && !live.canView(op.command.fence)) throw unavailable();
     answer = latest;
@@ -526,7 +550,34 @@ export async function actDEntryBrowserWorkspace(
     controller.busy = false;
     endAgent?.();
   }
-  if (loginWait) answer = await live!.waitForReturn(signal);
+  if (loginWaitSince !== undefined) {
+    try {
+      answer = await live!.waitForReturn(signal);
+    } catch (error) {
+      if (
+        !authority.signal.aborted &&
+        signal.reason instanceof DOMException &&
+        signal.reason.name === 'TimeoutError'
+      )
+        recordThreadDiagnostic({
+          key: operationId,
+          scope: op.claim.session,
+          source: 'browser',
+          status: 'failed',
+          code: 'BROWSER_LOGIN_REQUIRED',
+          durationMs: performance.now() - loginWaitSince,
+        });
+      throw error;
+    }
+    recordThreadDiagnostic({
+      key: operationId,
+      scope: op.claim.session,
+      source: 'browser',
+      status: 'recovered',
+      code: 'BROWSER_LOGIN_WAIT',
+      durationMs: performance.now() - loginWaitSince,
+    });
+  }
   if (!answer) throw unavailable();
   return workspaceView(op.command.workspaceId, answer);
 }

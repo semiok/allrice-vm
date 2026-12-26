@@ -1,3 +1,4 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { closeUpgradeTransports } from '../worker-shutdown.js';
 import { randomUUID } from 'node:crypto';
 import { on } from 'node:events';
@@ -142,6 +143,13 @@ export function pageRemoteFailure(error: unknown) {
     details: {},
   };
 }
+
+type DroppedPage = { root: string; login: string; vmId: string; at: number };
+const reconnectWindowMs = 120_000;
+const followedRootSnapshot = z.object({
+  type: z.literal('snapshot'),
+  header: z.object({ id: z.string() }),
+});
 function sendTo(peer: WebSocket): Send {
   return (value) =>
     new Promise((resolve, reject) =>
@@ -207,6 +215,8 @@ async function runOwner(
   reconnectAware: boolean,
   ownerScopes: Set<string>,
   reconnectingOwners: Set<string>,
+  droppedPages: Map<string, DroppedPage>,
+  service: AbortSignal,
 ) {
   const send = sendTo(peer);
   let streamId: string | undefined;
@@ -227,6 +237,33 @@ async function runOwner(
   const withdrawal = new AbortController();
   let revokedScopeId: string | undefined;
   let revokedStatus: 401 | 403 | undefined;
+  peer.once('close', (code) => {
+    const page = current?.page;
+    if (
+      !page?.root ||
+      !publishedScopeId ||
+      requestedClose ||
+      revokedScopeId ||
+      service.aborted ||
+      (code !== 1006 && code !== 1011)
+    )
+      return;
+    if (droppedPages.size >= 256)
+      droppedPages.delete(droppedPages.keys().next().value!);
+    droppedPages.set(publishedScopeId, {
+      root: page.root.rootNativeSessionId,
+      login: page.sessionId,
+      vmId: page.vmBinding.vmId,
+      at: performance.now(),
+    });
+    recordThreadDiagnostic({
+      key: publishedScopeId,
+      scope: { ...page.identity, vmId: page.vmBinding.vmId },
+      source: 'ws',
+      status: 'observed',
+      code: 'WS_TRANSPORT_CLOSED',
+    });
+  });
   const notify = (error: unknown) => {
     if (!streamId || terminal || connected.aborted) return;
     const reason =
@@ -396,6 +433,34 @@ async function runOwner(
       send,
       AbortSignal.any([connected, generation.stop.signal, page.signal]),
       Boolean(shared),
+      undefined,
+      () => {
+        if (!reconnectKey || !reconnect || generation !== current) return;
+        const prior = droppedPages.get(reconnect.scopeId);
+        if (!prior) return;
+        const durationMs = performance.now() - prior.at;
+        if (durationMs > reconnectWindowMs) {
+          droppedPages.delete(reconnect.scopeId);
+          return;
+        }
+        if (
+          connected.aborted ||
+          page.signal.aborted ||
+          prior.root !== page.root?.rootNativeSessionId ||
+          prior.login !== page.sessionId ||
+          prior.vmId !== page.vmBinding.vmId
+        )
+          return;
+        droppedPages.delete(reconnect.scopeId);
+        recordThreadDiagnostic({
+          key: reconnect.scopeId,
+          scope: { ...page.identity, vmId: page.vmBinding.vmId },
+          source: 'ws',
+          status: 'recovered',
+          code: 'WS_RECONNECTED',
+          durationMs,
+        });
+      },
     );
     current = generation;
     if (directoryUpdates)
@@ -455,12 +520,24 @@ async function runOwner(
     const previousPage = previous?.page;
     if (!previousPage || staged || requestedClose) throw denied();
     previousPage.signal.throwIfAborted();
-    const decline = () =>
-      send({
+    const decline = () => {
+      recordThreadDiagnostic({
+        key: command.requestId,
+        scope: {
+          ...previousPage.identity,
+          threadId: null,
+          vmId: previousPage.vmBinding.vmId,
+        },
+        source: 'entry',
+        status: 'failed',
+        code: 'NATIVE_SESSION_CHANGE_FAILED',
+      });
+      return send({
         type: 'item',
         streamId: id,
         value: { type: 'switch-unavailable', requestId: command.requestId },
       });
+    };
     if (command.threadId === previousPage.identity.threadId) return decline();
     const reserved = previousPage.reserveThreadSwitch(
       command.requestId,
@@ -839,6 +916,7 @@ function pageStreams(
   signal: AbortSignal,
   exactRoot = false,
   requestNativeTitle = (id: string) => page.requestNativeTitle(id),
+  didFollowRoot?: () => void,
 ) {
   const streams = new Map<
     string,
@@ -974,6 +1052,7 @@ function pageStreams(
         const confirmDelivery =
           'confirmDelivery' in stream ? stream.confirmDelivery : undefined;
         if (follow && !confirmDelivery) throw denied();
+        let rootDelivered = false;
         for await (const item of stream) {
           if (item.scopeId !== scopeId || !isRemoteJsonValue(item.value))
             throw denied();
@@ -1044,6 +1123,16 @@ function pageStreams(
             throw denied();
           openingSent = true;
           await send({ type: 'item', streamId: id, value });
+          if (followId && didFollowRoot && page.root && !rootDelivered) {
+            const snapshot = followedRootSnapshot.safeParse(value);
+            if (
+              snapshot.success &&
+              snapshot.data.header.id === page.root.rootNativeSessionId
+            ) {
+              rootDelivered = true;
+              didFollowRoot();
+            }
+          }
           if (unsubscribeSchedule && !scheduleReady) {
             scheduleReady = true;
             forwardScheduleChange();
@@ -1230,6 +1319,7 @@ export function createDEntryPageMux(
   const pending = new Set<Promise<void>>();
   const ownerScopes = new Set<string>();
   const reconnectingOwners = new Set<string>();
+  const droppedPages = new Map<string, DroppedPage>();
   let closing: Promise<void> | undefined;
   const matches = (request: IncomingMessage) =>
     request.url?.split('?')[0] === '/internal/d-entry/native-mux' &&
@@ -1328,6 +1418,8 @@ export function createDEntryPageMux(
               supportsReconnect(request),
               ownerScopes,
               reconnectingOwners,
+              droppedPages,
+              AbortSignal.any([serviceSignal, lifetime.signal]),
             );
           }
         })

@@ -1,3 +1,7 @@
+import {
+  recordThreadDiagnostic,
+  threadDiagnosticScope,
+} from '@allrice/database/thread-diagnostics';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
@@ -280,14 +284,39 @@ export function createModelStreamService(input: {
     admissionOwner: 'service',
     async resolve(request, binding, signal) {
       signal.throwIfAborted();
+      const began = performance.now();
+      const diagnose = (error: unknown, call?: ModelCallBinding) => {
+        if (signal.aborted) return;
+        recordThreadDiagnostic({
+          key: call?.native.callId ?? randomUUID(),
+          scope: call
+            ? threadDiagnosticScope(
+                call.context,
+                call.allriceThreadRef,
+                binding.vmId,
+              )
+            : binding,
+          source: 'model',
+          status: 'failed',
+          code:
+            error instanceof EgressError
+              ? 'AUTHORIZATION_DENIED'
+              : error instanceof ModelGatewayError
+                ? error.code
+                : 'MODEL_GATEWAY_FAILED',
+          stage: 'managed-preparation',
+          durationMs: performance.now() - began,
+        });
+      };
       const resolve =
         request.headers[managedSelectionHeader] !== undefined
           ? input.resolveManaged
           : undefined;
-      if (request.headers[managedSelectionHeader] !== undefined && !resolve)
-        throw denied();
-      const managed = await resolve?.(request, binding, signal);
+      let managed: Awaited<ReturnType<ResolveManagedStream>> | undefined;
       try {
+        if (request.headers[managedSelectionHeader] !== undefined && !resolve)
+          throw denied();
+        managed = await resolve?.(request, binding, signal);
         const call = structuredClone(
           managed?.call ??
             (await input.resolveLegacy(request, binding, signal)),
@@ -310,20 +339,27 @@ export function createModelStreamService(input: {
         Object.freeze(call.execution);
         Object.freeze(call.native);
         input.bind?.(Object.freeze(call), signal);
+        const owned = managed;
         return {
           context: call.context,
-          ...(managed && {
+          ...(owned && {
             async close() {
-              managed.close();
+              owned.close();
             },
           }),
           async dispatch(response, active) {
-            if (!managed)
+            if (!owned)
               return input.model.handle(request, response, call, active);
-            if (active !== signal || !input.redeemManaged)
-              throw new ModelGatewayError('AUTHORIZATION_DENIED');
-            const preparation = managed.consume(request, active);
-            await input.redeemManaged(call, active);
+            let preparation: ReturnType<typeof owned.consume>;
+            try {
+              if (active !== signal || !input.redeemManaged)
+                throw new ModelGatewayError('AUTHORIZATION_DENIED');
+              preparation = owned.consume(request, active);
+              await input.redeemManaged(call, active);
+            } catch (error) {
+              diagnose(error, call);
+              throw error;
+            }
             return input.admission.withGatewayPreparation(
               call.context,
               { binding, request: signal, ...preparation },
@@ -333,6 +369,7 @@ export function createModelStreamService(input: {
         };
       } catch (error) {
         managed?.close();
+        diagnose(error);
         throw error;
       }
     },

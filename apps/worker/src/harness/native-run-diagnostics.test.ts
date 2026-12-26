@@ -1,6 +1,13 @@
 import { createDetachedFixtureSession } from '../../test/native-session.fixture.js';
 import { expect, it, vi } from 'vitest';
-import { mkdtemp, readdir, readFile, stat, rm } from 'node:fs/promises';
+import {
+  mkdtemp,
+  readdir,
+  readFile,
+  stat,
+  rm,
+  truncate,
+} from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { fileURLToPath } from 'node:url';
@@ -314,70 +321,84 @@ it('keeps missing execution unknown and does not read through the original pin',
   expect(result.slices[0]!.artifactId).toBeNull();
   expect(result.reasons).toContain('binding_unavailable');
 });
-it('uses a real current public JSONL read handle, preserves bytes/mtime, and does not close an unfinished turn', async () => {
-  const root = await mkdtemp(join(tmpdir(), 'allrice-diagnostic-reader-'));
-  const ctx = new Context();
-  const plugin = ctx.plugin(JsonlPersistence, { root, compression: 'none' });
-  try {
-    await plugin.await();
-    const persistence = ctx.get('sessionPersistence') as SessionPersistence;
-    const id = SessionId(pin.nativeSessionId);
-    const header = {
-      id,
-      version: SESSION_FORMAT_VERSION,
-      createdAt: 100,
-      isSeeded: false,
-    } as const;
-    const session = await createDetachedFixtureSession(header);
-    session.append('turn/start', { turn: 1 });
-    session.append('step/start', { turn: 1, step: 1 });
-    session.append(
-      'assistant/message',
-      {
-        turn: 1,
-        step: 1,
-        message: createAssistantMessage({
-          content: [{ type: 'text', text: secret }],
-          source: { provider: 'fixture', model: 'not-called' },
-        }),
-        stream,
-      },
-      { surfaceOp: 'append' },
-    );
-    const writer = await persistence.create(header);
-    await writer.append(session.snapshotEvents());
-    await writer.flush();
-    await writer.close();
-    async function files(
-      path: string,
-    ): Promise<{ path: string; bytes: string; mtimeMs: number }[]> {
-      const out = [];
-      for (const entry of await readdir(path, { withFileTypes: true })) {
-        const p = join(path, entry.name);
-        if (entry.isDirectory()) out.push(...(await files(p)));
-        else
-          out.push({
-            path: p,
-            bytes: (await readFile(p)).toString('base64'),
-            mtimeMs: (await stat(p)).mtimeMs,
-          });
+it.each(['none', 'zstd'] as const)(
+  'reads a %s journal without changing bytes/mtime or closing an unfinished turn',
+  async (compression) => {
+    const root = await mkdtemp(join(tmpdir(), 'allrice-diagnostic-reader-'));
+    const ctx = new Context();
+    const plugin = ctx.plugin(JsonlPersistence, { root, compression });
+    try {
+      await plugin.await();
+      const persistence = ctx.get('sessionPersistence') as SessionPersistence;
+      const id = SessionId(pin.nativeSessionId);
+      const header = {
+        id,
+        version: SESSION_FORMAT_VERSION,
+        createdAt: 100,
+        isSeeded: false,
+      } as const;
+      const session = await createDetachedFixtureSession(header);
+      session.append('turn/start', { turn: 1 });
+      session.append('step/start', { turn: 1, step: 1 });
+      session.append(
+        'assistant/message',
+        {
+          turn: 1,
+          step: 1,
+          message: createAssistantMessage({
+            content: [{ type: 'text', text: secret }],
+            source: { provider: 'fixture', model: 'not-called' },
+          }),
+          stream,
+        },
+        { surfaceOp: 'append' },
+      );
+      const writer = await persistence.create(header);
+      await writer.append(session.snapshotEvents());
+      await writer.flush();
+      await writer.close();
+      async function files(
+        path: string,
+      ): Promise<{ path: string; bytes: string; mtimeMs: number }[]> {
+        const out = [];
+        for (const entry of await readdir(path, { withFileTypes: true })) {
+          const p = join(path, entry.name);
+          if (entry.isDirectory()) out.push(...(await files(p)));
+          else
+            out.push({
+              path: p,
+              bytes: (await readFile(p)).toString('base64'),
+              mtimeMs: (await stat(p)).mtimeMs,
+            });
+        }
+        return out.sort((a, b) => a.path.localeCompare(b.path));
       }
-      return out.sort((a, b) => a.path.localeCompare(b.path));
+      if (compression === 'zstd') {
+        // Lose part of the final frame checksum while keeping its full records.
+        const journal = (await files(root)).find(({ path }) =>
+          path.endsWith('.jsonl.zstd'),
+        )!;
+        await truncate(
+          journal.path,
+          Buffer.from(journal.bytes, 'base64').length - 2,
+        );
+      }
+      const before = await files(root);
+      const journal = await readNativeDiagnosticJournalAt(
+        fileURLToPath(
+          new URL('../../dsh/allrice-jsonrpc-runtime.mjs', import.meta.url),
+        ),
+        { ...pin, storageNamespace: root },
+        new AbortController().signal,
+        { compression },
+      );
+      expect(journal.events).toEqual(session.snapshotEvents());
+      expect(journal.events.some((e) => e.type === 'turn/end')).toBe(false);
+      expect(journal.expand(stream)).toHaveLength(5);
+      expect(await files(root)).toEqual(before);
+    } finally {
+      await plugin.dispose();
+      await rm(root, { recursive: true, force: true });
     }
-    const before = await files(root);
-    const journal = await readNativeDiagnosticJournalAt(
-      fileURLToPath(
-        new URL('../../dsh/allrice-jsonrpc-runtime.mjs', import.meta.url),
-      ),
-      { ...pin, storageNamespace: root },
-      new AbortController().signal,
-    );
-    expect(journal.events).toEqual(session.snapshotEvents());
-    expect(journal.events.some((e) => e.type === 'turn/end')).toBe(false);
-    expect(journal.expand(stream)).toHaveLength(5);
-    expect(await files(root)).toEqual(before);
-  } finally {
-    await plugin.dispose();
-    await rm(root, { recursive: true, force: true });
-  }
-});
+  },
+);

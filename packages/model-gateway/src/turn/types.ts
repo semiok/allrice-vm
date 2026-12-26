@@ -38,6 +38,14 @@ export type ModelGatewayOptions = {
   store: ModelGatewayStore;
   provider: GatewayProvider | ((binding: ModelCallBinding) => GatewayProvider);
   admission: ModelGatewayAdmission;
+  observeFailure?(
+    binding: ModelCallBinding,
+    failure: {
+      stage: string;
+      code: string;
+      durationMs: number;
+    },
+  ): void;
   /** Host-owned context selected for the authenticated, redeemed attempt. */
   readTrustedContext?(
     binding: ModelCallBinding,

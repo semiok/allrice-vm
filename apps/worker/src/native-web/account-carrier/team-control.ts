@@ -1,3 +1,4 @@
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import {
   DEntryPageRpcRequestSchema,
@@ -287,6 +288,15 @@ export function createAccountTurnStop({
           );
           current.throwIfAborted();
           const { accepted } = stopTurnResult.parse(result.value);
+          if (accepted && result.accountStopBeforeFirstText) {
+            recordThreadDiagnostic({
+              key: occurrence.messageId + ':' + String(boundary.data),
+              scope: { ...facts.identity, vmId: host.vmId },
+              source: 'cancel',
+              status: 'canceled',
+              code: 'PRE_FIRST_TOKEN_CANCEL',
+            });
+          }
           return encodeResult(rpcId, { accepted }, []);
         } finally {
           teamChanges?.close();

@@ -13,7 +13,10 @@ import { join } from 'node:path';
 import { LocalStorageAdapter } from '../../storage/src/index.ts';
 import postgres from 'postgres';
 import type { RequestContext } from '@allrice/contracts';
-import { closeInjectedDatabaseShortReads } from './core/client.ts';
+import {
+  closeInjectedDatabaseShortReads,
+  withFixtureDiagnosticsDatabaseClosed,
+} from './core/client.ts';
 import { assertRuntimeFixtureDatabase } from './runtime-fixture-database.ts';
 const stores = new WeakMap<ReturnType<typeof postgres>, LocalStorageAdapter>();
 export function runtimeFixtureStorage(db: ReturnType<typeof postgres>) {
@@ -138,8 +141,9 @@ export async function createRuntimeFixtureDatabase(
     void closeDatabase()?.catch(() => {});
   };
   let disposal: Promise<RuntimeFixtureCleanupProof> | undefined;
-  const dispose = () =>
-    (disposal ??= (async () => {
+  const dispose = () => {
+    if (disposal) return disposal;
+    async function cleanup(diagnosticsFailure?: unknown) {
       const proof: RuntimeFixtureCleanupProof = {
         schema,
         schemaRemoved: false,
@@ -158,6 +162,7 @@ export async function createRuntimeFixtureDatabase(
       signal?.removeEventListener('abort', cancelDatabase);
       try {
         await closeDatabase();
+        if (diagnosticsFailure) throw diagnosticsFailure;
         proof.databaseClosed = true;
       } catch (error) {
         recordFailure('database-close', error);
@@ -237,7 +242,15 @@ export async function createRuntimeFixtureDatabase(
       // A failed mkdtemp with no returned path is not proof of filesystem absence.
       if (db && proof.databaseClosed) stores.delete(db);
       return proof;
-    })());
+    }
+    if (!databaseName) return (disposal = cleanup());
+    const isolatedUrl = new URL(url);
+    isolatedUrl.pathname = `/${databaseName}`;
+    return (disposal = withFixtureDiagnosticsDatabaseClosed(
+      isolatedUrl.toString(),
+      cleanup,
+    ));
+  };
   try {
     if (databaseName) {
       databaseAdmin = postgres(url.toString(), {

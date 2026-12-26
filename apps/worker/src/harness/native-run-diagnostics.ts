@@ -99,8 +99,15 @@ export async function readApprovedNativeDiagnosticJournal(
  * callers enter only through readApprovedNativeDiagnosticJournal above. */
 export async function readNativeDiagnosticJournalAt(
   entrypoint: string,
-  pin: NativeSessionDescriptor,
+  pin: Pick<NativeSessionDescriptor, 'nativeSessionId' | 'storageNamespace'>,
   signal: AbortSignal,
+  {
+    expectedCwd,
+    compression = 'none',
+  }: {
+    expectedCwd?: string;
+    compression?: 'none' | 'zstd';
+  } = {},
 ): Promise<NativeDiagnosticJournal> {
   signal.throwIfAborted();
   const require = createRequire(entrypoint);
@@ -141,7 +148,7 @@ export async function readNativeDiagnosticJournalAt(
       backend,
     {
       root: pin.storageNamespace,
-      compression: 'none',
+      compression,
     },
   );
   let handle: Awaited<ReturnType<SessionPersistence['open']>> | undefined;
@@ -163,6 +170,9 @@ export async function readNativeDiagnosticJournalAt(
     if (
       handle.access !== 'read' ||
       handle.header.id !== pin.nativeSessionId ||
+      (expectedCwd !== undefined &&
+        (handle.header.cwd !== expectedCwd ||
+          handle.inheritedEventCount !== 0)) ||
       handle.header.isSeeded ||
       handle.header.parentSession
     )

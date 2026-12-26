@@ -1,4 +1,6 @@
 import { closeUpgradeTransports } from '../worker-shutdown.js';
+import { recordThreadDiagnostic } from '@allrice/database/thread-diagnostics';
+import { recordThreadEntryFailure } from '../thread-diagnostics/record.js';
 import { AsyncResource } from 'node:async_hooks';
 import {
   createHash,
@@ -483,6 +485,7 @@ export interface DEntryAccountDocument {
   readonly personId: string;
   readonly loginSessionId: string;
   readonly vmId: string;
+  diagnosticThreadId?(): string | null;
   readonly revoked: AbortSignal;
   setConnected?(connected: boolean): void;
   registerBrowserCarrier?(close: () => void): {
@@ -773,6 +776,10 @@ export function createDEntryAccountWorkbenchHandlers(
     process.env.ALLRICE_D_ENTRY_WEB_PUBLICATION_SECRET?.trim();
   const closing = new AbortController();
   const service = AbortSignal.any([closing.signal, lifetime]);
+  const disconnected = new WeakMap<
+    DEntryAccountDocument,
+    { key: string; started: number; threadId: string | null }
+  >();
   const pending = new Set<Promise<unknown>>();
   const sockets = new Set<Duplex>();
   const wss = new WebSocketServer({
@@ -914,6 +921,7 @@ export function createDEntryAccountWorkbenchHandlers(
       delegationWorkspace?: string;
       workspaceId?: string | undefined;
       renew?: { signal: AbortSignal };
+      observeLogin?: (login: RequestContext) => void;
     },
   ) {
     const observation = options?.observe
@@ -955,6 +963,7 @@ export function createDEntryAccountWorkbenchHandlers(
       }
       throw error;
     });
+    options?.observeLogin?.(login);
     function matchesLogin(
       facts: DocumentAddress | undefined,
     ): facts is DocumentAddress {
@@ -1181,6 +1190,15 @@ export function createDEntryAccountWorkbenchHandlers(
       if (!request.complete) request.destroy();
     };
     signal.addEventListener('abort', cancelBody, { once: true });
+    let diagnosticContext: RequestContext | undefined;
+    let verifiedDiagnosticRoot: { threadId: string; vmId: string } | undefined;
+    const isDiagnosticEntry = [
+      'select',
+      'session-change',
+      'prepare',
+      'bootstrap',
+      'first-entry',
+    ].includes(operation);
     try {
       if (request.method !== 'POST' || request.headers.origin) throw denied();
       signal.throwIfAborted();
@@ -1578,6 +1596,7 @@ export function createDEntryAccountWorkbenchHandlers(
           fields.workspaceId,
           signal,
         );
+        diagnosticContext = login;
         await dependencies.assertOpen();
         if (!owner.firstEntry) throw unavailable();
         const value = accountFirstEntryResult.parse(
@@ -1605,6 +1624,7 @@ export function createDEntryAccountWorkbenchHandlers(
           fields.selection.workspaceId,
           signal,
         );
+        diagnosticContext = login;
         await dependencies.assertOpen();
         if (!owner.prepare) throw unavailable();
         const value = accountPreparationResult.parse(
@@ -1630,6 +1650,7 @@ export function createDEntryAccountWorkbenchHandlers(
           selection.workspaceId,
           signal,
         );
+        diagnosticContext = login;
         await dependencies.assertOpen();
         if (owner.prepare) {
           const fields = accountPreparationRequest.parse({ selection });
@@ -1685,6 +1706,11 @@ export function createDEntryAccountWorkbenchHandlers(
             current.actor.id,
             value.vmId,
           );
+          if (target.threadId)
+            verifiedDiagnosticRoot = {
+              threadId: target.threadId,
+              vmId: value.vmId,
+            };
           await publishJson(current, value.accountId, signal, value, {
             sources: [],
             bodySources: accountDirectoryPublicationSources(value.directory),
@@ -1796,6 +1822,11 @@ export function createDEntryAccountWorkbenchHandlers(
         observationSignal,
         {
           workspaceId: requestedWorkspace,
+          ...(isDiagnosticEntry && {
+            observeLogin: (login: RequestContext) => {
+              diagnosticContext = login;
+            },
+          }),
           ...(renewable
             ? {
                 ...(observedNavigation && {
@@ -1842,6 +1873,15 @@ export function createDEntryAccountWorkbenchHandlers(
             true,
           )
         : await authorize(active);
+      diagnosticContext = login;
+      if (isDiagnosticEntry) {
+        const threadId = document.diagnosticThreadId?.();
+        if (
+          threadId &&
+          threadId === (selectionRequest ?? sessionChange)?.selection.threadId
+        )
+          verifiedDiagnosticRoot = { threadId, vmId: document.vmId };
+      }
       measure('authorized');
       statusAdmitted = statusBound;
       const directory = (value: unknown) => {
@@ -2064,6 +2104,10 @@ export function createDEntryAccountWorkbenchHandlers(
             )
               throw denied();
             const selected = directory(result.directory);
+            verifiedDiagnosticRoot = {
+              threadId: result.threadId,
+              vmId: document.vmId,
+            };
             await awaitAccountAuthorityRead(focus.signal, authorize);
             await publishJson(
               login,
@@ -2113,6 +2157,11 @@ export function createDEntryAccountWorkbenchHandlers(
             ),
           );
         const original = await snapshot();
+        if (original?.nativeSessionId)
+          verifiedDiagnosticRoot = {
+            threadId: input.selection.threadId,
+            vmId: document.vmId,
+          };
         const result = DEntrySessionChangeResultSchema.parse(
           await document.changeSession(login, input, active),
         );
@@ -2625,6 +2674,21 @@ export function createDEntryAccountWorkbenchHandlers(
           attachmentErrorType(failure),
         );
       }
+      if (
+        !signal.aborted &&
+        isDiagnosticEntry &&
+        request.method === 'POST' &&
+        !request.headers.origin
+      ) {
+        recordThreadEntryFailure({
+          key: diagnosticContext?.requestId ?? randomUUID(),
+          context: diagnosticContext,
+          ...verifiedDiagnosticRoot,
+          status: documentDenied ?? dEntryHttpProblem(failure).status,
+          error: failure,
+          durationMs: performance.now() - receivedAt,
+        });
+      }
       sendDEntryHttpProblem(
         response,
         failure,
@@ -2822,7 +2886,34 @@ export function createDEntryAccountWorkbenchHandlers(
         .update(publicationPeer ?? randomUUID())
         .digest('hex')
         .slice(0, 16);
+      const address = {
+        organizationId: initial.organizationId,
+        workspaceId: initial.workspaceId,
+        personId: initial.actor.id,
+        vmId: admitted.vmId,
+      };
+
       ws.once('close', (code) => {
+        if (
+          !service.aborted &&
+          !admitted.revoked.aborted &&
+          !firstCloseCause &&
+          (code === 1006 || code === 1011)
+        ) {
+          const drop = {
+            key: connectionRef,
+            started: performance.now(),
+            threadId: admitted.diagnosticThreadId?.() ?? null,
+          };
+          disconnected.set(admitted, drop);
+          recordThreadDiagnostic({
+            key: drop.key,
+            scope: { ...address, threadId: drop.threadId },
+            source: 'ws',
+            status: 'observed',
+            code: 'WS_TRANSPORT_CLOSED',
+          });
+        }
         if (code === 1000 && !firstCloseCause) return;
         console.info('[d-entry] account mux closed', {
           hop: 'worker',
@@ -3322,6 +3413,27 @@ export function createDEntryAccountWorkbenchHandlers(
             );
           }
           await sent;
+          const prior = disconnected.get(admitted);
+          if (
+            prior?.threadId &&
+            pin &&
+            !publicationPeer &&
+            options?.rootFollow &&
+            sources.some(({ threadId }) => threadId === prior.threadId) &&
+            performance.now() - prior.started <= 120_000 &&
+            !delivery.aborted &&
+            !admitted.revoked.aborted
+          ) {
+            disconnected.delete(admitted);
+            recordThreadDiagnostic({
+              key: prior.key,
+              scope: { ...address, threadId: prior.threadId },
+              source: 'ws',
+              status: 'recovered',
+              code: 'WS_RECONNECTED',
+              durationMs: performance.now() - prior.started,
+            });
+          }
         } catch (cause) {
           if (pin && sent === undefined) releaseFrameClaim(pin.id);
           const error =

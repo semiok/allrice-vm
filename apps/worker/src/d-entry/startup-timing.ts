@@ -5,7 +5,8 @@ export type DEntryStartupTimingOperation =
   | 'editor-proof'
   | 'principal-wire'
   | 'account-first-entry'
-  | 'account-prepare';
+  | 'account-prepare'
+  | 'scheduled-wake';
 
 export type DEntryStartupTimingReport = Readonly<{
   operation: DEntryStartupTimingOperation;
@@ -13,6 +14,7 @@ export type DEntryStartupTimingReport = Readonly<{
   elapsedMs: number;
   phases: Readonly<Record<string, number>>;
   failedPhase?: string;
+  failureCode?: string;
   phasesSumMs?: number;
   poolHit?: boolean;
   checkCount?: number;
@@ -33,7 +35,9 @@ export function dEntryStartupTiming(
   const phases: Record<string, number> = {};
   const rawPhases: Record<string, number> = {};
   const isAccountOperation =
-    operation === 'account-first-entry' || operation === 'account-prepare';
+    operation === 'account-first-entry' ||
+    operation === 'account-prepare' ||
+    operation === 'scheduled-wake';
   let hasAccountMetrics = isAccountOperation;
   let poolHit: boolean | undefined;
   let checkCount = 0;
@@ -74,7 +78,11 @@ export function dEntryStartupTiming(
     return merged;
   }
 
-  function emit(outcome: 'ready' | 'failed', failedPhase?: string) {
+  function emit(
+    outcome: 'ready' | 'failed',
+    failedPhase?: string,
+    failure?: unknown,
+  ) {
     if (emitted) return;
     emitted = true;
     const elapsedMs = Math.round(Math.max(0, performance.now() - startedAt));
@@ -125,7 +133,13 @@ export function dEntryStartupTiming(
     }
     if (onReport) {
       try {
-        onReport(payload);
+        const code =
+          failure instanceof Error &&
+          'code' in failure &&
+          typeof failure.code === 'string'
+            ? failure.code
+            : undefined;
+        onReport(code ? { ...payload, failureCode: code } : payload);
       } catch {
         // Telemetry callbacks cannot prevent cleanup or grant readiness.
       }
@@ -202,11 +216,12 @@ export function dEntryStartupTiming(
         return value;
       } catch (error) {
         phases[phase] = Math.round(Math.max(0, performance.now() - start));
-        emit('failed', phase);
+        emit('failed', phase, error);
         throw error;
       }
     },
     ready: () => emit('ready'),
-    fail: (failedPhase?: string) => emit('failed', failedPhase),
+    fail: (failedPhase?: string, error?: unknown) =>
+      emit('failed', failedPhase, error),
   };
 }

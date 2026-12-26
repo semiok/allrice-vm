@@ -7,6 +7,7 @@ import {
   readAccountDisabledLogin,
   authenticatePlatformSession,
   DataAccessError,
+  type getDatabase,
   IdentityError,
   isPlatformAdmin,
   withQueuedDatabaseRead,
@@ -84,6 +85,7 @@ export async function getRequestContext(
   target?: RequestTarget,
   signal?: AbortSignal,
   reportAccountDisabled = false,
+  db?: ReturnType<typeof getDatabase>,
 ) {
   const cookieStore = await cookies();
   const scopedSettings =
@@ -97,6 +99,7 @@ export async function getRequestContext(
       target,
       signal,
       reportAccountDisabled,
+      db,
     );
     if (!scopedSettings || !context) return context;
     const workspace = request.headers.get('x-allrice-workspace-id');
@@ -131,6 +134,7 @@ async function authenticateRequest(
   target?: RequestTarget,
   signal?: AbortSignal,
   reportAccountDisabled = false,
+  db?: ReturnType<typeof getDatabase>,
 ) {
   signal?.throwIfAborted();
   if (!token) return null;
@@ -138,7 +142,7 @@ async function authenticateRequest(
     signal ? withQueuedDatabaseRead(signal, authenticate) : authenticate();
   const checkAccountDisabled = async (personId?: string) => {
     if (!reportAccountDisabled) return null;
-    const login = await readAccountDisabledLogin({ token, personId });
+    const login = await readAccountDisabledLogin({ token, personId }, db);
     if (!login) return null;
     const expected = headers
       .get('x-allrice-expected-session-id')
@@ -162,7 +166,7 @@ async function authenticateRequest(
     return read(async () => {
       const context =
         portal.kind === 'platform_admin'
-          ? await authenticatePlatformSession(token)
+          ? await authenticatePlatformSession(token, undefined, db)
           : await readAuthenticatedSession(
               token,
               {
@@ -170,6 +174,7 @@ async function authenticateRequest(
                 workspaceId: portalSession.workspaceId,
               },
               'employee',
+              db,
             );
       if (!context) return checkAccountDisabled(portalSession.subject);
       if (
@@ -177,7 +182,7 @@ async function authenticateRequest(
         context.actor.id !== portalSession.subject
       )
         return null;
-      const admin = await isPlatformAdmin(context);
+      const admin = await isPlatformAdmin(context, db);
       return admin === (portal.kind === 'platform_admin') ? context : null;
     });
   }
@@ -193,12 +198,12 @@ async function authenticateRequest(
       (sharedPortalPaths.has(pathname) ||
         pathname.startsWith('/api/v1/references/'))
     ) {
-      const platform = await authenticatePlatformSession(token);
+      const platform = await authenticatePlatformSession(token, undefined, db);
       if (platform) return platform;
     }
     const context =
       kind === 'platform_admin'
-        ? await authenticatePlatformSession(token)
+        ? await authenticatePlatformSession(token, undefined, db)
         : await readAuthenticatedSession(
             token,
             {
@@ -211,10 +216,11 @@ async function authenticateRequest(
                 undefined,
             },
             kind === 'employee' ? 'employee' : undefined,
+            db,
           );
     if (!context) return checkAccountDisabled();
     if (kind) {
-      const admin = await isPlatformAdmin(context);
+      const admin = await isPlatformAdmin(context, db);
       if (admin !== (kind === 'platform_admin')) return null;
     }
     if (

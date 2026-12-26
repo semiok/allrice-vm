@@ -1,5 +1,5 @@
 import { Buffer } from 'node:buffer';
-import { createHmac, timingSafeEqual } from 'node:crypto';
+import { createHmac, randomUUID, timingSafeEqual } from 'node:crypto';
 import { setTimeout as delay } from 'node:timers/promises';
 import { draftReplayCookie } from '../../app/chatflow/employee-navigation';
 import {
@@ -56,6 +56,10 @@ import {
   isDEntryFirstEmployee,
   prepareDEntryEntryAssignments,
 } from '@allrice/database';
+import {
+  recordThreadDiagnostic,
+  threadDiagnosticScope,
+} from '@allrice/database/thread-diagnostics';
 import { cookies } from 'next/headers';
 import { z } from 'zod';
 import {
@@ -642,6 +646,7 @@ export type AccountEntryView = AccountEntryIdentity & {
   );
 
 async function renderAccountEntry(request: Request, input: BrowserRequest) {
+  const started = performance.now();
   const parsed = parseAccountEntryQuery(new URL(request.url).searchParams);
   if (!parsed) return reply(new Response(null, { status: 400 }));
   const { context, token, signal } = input;
@@ -656,6 +661,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
   const identity = { organizationId, sessionId };
   async function entryFailure(
     status: ReturnType<typeof accountEntryFailureStatus>,
+    local = false,
   ) {
     const frozen = await readAccountDisabledLogin({
       token,
@@ -664,6 +670,20 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     if (frozen && frozen === sessionId)
       return reply(
         dEntryErrorResponse(new IdentityError('account_disabled', frozen)),
+      );
+    if (
+      local &&
+      !signal.aborted &&
+      (status === 'sign-in' || status === 'denied')
+    )
+      recordLocalEntryDenial(
+        new DataAccessError(
+          status === 'sign-in'
+            ? 'authentication_required'
+            : 'authorization_denied',
+        ),
+        context,
+        started,
       );
     return reply(
       new Response(null, {
@@ -687,7 +707,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         (await findDEntryEmployee(context)) ??
         (await findDEntryCreationWorkspace(context));
       signal.throwIfAborted();
-      if (!found) return entryFailure('denied');
+      if (!found) return entryFailure('denied', true);
       return reply(
         new Response(null, {
           status: 409,
@@ -695,7 +715,10 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
         }),
       );
     } catch (error) {
-      return entryFailure(accountEntryFailureStatus(error));
+      return entryFailure(
+        accountEntryFailureStatus(error),
+        !(error instanceof DEntryWorkerProblem),
+      );
     }
   }
 
@@ -725,7 +748,9 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
       if (!selection) {
         const creationWorkspace = await findDEntryCreationWorkspace(scope);
         if (!creationWorkspace)
-          return scope === context ? entryFailure('denied') : recoverDefault();
+          return scope === context
+            ? entryFailure('denied', true)
+            : recoverDefault();
         if (reported) return entryFailure(reported);
         signal.throwIfAborted();
         selection = await retryPgConcurrency(
@@ -851,7 +876,7 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     if (signal.aborted) return reply(new Response(null, { status: 499 }));
     const status = accountEntryFailureStatus(error);
     if (status === 'denied' && workspaceId) return recoverDefault();
-    return entryFailure(status);
+    return entryFailure(status, !(error instanceof DEntryWorkerProblem));
   }
 }
 
@@ -898,6 +923,38 @@ const accountIdentityDenialStatus = new Map([
   ['steer-queued', 410],
 ]);
 
+function recordLocalEntryDenial(
+  error: unknown,
+  context: RequestContext | undefined,
+  started: number,
+) {
+  let code: string;
+  if (error instanceof IdentityError || error instanceof DataAccessError) {
+    if (
+      ['authentication_failed', 'authentication_required'].includes(error.code)
+    )
+      code = 'AUTHENTICATION_REQUIRED';
+    else if (
+      ['authorization_denied', 'tenant_context_invalid'].includes(error.code)
+    )
+      code = 'AUTHORIZATION_DENIED';
+    else return;
+  } else if (
+    error instanceof EmployeeInstanceError &&
+    error.code === 'employee_port_slots_full'
+  )
+    code = 'EMPLOYEE_PORT_SLOTS_FULL';
+  else return;
+  recordThreadDiagnostic({
+    key: context?.requestId ?? randomUUID(),
+    scope: context ? threadDiagnosticScope(context) : { organizationId: null },
+    source: 'entry',
+    status: 'failed',
+    code,
+    durationMs: performance.now() - started,
+  });
+}
+
 export async function controlAccountWorkbench(
   request: Request,
   operation: string,
@@ -906,6 +963,8 @@ export async function controlAccountWorkbench(
   const expectedSession =
     request.headers.get('x-allrice-expected-session-id')?.toLowerCase() ?? null;
   let entryToken: string | undefined;
+  let diagnoseEntry = false;
+  let diagnosticContext: RequestContext | undefined;
   function measure(timingId: string | undefined, checkpoint: string) {
     if (timingId)
       console.info('[d-entry.action-timing]', {
@@ -918,7 +977,11 @@ export async function controlAccountWorkbench(
   try {
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
+    diagnoseEntry = ['entry', 'prepare', 'first-entry', 'select'].includes(
+      operation,
+    );
     const input = await currentAccountRequest(request);
+    diagnosticContext = input.context;
     if (
       operation !== 'steer-queued' &&
       expectedSession &&
@@ -1555,6 +1618,8 @@ export async function controlAccountWorkbench(
         return reply(new Response(null, { status: 404 }));
     }
   } catch (error) {
+    if (diagnoseEntry && !request.signal.aborted)
+      recordLocalEntryDenial(error, diagnosticContext, started);
     const denialStatus = accountIdentityDenialStatus.get(operation);
     if (denialStatus) {
       const denied = identityDenialResponse(
@@ -1622,13 +1687,15 @@ export async function renderAccountWorkbenchDocument(request: Request) {
   let stage: 'prepare' | 'bootstrap' | 'sealed-assets' | undefined;
   let entryToken: string | undefined;
   let requested: DEntrySelectionInput | undefined;
+  let diagnosticContext: RequestContext | undefined;
+  const destination = request.headers.get('sec-fetch-dest');
   const ssrStartedAt = performance.now();
   try {
-    const destination = request.headers.get('sec-fetch-dest');
     if (destination && destination !== 'document')
       throw new DataAccessError('authorization_denied');
     const authStartedAt = performance.now();
     const input = await currentAccountRequest(request);
+    diagnosticContext = input.context;
     entryToken = input.token;
     request.signal.throwIfAborted();
     const authMs = Math.max(0, Math.round(performance.now() - authStartedAt));
@@ -1875,6 +1942,8 @@ export async function renderAccountWorkbenchDocument(request: Request) {
   } catch (error) {
     if (request.signal.aborted)
       return reply(new Response(null, { status: 499 }));
+    if (destination === 'document')
+      recordLocalEntryDenial(error, diagnosticContext, ssrStartedAt);
     if (error instanceof IdentityError && error.code === 'account_disabled') {
       // Resolve the denial on the entry page, which owns the browser handoff.
       return reply(

@@ -1,6 +1,10 @@
 import { readFile, rm, writeFile } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { dirname, join } from 'node:path';
+import { Context } from '@deepseek-ai/cordis';
+import { SESSION_FORMAT_VERSION, SessionId } from '@deepseek-ai/dsh-session';
+import * as JsonlPersistence from '@deepseek-ai/dsh-session-persistence-jsonl';
+import type { SessionPersistence } from '@deepseek-ai/dsh-session-persistence';
 import { afterEach, expect, it } from 'vitest';
 import type { NativeWebModelAdapter } from '../launch.js';
 import { setupNativeWebFixture } from '../owner.native.fixture.js';
@@ -56,6 +60,7 @@ it(
       undefined,
       {
         accountHost: true,
+        accountVocationalControl: true,
         accountGoalEnabled: true,
         startupTimeoutMs: 20_000,
       },
@@ -64,6 +69,75 @@ it(
     expect(first.owner.controlReady()).toBe(true);
 
     const home = first.launch.auth.dshHome;
+    const employee = '84ac6304-46d7-45f1-ad72-10846db1e745';
+    const nativeSessionId = 'session-d210f445-8284-43fb-96c4-597113b8dfea';
+    const cwd = '/work/employees/' + employee;
+    const original = await readFile(
+      new URL(
+        '../../harness/fixtures/dsh-journal-v4/contract-2/ordinary-tool/--allrice-journal-fixture--/dsh-00000000-0000-4000-8000-000000000001/session.v4.jsonl',
+        import.meta.url,
+      ),
+      'utf8',
+    );
+    const [header, ...events] = original.trimEnd().split('\n');
+    const context = new Context();
+    const persistencePlugin = context.plugin(JsonlPersistence, {
+      root: join(home, 'sessions'),
+    });
+    try {
+      await persistencePlugin.await();
+      const persistence = context.get(
+        'sessionPersistence',
+      ) as SessionPersistence;
+      const writer = await persistence.create({
+        version: SESSION_FORMAT_VERSION,
+        createdAt: JSON.parse(header!).createdAt,
+        isSeeded: false,
+        delegationDepth: 0,
+        cwd,
+        id: SessionId(nativeSessionId),
+      });
+      try {
+        await writer.append(events.map((line) => JSON.parse(line)));
+        await writer.flush();
+      } finally {
+        await writer.close();
+      }
+    } finally {
+      await persistencePlugin.dispose();
+    }
+    const readTrajectory = (owner: typeof first.owner) =>
+      owner.readAccountControl(
+        '3'.repeat(64),
+        JSON.stringify({
+          generation: first.accountHost!.generation,
+          command: 'read-thread-trajectory',
+          args: { nativeSessionId, cwd, at: 0 },
+        }),
+        async () => {},
+        AbortSignal.timeout(5_000),
+      );
+    const trajectory = await readTrajectory(first.owner);
+    expect(trajectory).toMatchObject({
+      value: {
+        journal: 'available',
+        events: expect.arrayContaining([
+          expect.objectContaining({
+            lane: 'input',
+            text: 'Find the journal corpus once.',
+          }),
+          expect.objectContaining({
+            lane: 'prepare',
+            kind: 'system/message',
+            text: null,
+          }),
+          expect.objectContaining({
+            lane: 'tool',
+            text: 'journal-corpus-result',
+          }),
+        ]),
+      },
+    });
     const retainedMarker = join(home, 'retained-guest-fixture');
     const moduleDirectory = join(
       home,
@@ -89,6 +163,8 @@ it(
       'team-history',
       'team-lease',
       'team-lease-wire',
+      'thread-diagnostics/journal',
+      'thread-diagnostics/redact',
     ].map((module) => join(moduleDirectory, module + '.js'));
     paths.push(join(home, 'native-web', 'model-gateway', 'memory-frames.js'));
     const staged = await Promise.all(
@@ -114,6 +190,7 @@ it(
     expect(
       await Promise.all(paths.map((path) => readFile(path, 'utf8'))),
     ).toEqual(staged);
+    await expect(readTrajectory(second.owner)).resolves.toEqual(trajectory);
     await second.owner.close();
     expect(await second.exited).toEqual({ exitCode: 0, timedOut: false });
   },

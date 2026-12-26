@@ -148,6 +148,7 @@ files:
     - apps/web/app/chatflow/science-review-board.browser.test.ts
     - apps/web/app/chatflow/work-automation.browser.test.ts
     - apps/web/app/runtime-console/organization-administration.browser.test.ts
+    - apps/web/app/runtime-console/thread-diagnostics.browser.test.ts
     - apps/web/app/runtime-console/science-pack-e2e.browser.test.ts
     - apps/web/app/runtime-console/tenant-administration.browser.test.ts
     - packages/database/src/runtime-governed-bridge.integration.test.ts
@@ -172,6 +173,7 @@ files:
     - apps/worker/src/person-vm/native-model-turn/managed-stream.integration.test.ts
     - apps/worker/src/person-vm/production-account-idle.integration.test.ts
     - apps/worker/src/person-vm/scheduled-wake.integration.test.ts
+    - apps/worker/src/thread-diagnostics/storage.integration.test.ts
     - apps/worker/src/person-vm/production-disk-preprovision.integration.test.ts
     - apps/web/lib/d-entry/history-authority.integration.test.ts
     - apps/worker/src/person-vm/production-delete.integration.test.ts

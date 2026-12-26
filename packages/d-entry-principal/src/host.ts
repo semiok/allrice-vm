@@ -26,6 +26,7 @@ import type {} from '@deepseek-ai/dsh-client-connection';
 import type {} from '@deepseek-ai/dsh-api-gateway';
 import type {} from '@deepseek-ai/dsh-api-session-controller';
 import type {} from '@deepseek-ai/dsh-agent';
+import { chunkHasVisibleText } from '@deepseek-ai/dsh-llm';
 import { TYPERT_REMOTE as Native } from '@deepseek-ai/dsh-api-session-controller/remote';
 import { API_REMOTE_FORWARDED_EVENTS } from '@deepseek-ai/dsh-api-remotes';
 import type {
@@ -33,6 +34,7 @@ import type {
   SessionSummary,
 } from '@deepseek-ai/dsh-api-session-controller/types';
 import { appendPluginRecord } from '@deepseek-ai/dsh-session-store';
+import type { Session } from '@deepseek-ai/dsh-session';
 import type { SessionEvent, SessionId } from '@deepseek-ai/dsh-session/types';
 import { TYPERT_REMOTE as Access } from '@deepseek-ai/dsh-api-remote-access/remote';
 import {
@@ -1523,6 +1525,11 @@ class PrincipalService extends TypertRemoteService {
       write,
     );
   }
+  private readonly turnText = new WeakMap<
+    Session,
+    { start: number; seen: boolean }
+  >();
+
   constructor(
     private readonly hostContext: Context,
     private readonly config: HostConfig & {
@@ -1543,6 +1550,29 @@ class PrincipalService extends TypertRemoteService {
     };
     hostContext.on('api-session/added', catalogChanged);
     hostContext.on('api-session/removed', catalogChanged);
+    if (Array.isArray(config.profile)) {
+      hostContext.on(
+        'session/event',
+        (session, event) => {
+          const live = hostContext.get('sessions')?.get(session.id);
+          if (!live) return;
+          if (event.type === 'turn/start')
+            this.turnText.set(live, { start: event.seq, seen: false });
+          else if (event.type === 'turn/end') this.turnText.delete(live);
+        },
+        { global: true },
+      );
+      hostContext.on(
+        'agent/assistant-stream',
+        ({ agent, frame }) => {
+          if (frame.type !== 'chunk' || !chunkHasVisibleText(frame.chunk))
+            return;
+          const turn = this.turnText.get(agent.session);
+          if (turn) turn.seen = true;
+        },
+        { global: true },
+      );
+    }
     hostContext.effect(() => async () => {
       this.stopped = true;
       this.terminalStop.abort(closed());
@@ -2763,6 +2793,9 @@ class PrincipalService extends TypertRemoteService {
           { global: true },
         )
       : undefined;
+    const observedText = this.turnText.get(session);
+    const beforeFirstText =
+      observedText?.start === allriceTurnStart && !observedText.seen;
     let accepted: boolean;
     try {
       ({ accepted } = cancelReply.parse(
@@ -2788,6 +2821,8 @@ class PrincipalService extends TypertRemoteService {
       kind: 'page',
       endpoint: 'session/cancel',
       value: { accepted },
+      ...(accepted &&
+        beforeFirstText && { accountStopBeforeFirstText: true as const }),
       attachments: [],
     };
   }

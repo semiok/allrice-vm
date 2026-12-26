@@ -887,7 +887,7 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
         throw new PersonVmError('CLEANUP_INCOMPLETE');
       const executable = join(dirname(await findE2fsck()), 'debugfs');
       const exec = promisify(execFile);
-      const read = async (command: string) => {
+      const read = async (command: string, finalPath?: string) => {
         const { stdout, stderr } = await exec(
           executable,
           ['-R', command, work],
@@ -901,8 +901,23 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
             encoding: 'buffer',
           },
         );
-        if (!/^debugfs [0-9.]+ \(.*\)\s*$/.test(stderr.toString()))
+        const report =
+          /^debugfs [0-9.]+ \([^\r\n]*\)(?:\r?\n([\s\S]+))?$/u.exec(
+            stderr.toString().trimEnd(),
+          );
+        if (!report) throw new PersonVmError('CLEANUP_INCOMPLETE');
+        if (report[1]) {
+          // Only a missing final file permits the caller to try the other
+          // native journal format. Missing parents and disk errors fail closed.
+          // r1-exempt(external-text): Match the fixed e2fsprogs debugfs com_err text under LANG=C.UTF-8.
+          if (
+            finalPath !== undefined &&
+            stdout.length === 0 &&
+            report[1] === finalPath + ': File not found by ext2_lookup'
+          )
+            throw new PersonVmError('NOT_FOUND');
           throw new PersonVmError('CLEANUP_INCOMPLETE');
+        }
         return stdout;
       };
       const names = [
@@ -914,9 +929,12 @@ export class EncryptedPersonVmDisk implements PersonVmDiskPort {
       let path = '';
       for (const [index, name] of names.entries()) {
         path += '/' + name;
-        const metadata = (await read('stat ' + path)).toString();
+        const final = index === names.length - 1;
+        const metadata = (
+          await read('stat ' + path, final ? path : undefined)
+        ).toString();
         const type = /Type:\s+(\w+)/.exec(metadata)?.[1];
-        if (type !== (index === names.length - 1 ? 'regular' : 'directory'))
+        if (type !== (final ? 'regular' : 'directory'))
           throw new PersonVmError('CLEANUP_INCOMPLETE');
       }
       const value = await read('cat ' + path);
