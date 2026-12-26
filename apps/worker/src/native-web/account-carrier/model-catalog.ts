@@ -61,7 +61,7 @@ export function createAccountModelCatalog(
     const preferred = {
       provider: adapter.provider,
       model: adapter.model,
-      reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+      reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
     };
     const { choices, defaultModel, defaultReasoningEffort } = pin
       ? {
@@ -226,7 +226,7 @@ export function createAccountModelCatalog(
               {
                 provider: adapter.provider,
                 model: adapter.model,
-                reasoningEffort: adapter.modelInfo.reasoning?.defaultEffort,
+                reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
               },
             );
             const saved = await readDEntryAccountModelSelection(employee, tx);
