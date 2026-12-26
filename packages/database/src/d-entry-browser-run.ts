@@ -1271,7 +1271,13 @@ export async function finishDEntryBrowserAction(
   leaseToken: string,
   observation: BrowserObservation | null,
   db: Database = getDatabase(),
-  publish?: (tx: TransactionSql) => Promise<string>,
+  {
+    publish,
+    beforeStart = false,
+  }: {
+    publish?: (tx: TransactionSql) => Promise<string>;
+    beforeStart?: boolean;
+  } = {},
 ) {
   const { binding } = op.snapshot;
   const { scope } = binding.task;
@@ -1286,6 +1292,21 @@ export async function finishDEntryBrowserAction(
     await tx`select root_run_id from allrice_runtime_roots
       where root_run_id=${binding.task.rootRunId} and organization_id=${scope.organizationId}
         and workspace_id=${scope.workspaceId} for update`;
+    if (beforeStart) {
+      const [unstarted] =
+        await tx`select op.id from allrice_runtime_operations op
+        where op.id=${operationId} and op.root_run_id=${binding.task.rootRunId}
+          and op.run_id=${binding.task.runId} and op.organization_id=${scope.organizationId}
+          and op.workspace_id=${scope.workspaceId} and op.snapshot->'binding'=${tx.json(binding)}
+          and op.lease_token_hash=encode(sha256(convert_to(${leaseToken},'UTF8')),'hex')
+          and op.snapshot->>'status' in ('dispatched','cancel_requested','unknown')
+          and not exists (
+            select 1 from allrice_runtime_operation_events event
+            where event.operation_id=op.id and event.payload#>>'{signal,type}'='operation.started'
+          )
+        for update`;
+      if (!unstarted || observation || publish) throw denied();
+    }
     const [input] = await tx<{ created_at: Date }[]>`
       select created_at from allrice_browser_operation_inputs
       where operation_id=${operationId} and browser_workspace_id=${op.command.workspaceId}
@@ -1363,6 +1384,7 @@ export async function finishDEntryBrowserAction(
       where operation_id=${operationId}`;
     const recorded = await op.ledger.recordReceipt(receipt, tx);
     if (recorded.disposition !== 'applied') throw denied();
+    if (beforeStart) return null;
     const [meter] = await tx<
       {
         accounting_id: string;

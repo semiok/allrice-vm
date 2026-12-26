@@ -608,6 +608,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ['workspace', 'sidebar_login_revoked_handoff'] as const,
           ['workspace', 'sidebar_continuation'] as const,
           ['workspace', 'sidebar_continuation_revoked_approval'] as const,
+          ['workspace', 'sidebar_live_revoked_approval'] as const,
           ['workspace', 'screenshot_stage_recovery'] as const,
         ]
       : []),
@@ -643,8 +644,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
       const renameFirst = outcome === 'sidebar_login_rename_first';
       const revokeOpeningApproval =
         outcome === 'sidebar_continuation_revoked_approval';
+      const revokeLiveApproval = outcome === 'sidebar_live_revoked_approval';
       const continuing =
-        outcome === 'sidebar_continuation' || revokeOpeningApproval;
+        outcome === 'sidebar_continuation' ||
+        revokeOpeningApproval ||
+        revokeLiveApproval;
       const sidebarLogin =
         outcome === 'sidebar_login' ||
         renameFirst ||
@@ -4084,10 +4088,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               let notice: string | undefined;
               let viewportRevision = 0;
               let seq = 0;
-              let acknowledged: { seq: number; failed?: boolean } | undefined;
+              let acknowledged:
+                | {
+                    seq: number;
+                    failed?: boolean;
+                    viewport?: { viewportRevision: number };
+                  }
+                | undefined;
               socket.on('message', (data, binary) => {
                 if (binary) {
-                  if (Buffer.isBuffer(data)) frame ??= data;
+                  if (Buffer.isBuffer(data)) frame = data;
                   return;
                 }
                 const message = JSON.parse(data.toString());
@@ -4097,7 +4107,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                     viewportRevision = message.viewport.viewportRevision;
                 }
                 if (message.kind === 'notice') notice = message.code;
-                if (message.kind === 'ack') acknowledged = message;
+                if (message.kind === 'ack') {
+                  acknowledged = message;
+                  if (message.viewport)
+                    viewportRevision = message.viewport.viewportRevision;
+                }
               });
               await once(socket, 'open');
               socket.on('error', () => {});
@@ -4120,6 +4134,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   );
                   await expect.poll(() => acknowledged?.seq).toBe(seq);
                   expect(acknowledged?.failed).toBeUndefined();
+                  return acknowledged;
                 },
                 control(
                   action: SidebarBrowserControl['action'],
@@ -4224,6 +4239,25 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             expect(await afterLogin.json()).toMatchObject({
               view: { id: safe.id, mode: 'agent', fence: safe.control_fence },
             });
+            if (revokeLiveApproval) {
+              releasePhysical.resolve();
+              await verifyFrameWithdrawal(
+                targetQuery(safe.control_fence),
+                safe.id,
+                () =>
+                  revokeRuntimeActionApproval(
+                    f.context,
+                    openingApproval!.approvalId,
+                    db,
+                  ),
+              );
+              await expect
+                .poll(async () => (await workspace())?.stopped_at, {
+                  timeout: 6000,
+                })
+                .toBeInstanceOf(Date);
+              return;
+            }
             if (continuing) {
               await updateWorkAutomation(
                 f.context,
@@ -4443,6 +4477,17 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               const takeover = (await workspace())!;
               const secondHuman = await attach(takeover.control_fence, 'human');
               await expect.poll(secondHuman.frame).toBeDefined();
+              const beforeZoom = secondHuman.frame()!.readUInt32BE(4);
+              const zoom = await secondHuman.input({
+                type: 'zoom',
+                scale: 1.25,
+              });
+              expect(zoom?.viewport?.viewportRevision).toBe(beforeZoom + 1);
+              await expect
+                .poll(() => secondHuman.frame()?.readUInt32BE(4) ?? 0, {
+                  timeout: 4000,
+                })
+                .toBeGreaterThan(beforeZoom);
               secondHuman.control('return');
               await expect
                 .poll(async () => (await workspace())?.state)
@@ -4724,6 +4769,31 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   },
                 }),
               ).rejects.toThrow('browser_authority_unavailable');
+              const createAction = dEntryBrowserRuns.createDEntryBrowserAction;
+              const startFailure = vi
+                .spyOn(dEntryBrowserRuns, 'createDEntryBrowserAction')
+                .mockImplementationOnce(async (...args) => {
+                  const action = await createAction(...args);
+                  vi.spyOn(
+                    action.ledger,
+                    'startOperation',
+                  ).mockRejectedValueOnce(Error('Action did not start'));
+                  return action;
+                });
+              try {
+                const start = await followUp.call(
+                  observe(returned.control_fence),
+                );
+                await expect(start()).rejects.toThrow('Action did not start');
+              } finally {
+                startFailure.mockRestore();
+              }
+              expect(
+                await db`select o.snapshot->>'status' status,i.receipt#>>'{signal,type}' signal
+                from allrice_browser_operation_inputs i join allrice_runtime_operations o on o.id=i.operation_id
+                where i.browser_workspace_id=${safe.id} and o.run_id=${followUp.id}`,
+              ).toEqual([{ status: 'canceled', signal: 'operation.stopped' }]);
+              expect(browser.isConnected()).toBe(true);
               const fresh = (await (
                 await followUp.call(observe(returned.control_fence))
               )()) as {
@@ -4762,7 +4832,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await db`select o.run_id from allrice_browser_operation_inputs i
                 join allrice_runtime_operations o on o.id=i.operation_id
                 where i.browser_workspace_id=${safe.id} and o.run_id=${followUp.id}`,
-              ).toHaveLength(3);
+              ).toHaveLength(4);
 
               const close = followUp.nativeCall({
                 command: 'close',
@@ -4821,6 +4891,16 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 await db`select request_id from allrice_browser_control_requests
                 where workspace_id=${safe.id} and request->>'command'='close'`,
               ).toHaveLength(1);
+              await revokeRuntimeActionApproval(
+                f.context,
+                openingApproval!.approvalId,
+                db,
+              );
+              const closedStatus = await direct(statusQuery);
+              expect(closedStatus.status).toBe(200);
+              expect(await closedStatus.json()).toMatchObject({
+                view: { mode: 'closed' },
+              });
               await expect(
                 hasUnfinishedDEntryHostToolOperations(f.initial, db),
               ).resolves.toBe(false);

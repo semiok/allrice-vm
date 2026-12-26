@@ -6,6 +6,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { chromium, type Browser } from 'playwright-core';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import { BrowserProfileSchema } from '@allrice/contracts';
+import { deferred } from '../d-entry/native-entry.fixture.js';
 import {
   attachControlledContext,
   startBrowserControlDriver,
@@ -79,7 +80,7 @@ suite(
 
         // Inspect the real blank document before making any outbound request.
         const stop = new AbortController();
-        const locale = Promise.withResolvers<string[]>();
+        const locale = deferred<string[]>();
         launch.mockImplementationOnce(async (options) => {
           const child = await launchChromium(options);
           browsers.push(child);
@@ -342,7 +343,7 @@ suite(
           driver.perform({ type: 'click', elementId: target.id }, before),
         ).rejects.toThrow('BROWSER_OBSERVATION_STALE');
         expect(driver.viewportSize()).toEqual({ width: 390, height: 780 });
-        const frame = Promise.withResolvers<{
+        const frame = deferred<{
           data: Buffer;
           viewportWidth: number;
           viewportHeight: number;

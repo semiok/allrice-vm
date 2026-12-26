@@ -59,9 +59,10 @@ const maximumReplies = 8;
 
 function inputAcknowledgment(frame) {
   try {
-    const { kind, seq, failed } = JSON.parse(frame.toString());
+    const { kind, seq, failed, viewport } = JSON.parse(frame.toString());
     if (
       kind === 'ack' &&
+      viewport === undefined &&
       Number.isInteger(seq) &&
       seq > 0 &&
       seq <= 0xffffffff &&
@@ -480,8 +481,8 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
               latestFrame = frame;
             } else {
               if (frame.length > sidebarBrowserPayloadBytes) return stop();
-              // Input ACKs carry only the caller's sequence and error bit.
-              // Release them without waiting behind protected screen data.
+              // Plain input ACKs carry only the caller's sequence and error
+              // bit. Zoom's geometry ACK needs the same witness as frames.
               const ack = inputAcknowledgment(frame);
               if (ack) {
                 if (

@@ -11,6 +11,7 @@ import { DataAccessError } from './data-access-error.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
 import {
   dEntryBrowserContinuations,
+  dEntryBrowserOpeningPolicy,
   lockDEntryBrowserOpeningPolicies,
 } from './d-entry-browser-continuation.ts';
 import {
@@ -103,7 +104,7 @@ function sidebarBrowserRowQuery(
     and o.id is not null and o.snapshot->>'cancelRequestId' is null`;
   const live = db`
     (${authority}) and t.status='running'
-    and (r.state='running' or continuing.id is not null)
+    and ((r.state='running' and ${dEntryBrowserOpeningPolicy(db, db`o`)}) or continuing.id is not null)
     and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()
     and coalesce(t.started_at,clock_timestamp())+execution.timeout_seconds*interval '1 second'>clock_timestamp()`;
   const queued = db`
@@ -192,6 +193,7 @@ function sidebarBrowserRowQuery(
       and e.payload#>>'{session,employeeInstanceId}'=${identity.employeeInstanceId}
       and e.payload#>>'{session,preset,employeeVersionId}'=${identity.employeeVersionId}
       and e.payload#>>'{session,parentNativeSessionId}' is null
+      and (w.stopped_at is null or (g.enabled and g.revoked_at is null and g.version=w.grant_version))
       ${
         target
           ? db`and w.id=${target.id} and w.control_fence=${target.fence}
@@ -368,7 +370,7 @@ export async function lockDEntrySidebarFrameTargets(
         and g.enabled and g.revoked_at is null and g.transport='cloud'
         and g.profile->>'network' is distinct from 'local_sites'`;
   const visible = (pin: boolean) => tx`
-    select f.position,case when r.state='succeeded' then o.id end operation_id from ${pin ? tx`authorized_frames` : tx`missing`} f
+    select f.position,o.id as operation_id from ${pin ? tx`authorized_frames` : tx`missing`} f
     join ${pin ? tx`grants` : tx`grant_candidates`} g
       on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
       and g.organization_id=f.organization_id and g.workspace_id=f.workspace_id
@@ -539,6 +541,10 @@ export async function lockDEntrySidebarBrowserView(
   target: Pick<SidebarBrowserBinding, 'id' | 'fence'> | undefined,
   tx: TransactionSql,
 ) {
+  const stale = () =>
+    target
+      ? new DataAccessError('not_found')
+      : Error('BROWSER_VIEW_REFRESH_REQUIRED');
   const [grant] = await tx<{ id: string }[]>`
     select g.id from allrice_browser_control_grants g
     join allrice_browser_workspaces w on w.grant_id=g.id
@@ -548,9 +554,9 @@ export async function lockDEntrySidebarBrowserView(
       and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id and g.owner_id=w.owner_id
       and g.version=w.grant_version and g.enabled and g.revoked_at is null
     for share of g nowait`;
-  if (!grant) throw new DataAccessError('not_found');
-  const [current] = await tx<{ operation_id: string | null }[]>`
-    select case when r.state='succeeded' then o.id end as operation_id
+  if (!grant) throw stale();
+  const [current] = await tx<{ operation_id: string }[]>`
+    select o.id as operation_id
     from allrice_browser_workspaces w
     join allrice_browser_control_grants g on g.id=w.grant_id
     join allrice_execution_targets t on t.id=g.target_id
@@ -562,12 +568,12 @@ export async function lockDEntrySidebarBrowserView(
       and w.organization_id=${identity.organizationId} and w.session_id=${identity.threadId}
       and t.state<>'revoked'
     for share of w, t, task, r, o nowait`;
-  if (!current) throw new DataAccessError('not_found');
-  if (current.operation_id) {
+  if (!current) throw stale();
+  if (view.mode === 'agent' || view.mode === 'human' || view.mode === 'login') {
     const [policy] = await lockDEntryBrowserOpeningPolicies(tx, [
       current.operation_id,
     ]);
-    if (!policy?.allowed || policy.busy) throw new DataAccessError('not_found');
+    if (!policy?.allowed || policy.busy) throw stale();
   }
   const latest = await readCurrentSidebarBrowser(
     identity,
@@ -576,7 +582,7 @@ export async function lockDEntrySidebarBrowserView(
     tx,
   );
   if (JSON.stringify(latest?.observed?.view) !== JSON.stringify(view))
-    throw new DataAccessError('not_found');
+    throw stale();
 }
 
 function describeSidebarBrowser(row: Row) {

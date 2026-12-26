@@ -1,5 +1,8 @@
 import type { Context } from '@deepseek-ai/cordis';
-import type { DEntryDraftSkill } from '@allrice/contracts';
+import {
+  DEntryPromptRequestIdSchema,
+  type DEntryDraftSkill,
+} from '@allrice/contracts';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
 import type {
   SessionEventSource,
@@ -29,6 +32,7 @@ import {
   accountFirstPromptCheckingNoticeDelayMs,
   accountFirstPromptDisplayPhase,
   accountPromptRetirementNotice,
+  readAccountPromptReceipt,
   type AccountFirstPromptTracker,
 } from '../../../apps/web/lib/d-entry/account-first-prompt';
 import { markAccountRootTiming } from '../../../apps/web/lib/d-entry/account-workbench-timing';
@@ -109,7 +113,13 @@ type ConversationSendServiceLike = {
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
 };
 
-type IndependentSend = { requestId?: string; unconfirmed?: boolean };
+type IndependentSend = {
+  fingerprint: string;
+  requestId?: string;
+  unconfirmed?: boolean;
+  remember?(requestId: string): void;
+};
+type BrowserReceiptScope = Parameters<typeof readAccountPromptReceipt>[0];
 const independentSends = new WeakMap<AbortSignal, IndependentSend>();
 const browserSubmissions = new WeakMap<SessionFace, IndependentSend>();
 
@@ -130,6 +140,58 @@ function isUnconfirmedBrowserSend(result: unknown, requestId: string) {
   );
 }
 
+function pendingBrowserReceipt(
+  key: string | undefined,
+): IndependentSend | undefined {
+  try {
+    if (!key) return;
+    const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    if (
+      !value ||
+      typeof value !== 'object' ||
+      !('requestId' in value) ||
+      !('fingerprint' in value)
+    )
+      return;
+    const request = DEntryPromptRequestIdSchema.safeParse(value.requestId);
+    if (request.success && typeof value.fingerprint === 'string')
+      return {
+        requestId: request.data,
+        fingerprint: value.fingerprint,
+        unconfirmed: true,
+      };
+  } catch {
+    // Storage can be unavailable in a restricted browser. The mounted
+    // session still retains any pending receipt in memory.
+  }
+}
+
+function rememberBrowserReceipt(
+  key: string | undefined,
+  fingerprint: string,
+  requestId: string,
+) {
+  if (!key) return;
+  try {
+    sessionStorage.setItem(key, JSON.stringify({ fingerprint, requestId }));
+  } catch {
+    // In-memory receipt tracking remains available.
+  }
+}
+
+function clearBrowserReceipt(
+  key: string | undefined,
+  requestId: string | undefined,
+) {
+  if (!key || !requestId) return;
+  try {
+    if (pendingBrowserReceipt(key)?.requestId === requestId)
+      sessionStorage.removeItem(key);
+  } catch {
+    // Do not change submit outcomes because storage is unavailable.
+  }
+}
+
 /** A request confirmed outside the Composer still uses the native Host
  * submission and its receipt. Its signal identifies a separate draft. */
 export async function submitEmployeeSessionRequest(
@@ -138,23 +200,71 @@ export async function submitEmployeeSessionRequest(
   text: string,
   authority: AbortSignal,
   eventSource?: SessionEventSource,
+  scope?: BrowserReceiptScope,
 ) {
-  const existing = browserSubmissions.get(session);
+  const fingerprint = Array.from(
+    new Uint8Array(
+      await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text)),
+    ),
+    (byte) => byte.toString(16).padStart(2, '0'),
+  ).join('');
+  authority.throwIfAborted();
+  const key =
+    scope &&
+    JSON.stringify([
+      'allrice-browser-request',
+      scope.organizationId,
+      scope.workspaceId,
+      scope.personId,
+      scope.loginSessionId,
+      scope.threadId,
+    ]);
+  const existing =
+    browserSubmissions.get(session) ?? pendingBrowserReceipt(key);
   if (existing) {
     if (!existing.unconfirmed || !existing.requestId)
       return { kind: 'error' as const, text: '正在提交打开请求，请稍候。' };
-    const confirmation = readNativeFirstPrompt(eventSource, existing.requestId);
-    if (!confirmation || confirmation === 'paged-out')
-      return { kind: 'pending' as const, requestId: existing.requestId };
-    browserSubmissions.delete(session);
-    return confirmation === 'stopped'
-      ? { kind: 'error' as const, text: '打开浏览器的请求已取消。' }
-      : { kind: 'success' as const };
+    const { requestId } = existing;
+    const confirmation = readNativeFirstPrompt(eventSource, requestId);
+    let rejected = confirmation === 'stopped';
+    let accepted = Boolean(
+      confirmation && confirmation !== 'paged-out' && !rejected,
+    );
+    if (scope && !rejected && !accepted) {
+      const current = await readAccountPromptReceipt(
+        scope,
+        requestId,
+        AbortSignal.any([authority, AbortSignal.timeout(5000)]),
+      ).catch(() => undefined);
+      authority.throwIfAborted();
+      const receipt = current?.receipt;
+      rejected = receipt?.state === 'cancelled' || receipt?.state === 'failed';
+      accepted = Boolean(receipt?.nativeAccepted && !rejected);
+    }
+    if (!accepted && !rejected) return { kind: 'pending' as const, requestId };
+    if (browserSubmissions.get(session)?.requestId === requestId)
+      browserSubmissions.delete(session);
+    clearBrowserReceipt(key, requestId);
+    if (rejected)
+      return {
+        kind: 'error' as const,
+        text: '原打开请求已结束，可以重新提交网址。',
+      };
+    if (existing.fingerprint !== fingerprint)
+      return {
+        kind: 'error' as const,
+        text: '原网址的打开请求已受理，请确认当前网址后重新提交。',
+      };
+    return { kind: 'success' as const };
   }
   const sender = conversation as typeof conversation &
     Pick<ConversationController, 'sendSession'>;
   const signal = AbortSignal.any([authority]);
-  const submission: IndependentSend = {};
+  const submission: IndependentSend = {
+    fingerprint,
+    remember: (requestId) =>
+      rememberBrowserReceipt(key, fingerprint, requestId),
+  };
   independentSends.set(signal, submission);
   browserSubmissions.set(session, submission);
   try {
@@ -169,7 +279,10 @@ export async function submitEmployeeSessionRequest(
     throw error;
   } finally {
     independentSends.delete(signal);
-    if (!submission.unconfirmed) browserSubmissions.delete(session);
+    if (!submission.unconfirmed) {
+      clearBrowserReceipt(key, submission.requestId);
+      browserSubmissions.delete(session);
+    }
   }
 }
 
@@ -607,6 +720,10 @@ export function bindCancelledQueuedPromptConvergence(
                 refreshers?.get(sessionId)?.scheduleEnqueueBurst(requestId);
               }
               promptStarted = true;
+              if (independent && requestId) {
+                independent.requestId = requestId;
+                independent.remember?.(requestId);
+              }
               try {
                 const result: unknown = await target.prompt(...promptArgs);
                 if (

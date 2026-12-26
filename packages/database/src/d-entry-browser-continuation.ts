@@ -21,7 +21,11 @@ type Scope = {
 
 // The opening is a governed cloud.browser.act. Member automation is
 // captured on the operation. An existing exact approval remains binding.
-function openingPolicy(sql: ISql, pinned = false) {
+export function dEntryBrowserOpeningPolicy(
+  sql: ISql,
+  operation = sql`op`,
+  pinned = false,
+) {
   const controls = pinned
     ? sql`pinned_controls`
     : sql`allrice_runtime_policy_controls`;
@@ -30,7 +34,7 @@ function openingPolicy(sql: ISql, pinned = false) {
     : sql`allrice_approval_requests`;
   return sql`exists (
     select 1 from ${controls} p
-    where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id
+    where p.organization_id=${operation}.organization_id and p.workspace_id=${operation}.workspace_id
       and p.controls->'version'=to_jsonb(p.version)
       and p.controls @> '{"enabled":true,"mode":"execute"}'::jsonb
       and not p.controls->'rules' @> '[{"action":"cloud.browser.act","effect":"deny"}]'::jsonb
@@ -38,17 +42,17 @@ function openingPolicy(sql: ISql, pinned = false) {
         or p.controls->'rules' @> '[{"action":"cloud.browser.act","effect":"ask"}]'::jsonb)
       and (
         select case when count(*)=0 then
-          coalesce(op.member_automation#>'{settings,cloud}'='true'::jsonb,false)
+          coalesce(${operation}.member_automation#>'{settings,cloud}'='true'::jsonb,false)
         when count(*)=1 then coalesce(bool_and(
           a.status='approved' and a.runtime_control_version=p.version
           and a.runtime_revoked_at is null and a.runtime_consumed_at is not null
           and a.runtime_expires_at>clock_timestamp()
-          and a.runtime_request->'binding'=op.snapshot->'binding'
+          and a.runtime_request->'binding'=${operation}.snapshot->'binding'
           and a.runtime_response->>'decision'='approved'
         ),false) else false end
         from ${approvals} a
-        where a.organization_id=op.organization_id and a.workspace_id=op.workspace_id
-          and a.resource_type='runtime_operation' and a.resource_id=op.id
+        where a.organization_id=${operation}.organization_id and a.workspace_id=${operation}.workspace_id
+          and a.resource_type='runtime_operation' and a.resource_id=${operation}.id
       )
   )`;
 }
@@ -77,7 +81,7 @@ export async function lockDEntryBrowserOpeningPolicies(
       select a.* from allrice_approval_requests a join approvals on approvals.id=a.id
       order by a.id for share of a skip locked
     )
-    select op.id,${openingPolicy(tx, true)} as allowed,
+    select op.id,${dEntryBrowserOpeningPolicy(tx, tx`op`, true)} as allowed,
       (not exists (select 1 from pinned_controls p
         where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id)
       or exists (
@@ -207,7 +211,7 @@ export function dEntryBrowserContinuations(
         and input.payload->>'workspaceId'=bw.id::text and input.payload->>'profileId'=bw.profile_id::text
         and input.payload#>>'{action,url}'=bw.execution_context#>>'{arguments,url}'
         and task.tool_call_id=opening.payload->>'callId'
-        and ${openingPolicy(sql)}
+        and ${dEntryBrowserOpeningPolicy(sql)}
         and not exists (select 1 from allrice_cloud_execution_attempts cloud
           where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null)
         and (

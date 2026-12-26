@@ -244,6 +244,13 @@ function SidebarBrowserPane({
       `请在云端浏览器中打开 ${url}，保持页面打开，交由我操作。`,
       authority,
       sessionBinding?.eventSource,
+      snapshot.loginSessionId && snapshot.files.viewerId
+        ? {
+            ...browser.selection,
+            loginSessionId: snapshot.loginSessionId,
+            personId: snapshot.files.viewerId,
+          }
+        : undefined,
     );
   };
   return (
