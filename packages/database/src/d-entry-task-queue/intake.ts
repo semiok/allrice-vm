@@ -177,6 +177,7 @@ type FirstPromptProjection = {
   state: DEntryTaskQueueState;
   nativeAccepted: boolean;
   nativeNotAccepted: true | null;
+  canDismissUnconfirmed: true | null;
   text: string;
 };
 
@@ -192,6 +193,7 @@ function firstPromptSql(
         select first.request_id as "requestId", first.state,
           first.native_accepted as "nativeAccepted",
           nullif(first.native_prompt_not_accepted, false) as "nativeNotAccepted",
+          nullif(first.can_dismiss, false) as "canDismissUnconfirmed",
           left(coalesce((select string_agg(part->>'text', E'\\n' order by ord)
             from jsonb_array_elements(case
               when jsonb_typeof(first.content)='array' then first.content
@@ -200,7 +202,8 @@ function firstPromptSql(
         from (
           select q.request_id, q.state, ${nativePromptAccepted(tx)} as native_accepted,
             q.vm_id, q.native_session_id,
-            q.input->'request'->'content' as content, q.native_prompt_not_accepted
+            q.input->'request'->'content' as content, q.native_prompt_not_accepted,
+            (${closedUnconfirmedPrompt(tx)}) as can_dismiss
           from allrice_d_entry_task_queue q
           where q.thread_id=${thread} and ${promptPosition(tx)}
             and q.login_session_id=${context.sessionId} and ${visible(tx, context)}
@@ -1597,6 +1600,8 @@ export function createIntakeMethods(
             firstPrompt: {
               ...firstPrompt,
               nativeNotAccepted: firstPrompt.nativeNotAccepted ?? undefined,
+              canDismissUnconfirmed:
+                firstPrompt.canDismissUnconfirmed ?? undefined,
             },
           }),
           tasks: page.map((row) => {

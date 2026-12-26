@@ -135,11 +135,7 @@ async function handle(
       const prompt = DEntryPromptRequestIdSchema.safeParse(
         params.get('requestId'),
       );
-      if (
-        !thread.success ||
-        !prompt.success ||
-        (action === 'dismiss-unconfirmed' && !proofEmployee)
-      )
+      if (!thread.success || !prompt.success)
         return errorResponse(400, 'invalid_prompt_receipt');
       await protectThread(thread.data, true);
       await retryPgConcurrency(

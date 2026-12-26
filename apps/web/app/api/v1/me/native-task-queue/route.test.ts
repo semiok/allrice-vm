@@ -196,7 +196,7 @@ describe('current account queue HTTP adapter', () => {
         new URLSearchParams({
           threadId,
           ...(mode !== 'thread' && { requestId }),
-          ...((mode === 'digest' || mode === 'dismiss-unconfirmed') && {
+          ...(mode === 'digest' && {
             employeeInstanceId,
             includeTextDigest: '1',
           }),

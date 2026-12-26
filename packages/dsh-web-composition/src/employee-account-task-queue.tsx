@@ -1359,14 +1359,23 @@ export function bindEmployeeAccountTaskQueue(
                     size="sm"
                     onClick={() =>
                       void firstPrompt
-                        .reconcile(active.root, active.signal, true)
+                        .reconcile(
+                          active.root,
+                          active.signal,
+                          localPrompt?.canDismissUnconfirmed
+                            ? 'dismiss-unconfirmed'
+                            : 'retire-unrecorded',
+                        )
+                        .then(() => refreshNow())
                         .catch(() => {
                           if (!active.signal.aborted)
                             notify?.('error', accountPromptRetirementNotice);
                         })
                     }
                   >
-                    撤销尚未受理的提交
+                    {localPrompt?.canDismissUnconfirmed
+                      ? '结束核对原请求'
+                      : '撤销尚未受理的提交'}
                   </Button>
                 )}
               </StatusNotice>

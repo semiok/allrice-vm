@@ -736,6 +736,13 @@ suite('A4 replay of rows persisted before the queue split', () => {
     expect(await live.closeUnconfirmedDispatch(host, blankDispatch!)).toBe(
       true,
     );
+    expect(
+      (await live.read(freshContext, undefined, blank.threadId)).firstPrompt,
+    ).toMatchObject({
+      requestId: blankRequest,
+      nativeAccepted: false,
+      canDismissUnconfirmed: true,
+    });
     const next = randomUUID();
     expect(await enqueueBlank(next)).toMatchObject({
       id: blankTicket.id,
