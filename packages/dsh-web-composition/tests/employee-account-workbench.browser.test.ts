@@ -4633,7 +4633,10 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                 },
                 async rpc(login, input, signal) {
                   // Keep the same publication proof as the production owner.
-                  if (input.endpoint === 'session/selectModel')
+                  if (
+                    input.endpoint === 'models/catalog' ||
+                    input.endpoint === 'session/selectModel'
+                  )
                     await carrier.assertCurrent(login, signal);
                   return carrier.rpc(login, input, signal);
                 },
@@ -5549,6 +5552,20 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
                       String(revision),
                     );
                 }
+                if (
+                  operation === 'rpc' &&
+                  fields.endpoint === 'models/catalog' &&
+                  result.ok &&
+                  recordReply.safeParse(JSON.parse(bytes.toString('utf8'))).data
+                    ?.result.ok
+                ) {
+                  browserModelPublication = bindBrowserReply(
+                    new Request(url),
+                    result,
+                    { context },
+                    fields,
+                  );
+                }
                 return send(bytes, contentType, result.status);
               }
               return send('{}', 'application/json', 403);
@@ -5594,6 +5611,7 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
             }),
           });
           let browserModelCatalog: unknown;
+          let browserModelPublication: ReturnType<typeof bindBrowserReply>;
           const binaryPreviewReply = z.object({
             attachments: z.tuple([
               z.object({
@@ -11388,6 +11406,15 @@ suite.skipIf(process.env.ALLRICE_RUN_DB_INTEGRATION !== '1')(
               { cause },
             );
           });
+          const provenCodex = browserModelPublication?.sources
+            .flatMap(({ modelRoutes }) => modelRoutes ?? [])
+            .find((route) => route.connectionId === connectionId);
+          expect(provenCodex).toMatchObject({
+            provider: 'openai-codex',
+            model: 'gpt-6.2-sol',
+            efforts: ['high'],
+          });
+          expect(provenCodex?.defaultEffort).toBeUndefined();
           await openModelChoices();
           await officialChoice.waitFor();
           expect(

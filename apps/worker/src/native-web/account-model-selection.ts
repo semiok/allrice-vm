@@ -383,7 +383,11 @@ export async function readAccountModelChoices(
     // A retained picker displays High even when its connection has another default.
     modelRoutes: option.platformApi
       ? choices
-      : choices.map(({ defaultEffort: _pickerDefault, ...route }) => route),
+      : choices.map((choice) => {
+          const route = { ...choice };
+          delete route.defaultEffort;
+          return route;
+        }),
     defaultModel,
     defaultReasoningEffort:
       defaultModel && selectedEffort(defaultModel, preferred),
