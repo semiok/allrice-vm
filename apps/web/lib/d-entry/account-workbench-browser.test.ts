@@ -5752,7 +5752,7 @@ it('holds the original receipt identity after another tab retries', async () => 
     await tracker.dispatch(root, originalId, 'prompt-rpc', sent);
     await second.workbench.blankCreationIntent!(rebound);
     expect(scoped.read(rebound)?.requestId).toBe(originalId);
-    await tracker.reconcile(root, first.workbench.signal, true);
+    await tracker.reconcile(root, first.workbench.signal, 'retire-unrecorded');
     expect(tracker.begin(root, retryId, '新的问题')).toBe(true);
     await tracker.dispatch(root, retryId, 'prompt-rpc', sent);
     await scoped.reconcile(rebound, second.workbench.signal);
