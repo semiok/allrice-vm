@@ -46,6 +46,69 @@ export const nativeConversation = (page: Page) =>
     '[data-conversation-content][data-conversation-variant="main"][data-conversation-session]',
   );
 
+async function expectShortGuideCard(card: Locator, draft: string) {
+  const geometry = await card.evaluate((button) => {
+    const scroll = button.closest<HTMLElement>('[data-allrice-guide-scroll]')!;
+    const area = scroll.getBoundingClientRect();
+    const before = button.getBoundingClientRect();
+    if (area.height > 0) {
+      scroll.scrollBy({
+        top: before.y + before.height / 2 - area.y - area.height / 2,
+        behavior: 'instant',
+      });
+    }
+    const rect = button.getBoundingClientRect();
+    const hit = document.elementFromPoint(
+      rect.x + rect.width / 2,
+      rect.y + rect.height / 2,
+    );
+    const usableHeight = area.height > 0;
+    const clickable = button.contains(hit);
+    const chain = [];
+    if (!usableHeight || !clickable) {
+      for (
+        let node: HTMLElement | null = scroll;
+        node;
+        node = node.parentElement
+      ) {
+        const style = getComputedStyle(node);
+        chain.push({
+          element:
+            node.getAttribute('data-slot') || node.className || node.tagName,
+          box: node.getBoundingClientRect().toJSON(),
+          display: style.display,
+          flex: style.flex,
+          minHeight: style.minHeight,
+          overflowY: style.overflowY,
+          scrollHeight: node.scrollHeight,
+          scrollTop: node.scrollTop,
+        });
+      }
+    }
+    return {
+      usableHeight,
+      clickable,
+      area: area.toJSON(),
+      card: rect.toJSON(),
+      hit: hit
+        ? { tag: hit.tagName.toLowerCase(), class: hit.getAttribute('class') }
+        : null,
+      composer: button
+        .closest('[data-conversation-content]')
+        ?.querySelector('[data-composer-card]')
+        ?.getBoundingClientRect()
+        .toJSON(),
+      chain,
+    };
+  });
+  const { usableHeight, clickable } = geometry;
+  expect(
+    { usableHeight, clickable },
+    `${draft} ${JSON.stringify(geometry)}`,
+  ).toEqual({ usableHeight: true, clickable: true });
+  return geometry;
+}
+
 export async function verifyDraftComposerParity(
   page: Page,
   options: {
@@ -355,35 +418,27 @@ export async function verifyDraftComposerParity(
           await page.setViewportSize({ width: 390, height: 360 });
           try {
             const lastCard = guide.locator('[data-guide-page]').last();
-            // The mobile viewport and the guide's scroll area settle on browser
-            // frames after the resize. Require a usable scroll area and hit target.
-            await expect
-              .poll(
-                () =>
-                  lastCard.evaluate((card) => {
-                    const scroll = card.closest<HTMLElement>(
-                      '[data-allrice-guide-scroll]',
-                    )!;
-                    const area = scroll.getBoundingClientRect();
-                    if (area.height <= 0) return false;
-                    const button = card.getBoundingClientRect();
-                    scroll.scrollBy({
-                      top:
-                        button.y + button.height / 2 - area.y - area.height / 2,
-                      behavior: 'instant',
-                    });
-                    const { x, y, width, height } =
-                      card.getBoundingClientRect();
-                    return card.contains(
-                      document.elementFromPoint(x + width / 2, y + height / 2),
-                    );
-                  }),
-                { timeout: 8_000 },
-              )
-              .toBe(true);
+            const empty = await expectShortGuideCard(lastCard, 'empty draft');
             await lastCard.click();
             await back.waitFor();
             await back.click();
+
+            const text = states[2]!.text;
+            await editor.fill(text);
+            await expect.poll(() => editor.innerText()).toBe(text);
+            const filled = await expectShortGuideCard(
+              lastCard,
+              'multiline draft',
+            );
+            await lastCard.click();
+            await back.waitFor();
+            await back.click();
+            await clearGuideDraft(editor);
+
+            console.info(
+              'A8 390x360 guide geometry',
+              JSON.stringify({ empty, filled }),
+            );
           } finally {
             await page.setViewportSize(mobile);
           }

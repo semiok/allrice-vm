@@ -396,6 +396,20 @@
     padding-bottom: env(safe-area-inset-bottom);
   }
 
+  /* Reserve room for the header, a compact guide card and the composer chrome.
+   * DSH keeps long drafts scrollable inside the native editor. */
+  .workbenchShell
+    :global(
+      [data-conversation-content][data-content-phase='hero']
+        [data-composer-seat]:has([data-allrice-guide-scroll])
+    ) {
+    --dsh-composer-text-max-height: clamp(
+      48px,
+      calc(var(--ar-viewport-height, 100dvh) - 264px),
+      336px
+    );
+  }
+
   .workbenchShell :global([data-composer-seat]:has([data-child-readonly])) {
     background-color: var(--dsw-alias-bg-base);
   }
