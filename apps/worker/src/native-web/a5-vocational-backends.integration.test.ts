@@ -113,6 +113,7 @@ import {
   revokeRuntimeActionApproval,
   updateWorkAutomation,
   withDEntryBusinessAuthority,
+  withDEntryLoginHttpPublication,
   withEmployeeFileMentions,
   withRetryableTransaction,
   type DEntryTaskClaim,
@@ -3675,38 +3676,97 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               );
             const rollback = Error('read-only authority fixture rollback');
             if (!continuing) {
-              // Join the heartbeat released by the rename, then drop its lock
-              // before either publication probe acquires any authority rows.
-              await db.begin(async (tx) => {
-                await tx`set local lock_timeout='2s'`;
-                const [operation] = await tx`
-                  select o.id from allrice_runtime_operations o
-                  join allrice_browser_workspaces w on o.id=(w.execution_context->>'operationId')::uuid
-                  where w.id=${paused.id} for share of o`;
-                expect(operation?.id).toBeTruthy();
+              const query = new URLSearchParams({
+                organizationId,
+                ...selection,
+                id: paused.id,
+                fence: String(paused.control_fence),
               });
-              await expect(
-                withRetryableTransaction(
-                  db,
-                  (tx) =>
-                    lockDEntrySidebarBrowserView(
-                      pausedIdentity,
-                      f.context.sessionId!,
-                      authorized!.view,
-                      pausedTarget,
-                      tx,
+              const publishView = await withDEntryLoginHttpPublication(
+                async (current) => {
+                  const response = await readDirect(
+                    new Request(
+                      `http://127.0.0.1/api/v1/d-entry/sidebar-browser?${query}`,
+                      {
+                        headers: { cookie: `allrice_session=${f.login.token}` },
+                      },
                     ),
-                  { site: 'sidebar-browser-view-fixture' },
-                ),
-              ).resolves.toBeUndefined();
-              await expect
-                .poll(() =>
+                  );
+                  expect(response.status).toBe(200);
+                  expect(await response.json()).toEqual({
+                    view: authorized!.view,
+                  });
+                  const publish = current()?.publish;
+                  if (!publish) throw Error('Missing sidebar view publication');
+                  return publish;
+                },
+              );
+              const writeView = vi.fn();
+              const policyLocked = deferred();
+              const releasePolicy = deferred();
+              const readyToPublish = deferred();
+              const releaseRoot = deferred();
+              const guard = db.begin(async (tx) => {
+                await tx`set local lock_timeout='2s'`;
+                // Both lease renewal and scoped rechecks take the root before
+                // policy. An operation share lock alone cannot join a recheck.
+                const [root] = await tx`
+                  select root_run_id from allrice_runtime_roots
+                  where root_run_id=${runId} and organization_id=${organizationId}
+                    and workspace_id=${workspaceId} for share`;
+                expect(root?.root_run_id).toBe(runId);
+                if (renameFirst) {
+                  await expect(
+                    tx.savepoint(async (policy) => {
+                      const [held] = await policy`
+                        select version from allrice_runtime_policy_controls
+                        where organization_id=${organizationId}
+                          and workspace_id=${workspaceId} for update`;
+                      expect(held?.version).toBeTypeOf('number');
+                      policyLocked.resolve();
+                      await releasePolicy.promise;
+                      // Roll back only the policy lock. Keep later rechecks
+                      // behind the root until both publication probes finish.
+                      throw rollback;
+                    }),
+                  ).rejects.toBe(rollback);
+                }
+                readyToPublish.resolve();
+                await releaseRoot.promise;
+              });
+              try {
+                if (renameFirst) {
+                  await Promise.race([policyLocked.promise, guard]);
+                  await expect(
+                    publishView(signal, writeView),
+                  ).rejects.toMatchObject({
+                    code: '55P03',
+                    message:
+                      'could not obtain lock on row in relation "allrice_runtime_policy_controls"',
+                  });
+                  expect(writeView).not.toHaveBeenCalled();
+                  await expect(
+                    db.begin((tx) => proveFrames(tx)),
+                  ).resolves.toEqual({
+                    allowed: new Set(),
+                    pending: new Set([0]),
+                  });
+                  releasePolicy.resolve();
+                }
+                await Promise.race([readyToPublish.promise, guard]);
+                await publishView(signal, writeView);
+                expect(writeView).toHaveBeenCalledOnce();
+                await expect(
                   db.begin((tx) => proveFrames(tx, [frameTarget, frameTarget])),
-                )
-                .toEqual({
+                ).resolves.toEqual({
                   allowed: new Set([0, 1]),
                   pending: new Set(),
                 });
+              } finally {
+                releasePolicy.resolve();
+                releaseRoot.resolve();
+                await guard;
+              }
               await db.begin(async (renewal) => {
                 const [held] = await renewal`
                   select o.id from allrice_runtime_operations o
