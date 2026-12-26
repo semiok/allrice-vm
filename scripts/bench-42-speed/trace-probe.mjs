@@ -1694,8 +1694,8 @@ export function guestTurnControlSource(source, runId) {
       'model-sync-select-start',
     ],
     [
-      'if (!isDeepStrictEqual(result.selected, selected) ||',
-      'observeSync("select.end"); if (!isDeepStrictEqual(result.selected, selected) ||',
+      'if (!isDeepStrictEqual(result.selected, nativeSelected) ||',
+      'observeSync("select.end"); if (!isDeepStrictEqual(result.selected, nativeSelected) ||',
       'model-sync-select-end',
     ],
     [

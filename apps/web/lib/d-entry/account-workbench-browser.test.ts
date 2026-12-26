@@ -7826,7 +7826,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       throw new Error(`Unexpected endpoint: ${body.endpoint}`);
     });
 
-    // 1. Warm all 3 caches, verify hits, then verify unrelated / malformed / baseline frames do NOT evict.
+    // 1. Warm the startup reads. A settled model catalog never masks a platform change.
     expect(
       (
         await (
@@ -7887,12 +7887,12 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         await (
           await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('models/catalog', 'mc-hit', {}),
+            body: rpcEnvelope('models/catalog', 'mc-fresh', {}),
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 1 });
-    expect(modelVersion).toBe(1);
+    ).toEqual({ version: 2 });
+    expect(modelVersion).toBe(2);
 
     // 2. Simulate DSH $on listeners attached AFTER createWebSocket firing synchronously on the same WS message.
     let refetchPromise: Promise<Response> | undefined;
@@ -7983,7 +7983,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       sock.removeEventListener('message', onDshMessage);
     }
 
-    // modelSelection projection & api-session/status each evict models/catalog.
+    // Model projections and status changes keep later catalog reads current.
     sock.dispatchEvent(
       new MessageEvent('message', {
         data: JSON.stringify({
@@ -8007,8 +8007,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 2 });
-    expect(modelVersion).toBe(2);
+    ).toEqual({ version: 3 });
+    expect(modelVersion).toBe(3);
 
     sock.dispatchEvent(
       new MessageEvent('message', {
@@ -8032,8 +8032,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 3 });
-    expect(modelVersion).toBe(3);
+    ).toEqual({ version: 4 });
+    expect(modelVersion).toBe(4);
 
     // 3. Pre-event in-flight requests completing AFTER the WS event must never coalesce post-event reads or backfill cache.
     holdUpstream = true;
@@ -8146,7 +8146,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 4 });
+    ).toEqual({ version: 5 });
 
     // Also test post-event flight starting BEFORE pre-event flight settles: must NOT join pre-event flight,
     // and pre-event completion must NOT erase post-event's fresh cache entry.

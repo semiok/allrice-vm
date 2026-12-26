@@ -8,6 +8,7 @@ import {
 import { expect, it, vi } from 'vitest';
 import { modelBinding } from '../../../../packages/model-gateway/src/gateway.fixture.js';
 import type * as database from '@allrice/database';
+import type * as platformDatabase from '@allrice/database/platform-model-api';
 import {
   readPlatformApiCredentials,
   readPlatformModelApiSettings,
@@ -22,7 +23,7 @@ vi.mock('@allrice/database', async (original) => ({
   ) => read({}, signal),
 }));
 vi.mock('@allrice/database/platform-model-api', async (original) => ({
-  ...(await original<typeof import('@allrice/database/platform-model-api')>()),
+  ...(await original<typeof platformDatabase>()),
   readPlatformApiCredentials: vi.fn(),
   readPlatformModelApiSettings: vi.fn(),
 }));

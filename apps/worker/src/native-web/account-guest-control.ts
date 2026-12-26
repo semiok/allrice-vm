@@ -286,6 +286,7 @@ export function installAccountModelWriteFence(ctx: Context) {
     assertCurrent: () => void;
     accepted: boolean;
     refusedAtAppend: boolean;
+    closed: boolean;
   }>();
   const active = new Set<Promise<unknown>>();
   const stop = new AbortController();
@@ -332,7 +333,7 @@ export function installAccountModelWriteFence(ctx: Context) {
   ) {
     stop.signal.throwIfAborted();
     let started = false;
-    let result: Promise<boolean>;
+    let result: Promise<boolean | 'unchanged'>;
     try {
       // AgentLoop cancels and joins maintenance before detaching this Session.
       result = agent.runMaintenance((maintenance) => {
@@ -342,20 +343,44 @@ export function installAccountModelWriteFence(ctx: Context) {
           selected: nativeAccountModel(selected),
           accepted: false,
           refusedAtAppend: false,
+          closed: false,
           assertCurrent() {
             maintenance.throwIfAborted();
             assertCurrent();
           },
         };
+        const matchesRecorded = () =>
+          isDeepStrictEqual(
+            ctx
+              .get('sessionProjections')
+              ?.snapshot(write.session, ['modelSelection']).values
+              .modelSelection?.next,
+            write.selected,
+          );
+        const alreadyRecorded = matchesRecorded();
         return current.run(write, async () => {
           try {
-            await invoke();
-          } catch (error) {
-            if (!write.refusedAtAppend || write.accepted) throw error;
+            try {
+              await invoke();
+            } catch (error) {
+              if (!write.refusedAtAppend || write.accepted) throw error;
+            }
+            if (write.accepted) return true;
+            if (write.refusedAtAppend) return false;
+            // DSH skips a duplicate append when the exact choice is already
+            // durable. The controller must still finish under the same fence.
+            if (!alreadyRecorded || !matchesRecorded())
+              throw new AccountModelSelectionError('denied');
+            try {
+              write.assertCurrent();
+              return 'unchanged';
+            } catch (error) {
+              if (error instanceof AccountModelWriteExpired) return false;
+              throw error;
+            }
+          } finally {
+            write.closed = true;
           }
-          if (!write.accepted && !write.refusedAtAppend)
-            throw new AccountModelSelectionError('denied');
-          return write.accepted;
         });
       });
     } catch (error) {
@@ -372,7 +397,9 @@ export function installAccountModelWriteFence(ctx: Context) {
   return Object.assign(run, {
     currentSelection() {
       const write = current.getStore();
-      return write && !write.accepted ? write.selected : undefined;
+      return write && !write.accepted && !write.closed
+        ? write.selected
+        : undefined;
     },
   });
 }
@@ -2245,7 +2272,11 @@ export async function apply(ctx: Context, config: Configuration) {
             );
             // Keep a positive durability result even when the requester
             // cannot receive it. The reply still checks its own signal.
-            return joined ? 'written' : 'deferred';
+            return joined === 'unchanged'
+              ? joined
+              : joined
+                ? 'written'
+                : 'deferred';
           } finally {
             held?.[Symbol.dispose]();
           }

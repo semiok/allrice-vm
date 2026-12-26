@@ -209,6 +209,32 @@ it('admits only the Worker-pinned model during native sync, including a model wi
           .snapshotEvents()
           .find((event) => event.type === 'model/selection')?.data,
       ).toEqual(nativeSelected);
+      const check = vi.fn();
+      const originalEvents = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'model/selection');
+      await expect(
+        write(
+          agent,
+          { ...nativeSelected, reasoningEffort: 'none' },
+          check,
+          async () => {
+            expect(
+              await controller.selectModel({
+                sessionId: agent.id,
+                ...nativeSelected,
+              }),
+            ).toEqual({ selected: nativeSelected });
+            expect(await ctx.sessions.flush(agent.session)).toBe(true);
+          },
+        ),
+      ).resolves.toBe('unchanged');
+      expect(check).toHaveBeenCalledOnce();
+      expect(
+        agent.session
+          .snapshotEvents()
+          .filter((event) => event.type === 'model/selection'),
+      ).toEqual(originalEvents);
       expect(await ctx.llm.listModels(model.provider)).toEqual([]);
     } finally {
       registered();

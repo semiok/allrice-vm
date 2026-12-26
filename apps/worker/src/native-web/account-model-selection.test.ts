@@ -1,4 +1,7 @@
-import type { DEntryEmployeeSessionBinding } from '@allrice/contracts';
+import {
+  ACCOUNT_OPENAI_SOL_HIGH,
+  type DEntryEmployeeSessionBinding,
+} from '@allrice/contracts';
 import * as database from '@allrice/database';
 import { accountRootModelRoutingProof } from '@allrice/model-gateway';
 import { beforeEach, expect, it, vi } from 'vitest';
@@ -136,6 +139,39 @@ it('uses the same inherited Codex default in the catalog and on dispatch after u
   await expect(
     resolveAccountModelRoute(binding, option, preferred, false, tx),
   ).resolves.toMatchObject({ selected: preferred });
+});
+
+it('requires a saved selection for legacy deployment OpenAI maintenance', async () => {
+  const route = ACCOUNT_OPENAI_SOL_HIGH;
+  vi.mocked(readDEntryAccountModelPool).mockResolvedValue([
+    {
+      connectionId: route.connectionId,
+      provider: route.provider,
+      model: route.model,
+      efforts: [route.reasoningEffort],
+      defaultEffort: route.reasoningEffort,
+      explicitPolicy: false,
+    },
+  ]);
+  const option = { connectionId: 'test-codex', openAiSolHigh: () => true };
+  await expect(
+    resolveAccountModelRoute(binding, option, route, true, tx),
+  ).resolves.toBeNull();
+  vi.mocked(readDEntryAccountModelSelection).mockResolvedValue({
+    selected: {
+      provider: route.provider,
+      model: route.model,
+      reasoningEffort: route.reasoningEffort,
+    },
+    connectionId: route.connectionId,
+    revision: 1,
+  });
+  await expect(
+    resolveAccountModelRoute(binding, option, route, true, tx),
+  ).resolves.toMatchObject({
+    connectionId: route.connectionId,
+    pickerRevision: 1,
+  });
 });
 
 it('inherits the title credential and picker from admission, including a null picker revision', () => {

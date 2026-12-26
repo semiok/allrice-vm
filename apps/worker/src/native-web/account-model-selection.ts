@@ -547,7 +547,12 @@ export async function resolveAccountModelRoute(
     };
   if (saved && !maintenance) throw new DataAccessError('authorization_denied');
   const chosen = maintenance
-    ? pool.find((row) => sameModelRoute(row, preferred))
+    ? pool.find(
+        (row) =>
+          sameModelRoute(row, preferred) &&
+          (row.provider === 'openai-codex' ||
+            row.credentialRevision !== undefined),
+      )
     : accountDefaultModel(pool, preferred);
   if (!chosen?.defaultEffort) return null;
   const reasoningEffort = selectedEffort(chosen, preferred, maintenance);
