@@ -6575,7 +6575,7 @@ it.each(['gpt-5-pro', 'gpt-4.1'] as const)(
       provider: 'openai',
       model: 'gpt-5-pro',
       reasoningEffort: 'high',
-    };
+    } as const;
     const nativeSelection = { provider: 'openai', model };
     const saved = {
       ...nativeSelection,
