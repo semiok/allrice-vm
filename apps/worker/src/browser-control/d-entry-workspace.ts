@@ -365,6 +365,7 @@ export async function actDEntryBrowserWorkspace(
   controller.busy = true;
   let stopRenewal: (() => Promise<void>) | undefined;
   let loginWait = false;
+  let staleObservation = false;
   let answer: BrowserObservation | null = null;
   try {
     endAgent = live?.beginAgent(op.command.fence);
@@ -464,10 +465,8 @@ export async function actDEntryBrowserWorkspace(
     } catch (error) {
       observation = null;
       screenshot = undefined;
-      const needsObservation =
-        !live &&
-        error instanceof Error &&
-        error.message === 'BROWSER_OBSERVATION_STALE';
+      staleObservation =
+        error instanceof Error && error.message === 'BROWSER_OBSERVATION_STALE';
       if (
         live &&
         live.canView(op.command.fence) &&
@@ -477,7 +476,7 @@ export async function actDEntryBrowserWorkspace(
         await live.pauseForLogin();
         loginWait = true;
       } else if (
-        !needsObservation &&
+        !staleObservation &&
         (!live || live.canView(op.command.fence))
       ) {
         controller.abort.abort(Error('BROWSER_ACTION_WITHDRAWN'));
@@ -509,7 +508,10 @@ export async function actDEntryBrowserWorkspace(
     await stopRenewal();
     stopRenewal = undefined;
     signal.throwIfAborted();
-    if (!latest && !loginWait) throw unavailable();
+    if (!latest && !loginWait)
+      throw staleObservation
+        ? Error('BROWSER_OBSERVATION_STALE')
+        : unavailable();
     if (live && latest && live.canView(op.command.fence)) live.latest = latest;
     if (latest && live && !live.canView(op.command.fence)) throw unavailable();
     answer = latest;
@@ -560,19 +562,20 @@ export function currentSidebarBrowserOwner(
   return owner;
 }
 
-export function assertSidebarBrowserHandoff(
+export async function assertSidebarBrowserHandoff(
   view: { workspaceId: string; fence: number; observation: BrowserObservation },
   workerId: string,
 ) {
   const owner = owned.get(view.workspaceId)?.live;
-  if (
-    !owner ||
-    owner.opening.workerId !== workerId ||
-    owner.mode !== 'agent' ||
-    !owner.canView(view.fence) ||
-    owner.latest?.id !== view.observation.id
-  )
-    throw unavailable();
+  const current = () =>
+    owner &&
+    owner.opening.workerId === workerId &&
+    owner.mode === 'agent' &&
+    owner.canView(view.fence) &&
+    owner.latest?.id === view.observation.id;
+  if (!owner || !current()) throw unavailable();
+  await owner.check();
+  if (!current()) throw unavailable();
 }
 
 export async function closeDEntryBrowserWorkspace(

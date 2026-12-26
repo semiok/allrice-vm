@@ -1217,7 +1217,15 @@ export async function publishDEntryNativeRunTerminal(
       update allrice_runs r set state=${state},
         completed_at=${end.occurredAt},updated_at=clock_timestamp()
       where r.id=${runId}
-        and not ${unsettledDEntryToolOperations(tx, { organizationId, workspaceId, runId }, continuing)}
+        and not ${unsettledDEntryToolOperations(
+          tx,
+          { organizationId, workspaceId, runId },
+          {
+            continuingServiceIds: continuing,
+            successfulBrowserSettlement:
+              state === 'succeeded' && !authority.retiredGoalReader,
+          },
+        )}
         and (not exists (
           select 1 from allrice_d_entry_business_run_origins b where b.run_id=r.id
         ) or not ${unsettledDEntryModelAttempts(tx, {

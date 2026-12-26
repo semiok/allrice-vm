@@ -256,13 +256,17 @@ export function createBrowserOperationLedger(
     resolveCurrentBinding: async ({
       transaction,
       binding,
+      allowBrowserContinuation,
     }: {
       transaction: Parameters<typeof checkBrowserBindingAuthority>[0];
       binding: RuntimeActionBinding;
+      allowBrowserContinuation?: boolean;
     }) =>
       (
         await (binding.policy.source === 'd-entry-a5'
-          ? checkDEntryBrowserRun(transaction, ctx, binding)
+          ? checkDEntryBrowserRun(transaction, ctx, binding, {
+              allowBrowserContinuation,
+            })
           : checkBrowserBindingAuthority(transaction, ctx, binding))
       ).binding,
   };

@@ -9,6 +9,7 @@ import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
+import { dEntryBrowserContinuations } from './d-entry-browser-continuation.ts';
 import {
   hasVocationalBrowserSkillFromFacts,
   vocationalBrowserSkillFactsQuery,
@@ -92,17 +93,18 @@ function sidebarBrowserRowQuery(
   target?: Pick<SidebarBrowserBinding, 'id' | 'fence'>,
 ) {
   const authority = db`
-    r.state='running' and t.cancel_requested_at is null and w.expires_at>clock_timestamp()
+    t.cancel_requested_at is null and w.expires_at>clock_timestamp()
     and g.owner_id=w.owner_id and g.version=w.grant_version and g.enabled and g.revoked_at is null
     and g.transport='cloud' and g.profile=w.profile
     and g.profile->>'network' is distinct from 'local_sites' and execution.id is not null
     and o.id is not null and o.snapshot->>'cancelRequestId' is null`;
   const live = db`
     (${authority}) and t.status='running'
+    and (r.state='running' or continuing.id is not null)
     and o.snapshot->>'status'='running' and o.lease_expires_at>clock_timestamp()
     and coalesce(t.started_at,clock_timestamp())+execution.timeout_seconds*interval '1 second'>clock_timestamp()`;
   const queued = db`
-    (${authority}) and t.status='queued' and w.state='starting'
+    (${authority}) and r.state='running' and t.status='queued' and w.state='starting'
     and (o.snapshot->>'status' in ('ready','waiting_user') or
       (o.snapshot->>'status' in ('dispatched','running') and o.lease_expires_at>clock_timestamp()))`;
   const closing = db`
@@ -167,6 +169,19 @@ function sidebarBrowserRowQuery(
     left join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid
       and o.run_id=w.run_id and o.organization_id=w.organization_id and o.workspace_id=w.workspace_id
       and o.snapshot#>>'{binding,policy,snapshotId}'=e.id::text
+    left join lateral (
+      select proof.id from (
+        ${dEntryBrowserContinuations(
+          db,
+          {
+            organizationId: db`w.organization_id`,
+            workspaceId: db`w.workspace_id`,
+            browserId: db`w.id`,
+          },
+          'live',
+        )}
+      ) proof where r.state='succeeded' limit 1
+    ) continuing on true
     where w.organization_id=${identity.organizationId} and w.workspace_id=${identity.workspaceId}
       and w.owner_id=${identity.personId} and w.session_id=${identity.threadId}
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
@@ -366,7 +381,7 @@ export async function lockDEntrySidebarFrameTargets(
     join allrice_managed_browser_tasks task on task.id=w.task_id and task.target_id=t.id
       and task.status='running' and task.cancel_requested_at is null
     join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
-      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id and r.state='running'
+      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id
     join allrice_run_events opening on opening.id=w.a5_call_id and opening.run_id=w.run_id
       and opening.payload->>'loginSessionId'=f.login_id::text
       and opening.payload#>>'{session,employeeInstanceId}'=f.employee_instance_id::text
@@ -390,6 +405,9 @@ export async function lockDEntrySidebarFrameTargets(
       and o.snapshot->>'status'='running' and o.snapshot->>'cancelRequestId' is null
       and o.lease_expires_at>clock_timestamp()
     where w.state in ('agent','human','paused') and w.stopped_at is null
+      and (r.state='running' or exists (
+        select 1 from continuing where id=w.id
+      ))
       and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
       and w.expires_at>clock_timestamp()
       and coalesce(task.started_at,clock_timestamp())+t.timeout_seconds*interval '1 second'>clock_timestamp()
@@ -426,6 +444,26 @@ export async function lockDEntrySidebarFrameTargets(
       join allrice_chat_sessions s on s.id=f.thread_id and s.employee_instance_id=i.id
         and s.organization_id=f.organization_id and s.workspace_id=f.workspace_id
         and s.owner_id=f.person_id and s.archived_at is null
+    ), continuing as materialized (
+      select proof.id
+      from (
+        select distinct browser_id,organization_id,workspace_id from candidates
+      ) f
+      join allrice_browser_workspaces w on w.id=f.browser_id
+        and w.workspace_id=f.workspace_id and w.organization_id=f.organization_id
+      join allrice_runs r on r.id=w.run_id and r.state='succeeded'
+      cross join lateral (
+        ${dEntryBrowserContinuations(
+          tx,
+          {
+            organizationId: tx`f.organization_id`,
+            workspaceId: tx`f.workspace_id`,
+            browserId: tx`f.browser_id`,
+          },
+          'live',
+        )}
+        limit 1
+      ) proof
     ), scoped as materialized (
       select f.* from candidates f where f.scope_locked
     ), members as materialized (

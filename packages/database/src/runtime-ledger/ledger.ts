@@ -655,6 +655,7 @@ export function createRuntimeOperationLedger(options: {
     row: OperationRow,
     phase: 'dispatch' | 'heartbeat',
     at: Date,
+    renewing = false,
   ) {
     if (row.bridge_payload !== null) {
       const payload = RuntimeBridgePayloadSchema.parse(row.bridge_payload);
@@ -668,14 +669,24 @@ export function createRuntimeOperationLedger(options: {
     // either ledger Run check first would invert the model writer order.
     const { binding } = row.snapshot;
     const a5 = binding.policy.source === 'd-entry-a5';
+    const allowBrowserContinuation =
+      renewing &&
+      a5 &&
+      binding.action === 'cloud.browser.act' &&
+      row.snapshot.status === 'running';
     if (!a5) await assertRun(tx, binding.task, true);
     const decision = await options.admission({
       transaction: tx,
       binding: row.snapshot.binding,
       phase,
       now: at,
+      ...(allowBrowserContinuation && { allowBrowserContinuation: true }),
     });
-    if (a5) await assertRun(tx, binding.task, true);
+    if (
+      a5 &&
+      (!allowBrowserContinuation || decision?.status !== 'continuing_browser')
+    )
+      await assertRun(tx, binding.task, true);
     // Admission locks policy controls before target authority. Health refresh
     // uses the same order; taking the target first deadlocks a live heartbeat.
     await assertTarget(tx, row.snapshot);
@@ -1688,7 +1699,7 @@ export function createRuntimeOperationLedger(options: {
           !['dispatched', 'running'].includes(row.snapshot.status)
         )
           throw new RuntimeLedgerError('lease_lost');
-        await admit(tx, row, 'heartbeat', at);
+        await admit(tx, row, 'heartbeat', at, true);
         const admittedAt = await now(tx);
         ensureRootAdmits(root, admittedAt);
         if (row.lease_expires_at <= admittedAt)
@@ -1697,7 +1708,7 @@ export function createRuntimeOperationLedger(options: {
           Math.min(admittedAt.getTime() + duration, root.deadline_at.getTime()),
         );
         await tx`update allrice_runtime_operations set lease_expires_at=${expiresAt},updated_at=clock_timestamp() where id=${row.id}`;
-        await admit(tx, row, 'heartbeat', await now(tx));
+        await admit(tx, row, 'heartbeat', await now(tx), true);
         const committedAt = await now(tx);
         ensureRootAdmits(root, committedAt);
         if (expiresAt <= committedAt || row.lease_expires_at <= committedAt)

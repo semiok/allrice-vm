@@ -330,6 +330,7 @@ async function checkBindingAuthority(
   context: RuntimePolicyPrincipal,
   input: unknown,
   browserWorkspaceWrite = false,
+  allowBrowserContinuation = false,
 ) {
   const binding = RuntimeActionBindingSchema.parse(input);
   if (
@@ -340,11 +341,13 @@ async function checkBindingAuthority(
   )
     throw new RuntimePolicyError('binding_scope_mismatch');
   if (binding.policy.source === 'd-entry-a5') {
-    const policyExpiresAt = await requireDEntryToolOperationPolicy(
-      transaction,
-      binding,
-      context.requestId,
-    );
+    const { expiresAt: policyExpiresAt, continuedBrowser } =
+      await requireDEntryToolOperationPolicy(
+        transaction,
+        binding,
+        context.requestId,
+        allowBrowserContinuation,
+      );
     await assertPolicyTarget(transaction, context, binding);
     if (
       binding.action === 'cloud.browser.act' ||
@@ -354,13 +357,14 @@ async function checkBindingAuthority(
     ) {
       await checkDEntryBrowserRun(transaction, context, binding, {
         workspaceWrite: browserWorkspaceWrite,
+        allowBrowserContinuation,
       });
     } else if (binding.execution.targetKind === 'cloud_sandbox') {
       await checkCloudBindingAuthority(transaction, context, binding);
     } else {
       throw new RuntimePolicyError('resource_adapter_not_registered');
     }
-    return { binding, policyExpiresAt };
+    return { binding, policyExpiresAt, continuedBrowser };
   }
   const [run] = await transaction<
     {
@@ -552,23 +556,30 @@ async function checkBinding(
   input: unknown,
   resolveCurrentBinding: RuntimePolicyOptions['resolveCurrentBinding'],
   browserWorkspaceWrite = false,
+  allowBrowserContinuation = false,
 ) {
-  const { binding, policyExpiresAt } = await checkBindingAuthority(
-    transaction,
-    context,
-    input,
-    browserWorkspaceWrite,
-  );
+  const { binding, policyExpiresAt, continuedBrowser } =
+    await checkBindingAuthority(
+      transaction,
+      context,
+      input,
+      browserWorkspaceWrite,
+      allowBrowserContinuation,
+    );
   if (typeof resolveCurrentBinding !== 'function')
     throw new RuntimePolicyError('execution_adapter_missing');
   const current = RuntimeActionBindingSchema.parse(
-    await resolveCurrentBinding({ transaction, binding }),
+    await resolveCurrentBinding({
+      transaction,
+      binding,
+      allowBrowserContinuation,
+    }),
   );
   if (!runtimeContractEqual(binding, current))
     throw new RuntimePolicyError('execution_binding_changed');
   if (policyExpiresAt <= (await clock(transaction)))
     throw new RuntimePolicyError('frozen_policy_invalid');
-  return { binding, policyExpiresAt };
+  return { binding, policyExpiresAt, continuedBrowser };
 }
 
 export type RuntimePolicyOptions = {
@@ -592,6 +603,7 @@ export type RuntimePolicyOptions = {
     binding: RuntimeActionBinding;
     /** `false` on read paths: the same checks without row locks. */
     lock?: boolean;
+    allowBrowserContinuation?: boolean;
   }) => Promise<RuntimeActionBinding>;
   platformDeniedActions?: readonly string[];
 };
@@ -625,13 +637,18 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
     );
     const controls = await controlsFor(transaction, options.context);
     await identity(transaction, options.context);
-    const { binding, policyExpiresAt } = await checkBinding(
+    const { binding, policyExpiresAt, continuedBrowser } = await checkBinding(
       transaction,
       options.context,
       input.binding,
       options.resolveCurrentBinding,
       browserWorkspaceWrite,
+      input.allowBrowserContinuation === true &&
+        (input.phase === 'heartbeat' || input.phase === 'replay'),
     );
+    const admitted = continuedBrowser
+      ? { status: 'continuing_browser' as const }
+      : undefined;
     const memberAutomation =
       input.phase === 'create'
         ? await readWorkAutomation(transaction, {
@@ -688,8 +705,9 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
     if (policyExpiresAt <= now)
       throw new RuntimePolicyError('frozen_policy_invalid');
     if (!row) {
-      if (decision.effect === 'allow') return;
-      if (permitsPending) return { status: 'waiting_user' };
+      if (decision.effect === 'allow') return admitted;
+      if (permitsPending && !continuedBrowser)
+        return { status: 'waiting_user' };
       throw new RuntimePolicyError('approval_required');
     }
     // An administrator's later Allow does not erase this operation's old
@@ -734,10 +752,10 @@ export function createRuntimePolicyAdmission(options: RuntimePolicyOptions) {
       })
     )
       throw new RuntimePolicyError('approval_binding_mismatch');
-    if (input.phase === 'heartbeat') {
+    if (input.phase === 'heartbeat' || continuedBrowser) {
       if (!row.runtime_consumed_at)
         throw new RuntimePolicyError('approval_not_consumed');
-      return;
+      return admitted;
     }
     if (input.phase === 'replay') return;
     if (row.runtime_consumed_at)

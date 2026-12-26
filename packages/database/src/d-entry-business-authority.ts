@@ -48,6 +48,7 @@ import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { mcpDispatchCutoff } from './mcp-services/dispatch-cutoff.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
+import { dEntryBrowserContinuations } from './d-entry-browser-continuation.ts';
 import { dEntryGoalRoundFromModelReceipt } from './d-entry-goal-evidence.ts';
 import { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -241,6 +242,7 @@ async function readRunOrigin(
   requirement:
     | 'running'
     | 'succeeded-or-running'
+    | 'continued-browser'
     | 'recorded'
     | 'parent'
     | 'completed-human',
@@ -257,6 +259,7 @@ async function readRunOrigin(
         or (${requirement === 'completed-human'} and r.state in ('succeeded','failed')
           and r.visibility='private' and r.execution_spec->>'generation'='4.0')
         or (${requirement === 'running'} and r.state='running')
+        or (${requirement === 'continued-browser'} and r.state='succeeded')
         or (${requirement === 'succeeded-or-running'} and r.state in ('running', 'succeeded'))
       )
       ${
@@ -364,15 +367,31 @@ export function unsettledDEntryToolOperations(
     workspaceId: string | Fragment;
     runId: string | Fragment;
   },
-  continuingServiceIds: string[] = [],
+  {
+    continuingServiceIds = [],
+    successfulBrowserSettlement = false,
+  }: {
+    continuingServiceIds?: string[];
+    successfulBrowserSettlement?: boolean;
+  } = {},
 ) {
-  return tx`(exists (
+  const continuing = successfulBrowserSettlement
+    ? tx`with continuing_browser as materialized (${dEntryBrowserContinuations(tx, scope, 'success')}) select`
+    : tx``;
+  return tx`(${continuing} exists (
     select 1 from allrice_runtime_operations op
     where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
       and op.run_id=${scope.runId}
       and not (op.id=any(${continuingServiceIds}::uuid[]))
       and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
-      and (op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+      and ((op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
+        ${
+          successfulBrowserSettlement
+            ? tx`and not exists (
+          select 1 from continuing_browser live where live.operation_id=op.id
+        )`
+            : tx``
+        })
         or exists (select 1 from allrice_cloud_execution_attempts cloud
           where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null))
   ) or exists (
@@ -381,9 +400,23 @@ export function unsettledDEntryToolOperations(
       and claim.run_id=${scope.runId} and claim.event_type='harness.native'
       and claim.payload->>'source'='dsh-native-tool-operation-v1' and claim.payload->>'kind'='claim'
       and (exists (select 1 from allrice_browser_workspaces workspace
-        where workspace.a5_call_id=claim.id and workspace.stopped_at is null)
+        where workspace.a5_call_id=claim.id and workspace.stopped_at is null
+        ${
+          successfulBrowserSettlement
+            ? tx`and not exists (
+          select 1 from continuing_browser live where live.id=workspace.id
+        )`
+            : tx``
+        })
       or exists (select 1 from allrice_managed_browser_tasks browser
-        where browser.a5_call_id=claim.id and browser.status in ('queued','running'))
+        where browser.a5_call_id=claim.id and browser.status in ('queued','running')
+        ${
+          successfulBrowserSettlement
+            ? tx`and not exists (
+          select 1 from continuing_browser live where live.task_id=browser.id
+        )`
+            : tx``
+        })
       or exists (select 1 from allrice_task_resource_waits resource
         where resource.a5_call_id=claim.id and resource.state in ('waiting','executing','unknown'))
       or exists (select 1 from allrice_static_browser_verifications verifier
@@ -430,7 +463,7 @@ export async function hasUnsettledDEntryRootEffects(
     workspaceId: string;
     threadId: string;
   },
-  allowContinuingPreviews = false,
+  purpose: 'success' | 'strict' = 'strict',
 ) {
   const scopedRuns = tx`from allrice_d_entry_business_run_origins o
     join allrice_runs r on r.id=o.run_id
@@ -443,7 +476,7 @@ export async function hasUnsettledDEntryRootEffects(
   // still-authorized preview has a separate service lease. VM teardown and
   // unknown execution recovery still require physical cleanup.
   const continuing: string[] = [];
-  if (allowContinuingPreviews) {
+  if (purpose === 'success') {
     const runs = await tx<{ id: string }[]>`select r.id ${scopedRuns}
       and r.state='succeeded' and exists (
         select 1 from allrice_project_services s
@@ -464,7 +497,14 @@ export async function hasUnsettledDEntryRootEffects(
     )
     select r.id ${scopedRuns}
       and (r.state in ('queued','running','waiting_approval','needs_attention')
-        or ${unsettledDEntryToolOperations(tx, { ...root, runId: tx`r.id` }, continuing)}
+        or ${unsettledDEntryToolOperations(
+          tx,
+          { ...root, runId: tx`r.id` },
+          {
+            continuingServiceIds: continuing,
+            successfulBrowserSettlement: purpose === 'success',
+          },
+        )}
         or exists (
         select 1 from allrice_model_gateway_attempts a
         join allrice_model_gateway_calls c on c.id=a.call_id
@@ -1304,7 +1344,7 @@ export async function assertDEntryBusinessRunOrigin(
   scope: DEntryBusinessScope,
   runId: string,
   source: DEntryBusinessSource,
-  allowCompletedProjectService: boolean | 'succeeded' = false,
+  completedAuthority: boolean | 'succeeded' | 'continued-browser' = false,
   liveAttempt?: DEntryLiveModelAttempt &
     Pick<PersonVmBinding, 'instanceId' | 'leaseEpoch'>,
 ) {
@@ -1312,11 +1352,13 @@ export async function assertDEntryBusinessRunOrigin(
     tx,
     runId,
     scope.origin.session,
-    allowCompletedProjectService === true
+    completedAuthority === true
       ? 'recorded'
-      : allowCompletedProjectService === 'succeeded'
+      : completedAuthority === 'succeeded'
         ? 'succeeded-or-running'
-        : 'running',
+        : completedAuthority === 'continued-browser'
+          ? 'continued-browser'
+          : 'running',
     liveAttempt,
   );
   if (
