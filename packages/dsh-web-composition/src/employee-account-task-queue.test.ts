@@ -562,7 +562,7 @@ describe('bindCancelledQueuedPromptConvergence', () => {
     }
   });
 
-  it('checks the original queue receipt after remount and clears a cancelled browser request', async () => {
+  it('checks the original queue receipt after remount and retires an unrecorded request before another send', async () => {
     const remote = vi
       .fn()
       .mockResolvedValueOnce({
@@ -584,6 +584,7 @@ describe('bindCancelledQueuedPromptConvergence', () => {
     const fetchReceipt = vi
       .fn()
       .mockResolvedValueOnce(receipt('queued'))
+      .mockResolvedValueOnce(Response.json({ receipt: null }))
       .mockResolvedValueOnce(receipt('cancelled'));
     vi.stubGlobal('fetch', fetchReceipt);
     const scope = harness.root.plugin((ctx) =>
@@ -629,6 +630,10 @@ describe('bindCancelledQueuedPromptConvergence', () => {
         kind: 'error',
         text: '原打开请求已结束，可以重新提交网址。',
       });
+      expect(fetchReceipt).toHaveBeenLastCalledWith(
+        '/api/v1/me/native-task-queue?threadId=thread&requestId=req-1&action=retire-unrecorded',
+        expect.objectContaining({ method: 'POST' }),
+      );
       expect(saved.size).toBe(0);
       await expect(submit(remounted)).resolves.toEqual({ kind: 'success' });
       expect(remote).toHaveBeenCalledTimes(2);

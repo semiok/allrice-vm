@@ -4789,10 +4789,13 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 startFailure.mockRestore();
               }
               expect(
-                await db`select o.snapshot->>'status' status,i.receipt#>>'{signal,type}' signal
+                await db`select o.snapshot->>'status' status,i.receipt#>>'{signal,type}' signal,r.settled_amount::int as charge
                 from allrice_browser_operation_inputs i join allrice_runtime_operations o on o.id=i.operation_id
+                join allrice_runtime_reservations r on r.operation_id=o.id and r.metric='tool_calls'
                 where i.browser_workspace_id=${safe.id} and o.run_id=${followUp.id}`,
-              ).toEqual([{ status: 'canceled', signal: 'operation.stopped' }]);
+              ).toEqual([
+                { status: 'canceled', signal: 'operation.stopped', charge: 0 },
+              ]);
               expect(browser.isConnected()).toBe(true);
               const fresh = (await (
                 await followUp.call(observe(returned.control_fence))

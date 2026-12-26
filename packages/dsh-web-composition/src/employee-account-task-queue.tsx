@@ -231,11 +231,19 @@ export async function submitEmployeeSessionRequest(
       confirmation && confirmation !== 'paged-out' && !rejected,
     );
     if (scope && !rejected && !accepted) {
-      const current = await readAccountPromptReceipt(
-        scope,
-        requestId,
-        AbortSignal.any([authority, AbortSignal.timeout(5000)]),
-      ).catch(() => undefined);
+      const checking = AbortSignal.any([authority, AbortSignal.timeout(5000)]);
+      const current = await (async () => {
+        const receipt = await readAccountPromptReceipt(
+          scope,
+          requestId,
+          checking,
+        );
+        // This is a new explicit submit from the URL dialog. If the original
+        // ID has no record, retire that ID atomically before allowing another.
+        return receipt.empty
+          ? readAccountPromptReceipt(scope, requestId, checking, true)
+          : receipt;
+      })().catch(() => undefined);
       authority.throwIfAborted();
       const receipt = current?.receipt;
       rejected = receipt?.state === 'cancelled' || receipt?.state === 'failed';

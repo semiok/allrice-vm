@@ -1384,7 +1384,6 @@ export async function finishDEntryBrowserAction(
       where operation_id=${operationId}`;
     const recorded = await op.ledger.recordReceipt(receipt, tx);
     if (recorded.disposition !== 'applied') throw denied();
-    if (beforeStart) return null;
     const [meter] = await tx<
       {
         accounting_id: string;
@@ -1414,7 +1413,7 @@ export async function finishDEntryBrowserAction(
             state: 'settled',
             mode: 'cumulative',
             quality: 'measured',
-            amount: 1,
+            amount: beforeStart ? 0 : 1,
             window: {
               id: cloudStableId(operationId + ':usage-window'),
               startedAt: input.created_at.toISOString(),
