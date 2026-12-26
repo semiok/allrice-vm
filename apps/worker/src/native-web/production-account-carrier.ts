@@ -23,6 +23,8 @@ import {
   UuidSchema,
   type RequestContext,
 } from '@allrice/contracts';
+import { PLATFORM_MODEL_DEFAULT_EFFORT } from '@allrice/contracts/platform-model-api';
+import { readPlatformModelCatalog } from '@allrice/model-gateway/platform-model-catalog';
 import type {
   DEntryPageInput,
   DEntryPrincipalControlScope,
@@ -95,6 +97,7 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import {
   accountModelSelectionEnabled,
   readAccountModelSelection,
+  readAccountModelChoices,
 } from './account-model-selection.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
@@ -121,6 +124,7 @@ import {
   isAccountPreviewEndpoint,
 } from './account-workspace-preview.js';
 import { accountResponseGuard } from './account-response-guard.js';
+import { nativeAccountModel } from './account-capabilities/model-wire.js';
 import { accountDraftSkillRevision } from './account-capabilities/skill-history.js';
 import { accountDirectoryRequest } from './account-workspace-sidebar.js';
 
@@ -1299,13 +1303,39 @@ export function createProductionAccountCarrier(
                   .input({ strict: true })
                   .create()
                   .parse(checked.payload.args);
-                const { connectionId, selected, revision } =
+                const codexAvailable = await option.codexAvailable?.(signal);
+                const { choices } = await readAccountModelChoices(
+                  target,
+                  option,
+                  undefined,
+                  codexAvailable,
+                );
+                const offered = choices.find(
+                  (row) =>
+                    row.provider === requested.provider &&
+                    row.model === requested.model,
+                );
+                if (!offered) throw denied();
+                const reasoningEffort =
+                  requested.reasoningEffort ??
+                  (offered.credentialRevision === undefined
+                    ? offered.defaultEffort
+                    : ((await readPlatformModelCatalog()).models
+                        .get(requested.provider)
+                        ?.find(({ id }) => id === requested.model)?.reasoning
+                        ?.defaultEffort ?? PLATFORM_MODEL_DEFAULT_EFFORT));
+                if (
+                  !reasoningEffort ||
+                  !offered.efforts.includes(reasoningEffort)
+                )
+                  throw denied();
+                const { connectionId, selected, revision, credentialRevision } =
                   await saveDEntryAccountModelSelection(
                     context,
                     native.host,
                     target,
-                    option.connectionId,
-                    requested,
+                    offered.connectionId,
+                    { ...requested, reasoningEffort },
                     signal,
                     option.openAiSolHigh,
                   );
@@ -1315,6 +1345,7 @@ export function createProductionAccountCarrier(
                   modelRoutes: [
                     {
                       connectionId,
+                      credentialRevision,
                       provider: selected.provider,
                       model: selected.model,
                       efforts: [selected.reasoningEffort],
@@ -1330,7 +1361,7 @@ export function createProductionAccountCarrier(
                     .parse(
                       TYPERT_REMOTE.methods[method].result
                         .create()
-                        .parse({ selected }),
+                        .parse({ selected: nativeAccountModel(selected) }),
                     ),
                   [],
                 );
@@ -1893,6 +1924,7 @@ export function createProductionAccountCarrier(
                       ? await modelCatalog(
                           result.value,
                           selectedRoot ?? requireSelection(),
+                          active,
                         )
                       : method === 'commands/list'
                         ? commandCatalogRows
@@ -3464,6 +3496,7 @@ export function createProductionAccountCarrier(
                             const chosen = await readAccountModelSelection(
                               root,
                               option,
+                              active,
                             );
                             if (
                               socket.publication &&
@@ -3481,7 +3514,9 @@ export function createProductionAccountCarrier(
                                 streamId,
                                 value: modelProjection(
                                   sessionId,
-                                  chosen?.selected ?? null,
+                                  chosen
+                                    ? nativeAccountModel(chosen.selected)
+                                    : null,
                                 ),
                               },
                               undefined,
@@ -3496,6 +3531,8 @@ export function createProductionAccountCarrier(
                                       modelRoutes: [
                                         {
                                           connectionId: chosen.connectionId,
+                                          credentialRevision:
+                                            chosen.credentialRevision,
                                           provider: chosen.selected.provider,
                                           model: chosen.selected.model,
                                           efforts: [

@@ -1,8 +1,10 @@
 import { z } from 'zod';
+import { PLATFORM_MODEL_DEFAULT_EFFORT } from '@allrice/contracts/platform-model-api';
+import { readPlatformModelCatalog } from '@allrice/model-gateway/platform-model-catalog';
 import {
   ACCOUNT_OPENAI_SOL_HIGH,
-  dEntryTaskModelSelectionKey,
   ACCOUNT_SOL_HIGH,
+  dEntryTaskModelSelectionKey,
   type DEntryEmployeeSessionBinding,
 } from '@allrice/contracts';
 import {
@@ -44,23 +46,29 @@ export function accountModelAdapterForGuest(
   evidence: unknown,
 ) {
   const option = adapter?.accountModelSelection;
-  if (!adapter || !option?.openAiSolHigh) return adapter;
+  if (!adapter || !option) return adapter;
   const { provider, model, reasoningEffort } = ACCOUNT_OPENAI_SOL_HIGH;
   const proof = z
     .object({
-      openAiSolHigh: z.strictObject({
-        provider: z.literal(provider),
-        model: z.literal(model),
-        reasoningEffort: z.literal(reasoningEffort),
-      }),
+      platformApi: z.literal(true).optional(),
+      openAiSolHigh: z
+        .strictObject({
+          provider: z.literal(provider),
+          model: z.literal(model),
+          reasoningEffort: z.literal(reasoningEffort),
+        })
+        .optional(),
     })
     .safeParse(evidence);
-  return proof.success
-    ? adapter
-    : {
-        ...adapter,
-        accountModelSelection: { connectionId: option.connectionId },
-      };
+  const { platformApi, openAiSolHigh, ...rest } = option;
+  return {
+    ...adapter,
+    accountModelSelection: {
+      ...rest,
+      ...(platformApi && proof.data?.platformApi && { platformApi }),
+      ...(openAiSolHigh && proof.data?.openAiSolHigh && { openAiSolHigh }),
+    },
+  };
 }
 
 export function accountModelSelectionEnabled(
@@ -108,12 +116,27 @@ export type AccountPreparedModelRoute = NonNullable<
   Awaited<ReturnType<typeof readAccountModelForRoot>>
 >;
 
+export function inheritPlatformTitleModel(
+  current: AccountPreparedModelRoute | null,
+  admitted: AccountPreparedModelRoute | undefined,
+) {
+  if (
+    admitted?.credentialRevision === undefined ||
+    current?.credentialRevision !== admitted.credentialRevision ||
+    current.connectionId !== admitted.connectionId ||
+    !sameModelRoute(current.selected, admitted.selected)
+  )
+    return null;
+  return admitted;
+}
+
 const taskModelSelection = z.strictObject({
   attemptId: z.uuid(),
   jobId: z.string().min(1).max(256),
   route: z.strictObject({
     connectionId: z.string().min(1).max(256),
     pickerRevision: z.int().nonnegative().nullable(),
+    credentialRevision: z.int().positive().optional(),
     selected: DEntryAccountModelChoiceSchema,
   }),
   synced: z.boolean(),
@@ -183,6 +206,12 @@ export async function assertAccountPreparedModelRoute(
     !pool.some(
       (row) =>
         row.connectionId === route.connectionId &&
+        row.credentialRevision === route.credentialRevision &&
+        (route.pickerRevision !== null ||
+          !row.platformDefaultConfigured ||
+          row.explicitPolicy ||
+          (row.platformDefault &&
+            row.defaultEffort === route.selected.reasoningEffort)) &&
         sameModelRoute(row, route.selected) &&
         row.efforts.includes(route.selected.reasoningEffort),
     )
@@ -314,17 +343,25 @@ export function pinnedAccountModelRoute(
 export async function readAccountModelSelection(
   target: Parameters<typeof readDEntryAccountModelSelection>[0],
   option: SelectionOption,
+  signal: AbortSignal,
 ) {
   const value = await readDEntryAccountModelSelection(target);
   if (!value) return null;
-  const { choices } = await readAccountModelChoices(target, option);
-  return choices.some(
+  const codexAvailable = await option.codexAvailable?.(signal);
+  const { choices } = await readAccountModelChoices(
+    target,
+    option,
+    undefined,
+    codexAvailable,
+  );
+  const route = choices.find(
     (model) =>
       model.connectionId === value.connectionId &&
       sameModelRoute(model, value.selected) &&
       model.efforts.includes(value.selected.reasoningEffort),
-  )
-    ? value
+  );
+  return route
+    ? { ...value, credentialRevision: route.credentialRevision }
     : null;
 }
 
@@ -332,18 +369,36 @@ export async function readAccountModelChoices(
   target: Parameters<typeof readDEntryAccountModelPool>[0],
   option: SelectionOption,
   sql?: ModelQuery,
+  codexAvailable = true,
+  preferred?: ModelPreference,
 ) {
   const authorized = await readAuthorizedAccountModels(target, option, sql);
-  const choices = selectableAccountModels(authorized);
+  const usable = authorized.filter(
+    ({ provider }) => codexAvailable || provider !== 'openai-codex',
+  );
+  const choices = selectableModels(usable, option.platformApi);
+  const defaultModel = accountDefaultModel(choices, preferred);
   return {
     choices,
-    defaultModel: preferredCodexModel(ordinaryModels(authorized, choices)),
+    // A retained picker displays High even when its connection has another default.
+    modelRoutes: option.platformApi
+      ? choices
+      : choices.map((choice) => {
+          const route = { ...choice };
+          delete route.defaultEffort;
+          return route;
+        }),
+    defaultModel,
+    defaultReasoningEffort:
+      defaultModel && selectedEffort(defaultModel, preferred),
   };
 }
 
-function selectableAccountModels(models: AuthorizedModel[]): AuthorizedModel[] {
+function selectableModels(authorized: AuthorizedModel[], platformApi?: true) {
+  if (platformApi) return authorized;
   const { model, reasoningEffort } = ACCOUNT_SOL_HIGH;
-  return models
+  // Retained Guests without the platform API capability use their sealed picker.
+  return authorized
     .filter(
       (row) => row.model === model && row.efforts.includes(reasoningEffort),
     )
@@ -354,32 +409,46 @@ function selectableAccountModels(models: AuthorizedModel[]): AuthorizedModel[] {
     }));
 }
 
-// A legacy explicit employee grant still governs execution when the picker
-// has no option for it.
-function ordinaryModels(
-  authorized: AuthorizedModel[],
-  choices: AuthorizedModel[],
-) {
-  return choices.length
-    ? choices
-    : authorized.filter(({ explicitPolicy }) => explicitPolicy);
-}
+type ModelPreference = {
+  provider: string;
+  model: string;
+  reasoningEffort?: string;
+};
 
-function preferredCodexModel(
-  models: AuthorizedModel[],
-  preferred?: { provider: string; model: string },
+function selectedEffort(
+  model: AuthorizedModel,
+  preferred?: ModelPreference,
   maintenance = false,
 ) {
+  const native =
+    preferred &&
+    sameModelRoute(model, preferred) &&
+    (!model.platformDefault || maintenance)
+      ? model.efforts.find((effort) => effort === preferred.reasoningEffort)
+      : undefined;
+  return native ?? model.defaultEffort;
+}
+
+function accountDefaultModel(
+  choices: AuthorizedModel[],
+  preferred?: ModelPreference,
+) {
   return (
-    models.find(
-      (row) =>
-        row.provider === 'openai-codex' &&
-        preferred &&
-        sameModelRoute(row, preferred),
-    ) ??
-    (maintenance
+    choices.find((row) => row.explicitPolicy) ??
+    choices.find((row) => row.platformDefault) ??
+    (choices.some((row) => row.platformDefaultConfigured)
       ? undefined
-      : models.find(({ provider }) => provider === 'openai-codex'))
+      : (choices.find(
+          (row) =>
+            row.provider === 'openai-codex' &&
+            preferred &&
+            sameModelRoute(row, preferred),
+        ) ??
+        choices.find(
+          (row) =>
+            row.provider === 'openai-codex' && row.model === 'gpt-6.2-sol',
+        ) ??
+        choices.find((row) => row.provider === 'openai-codex')))
   );
 }
 
@@ -390,20 +459,50 @@ async function readAuthorizedAccountModels(
   lock = false,
   route?: { provider: string; model: string },
 ) {
+  const official = option.openAiSolHigh?.();
   const pool = await readDEntryAccountModelPool(
     target,
     sql,
     lock,
-    option.openAiSolHigh?.(),
+    official,
     route,
   );
-  const official = option.openAiSolHigh?.();
-  return pool.filter(
-    ({ connectionId, efforts }) =>
-      efforts.length > 0 &&
-      (connectionId === option.connectionId ||
-        (official && connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId)),
-  );
+  const directory = option.platformApi
+    ? (await readPlatformModelCatalog()).models
+    : undefined;
+  return pool.flatMap((entry) => {
+    if (!entry.efforts.length) return [];
+    if (entry.credentialRevision === undefined)
+      return entry.connectionId === option.connectionId ||
+        (official &&
+          entry.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId)
+        ? [entry]
+        : [];
+    const model = directory
+      ?.get(entry.provider)
+      ?.find((model) => model.id === entry.model);
+    if (!model) return [];
+    const efforts = entry.efforts.filter((effort) =>
+      effort === PLATFORM_MODEL_DEFAULT_EFFORT
+        ? !model.reasoning?.defaultEffort
+        : model.reasoning?.efforts.some(({ id }) => id === effort),
+    );
+    return efforts.length
+      ? [
+          {
+            ...entry,
+            efforts,
+            label: model.name,
+            defaultEffort:
+              entry.defaultEffort && efforts.includes(entry.defaultEffort)
+                ? entry.defaultEffort
+                : (efforts.find(
+                    (effort) => effort === model.reasoning?.defaultEffort,
+                  ) ?? efforts[0]),
+          },
+        ]
+      : [];
+  });
 }
 
 /** Resolve an employee-authorized route for an owned native root. Native
@@ -411,7 +510,7 @@ async function readAuthorizedAccountModels(
 export async function resolveAccountModelRoute(
   target: Parameters<typeof readDEntryAccountModelSelection>[0],
   option: SelectionOption,
-  preferred: { provider: string; model: string; reasoningEffort?: string },
+  preferred: ModelPreference,
   maintenance = false,
   sql?: ModelQuery,
   lock = false,
@@ -427,37 +526,54 @@ export async function resolveAccountModelRoute(
   const [saved, authorized] = sql
     ? [await readSelection(), await readModels()]
     : await Promise.all([readSelection(), readModels()]);
-  const pool = maintenance
+  const choices = maintenance
     ? authorized
-    : ordinaryModels(authorized, selectableAccountModels(authorized));
-  if (
+    : selectableModels(authorized, option.platformApi);
+  const pool = choices.length
+    ? choices
+    : authorized.filter((row) => row.explicitPolicy);
+  const picked =
     saved &&
-    (!maintenance || sameModelRoute(preferred, saved.selected)) &&
-    pool.some(
+    pool.find(
       (row) =>
         row.connectionId === saved.connectionId &&
         sameModelRoute(row, saved.selected) &&
         row.efforts.includes(saved.selected.reasoningEffort),
-    )
+    );
+  if (
+    picked &&
+    saved &&
+    (!maintenance || sameModelRoute(preferred, saved.selected))
   )
     return {
       selected: saved.selected,
       connectionId: saved.connectionId,
       pickerRevision: saved.revision,
+      ...(picked.credentialRevision !== undefined && {
+        credentialRevision: picked.credentialRevision,
+      }),
     };
   if (saved && !maintenance) throw new DataAccessError('authorization_denied');
-  const chosen = preferredCodexModel(pool, preferred, maintenance);
+  const chosen = maintenance
+    ? pool.find(
+        (row) =>
+          sameModelRoute(row, preferred) &&
+          (row.provider === 'openai-codex' ||
+            row.credentialRevision !== undefined),
+      )
+    : accountDefaultModel(pool, preferred);
   if (!chosen?.defaultEffort) return null;
-  const reasoningEffort =
-    chosen.efforts.find((effort) => effort === preferred.reasoningEffort) ??
-    chosen.defaultEffort;
+  const reasoningEffort = selectedEffort(chosen, preferred, maintenance);
   return {
     connectionId: chosen.connectionId,
     pickerRevision: saved?.revision ?? null,
-    selected: {
+    ...(chosen.credentialRevision !== undefined && {
+      credentialRevision: chosen.credentialRevision,
+    }),
+    selected: DEntryAccountModelChoiceSchema.parse({
       provider: chosen.provider,
       model: chosen.model,
       reasoningEffort,
-    },
+    }),
   };
 }

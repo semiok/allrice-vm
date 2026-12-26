@@ -284,7 +284,7 @@ export const accountDraftModelCatalogInput = z.strictObject({
 });
 const accountDraftModel = z.strictObject({
   label: z.string().min(1),
-  provider: z.enum(['openai-codex', 'openai']),
+  provider: z.string().min(1),
   model: z.string().min(1),
   reasoningEffort: z.string().min(1),
 });

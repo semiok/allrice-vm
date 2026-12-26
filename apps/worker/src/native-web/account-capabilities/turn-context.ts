@@ -1,3 +1,4 @@
+import { nativeAccountEffort } from './model-wire.js';
 import { accountNativePromptRequestId } from '../native-inbox-facts.mjs';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { isDeepStrictEqual } from 'node:util';
@@ -570,7 +571,8 @@ export function createGuestTurnContext(input: {
         (expected &&
           (expected.provider !== model.provider ||
             expected.model !== model.model ||
-            expected.reasoningEffort !== model.reasoningEffort))
+            nativeAccountEffort(expected.reasoningEffort) !==
+              model.reasoningEffort))
       )
         throw Error('D_ENTRY_ACCOUNT_GUEST_REVOKED');
       input.assertBinding(

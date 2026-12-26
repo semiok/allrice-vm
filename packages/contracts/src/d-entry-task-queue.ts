@@ -11,6 +11,10 @@ import { createDEntryDelegationToolInput } from './d-entry-delegation-tool.ts';
 import { TimestampSchema, UuidSchema } from './common.ts';
 import { EmployeeAccentColorSchema } from './employee-colors.ts';
 import { DeliveryFormatSchema } from './operations.ts';
+import {
+  ModelEffortIdSchema,
+  PlatformModelRouteSchema,
+} from './platform-model-api.ts';
 
 export {
   dEntryMemberCancelRecord,
@@ -27,9 +31,9 @@ export const dEntryTaskModelSelectionKey = 'modelDispatchSelection';
 export const dEntryDraftModelKey = 'draftModelExpectation';
 export const DEntryDraftModelSchema = z.strictObject({
   revision: z.int().positive(),
-  provider: z.enum(['openai-codex', 'openai']),
-  model: z.string().min(1).max(256),
-  reasoningEffort: z.string().min(1).max(32),
+  provider: PlatformModelRouteSchema.shape.provider,
+  model: PlatformModelRouteSchema.shape.model,
+  reasoningEffort: ModelEffortIdSchema,
 });
 export type DEntryDraftModel = z.infer<typeof DEntryDraftModelSchema>;
 export const dEntryDraftSkillsKey = 'draftSkillsExpectation';

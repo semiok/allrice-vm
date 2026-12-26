@@ -1,3 +1,4 @@
+import { managedCodexModel } from '@allrice/model-gateway/platform-model-catalog';
 import { createLinkedAbortSignal } from '@allrice/person-vm';
 import { AsyncLocalStorage } from 'node:async_hooks';
 import { createHash } from 'node:crypto';
@@ -77,25 +78,6 @@ function replayIdentity(access?: string) {
   } catch {
     return;
   }
-}
-
-export function managedCodexModel(model: string) {
-  if (
-    !['gpt-6.2-sol', 'gpt-6.1-sol', 'gpt-6-sol', 'gpt-6-luna'].includes(model)
-  )
-    return { id: model };
-  return {
-    id: model,
-    ...(model === 'gpt-6.2-sol' ? { name: 'GPT-6.2 Sol' } : {}),
-    contextWindow: 272000,
-    input: ['text', 'image'] as ('text' | 'image')[],
-    reasoningEfforts: {
-      low: 'low' as const,
-      medium: 'medium' as const,
-      high: 'high' as const,
-      xhigh: 'xhigh' as const,
-    },
-  };
 }
 
 function classify(

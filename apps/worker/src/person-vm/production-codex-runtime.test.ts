@@ -181,7 +181,7 @@ async function saveSyntheticGrant(
   );
 }
 
-it('routes the same root from Codex Sol to official Sol High and back using distinct credentials and call receipts', async () => {
+it('keeps Codex assistant, compaction and title dispatch on the subscription when deployment OpenAI is present', async () => {
   const access = [
     'fixture',
     Buffer.from(
@@ -256,27 +256,10 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
         ]);
     },
   });
-  const openai = await responsesFixture({
-    onRequestBody(bytes) {
-      const payload = JSON.parse(bytes.toString());
-      expect(payload).toMatchObject({
-        model: api.model,
-        reasoning: { effort: 'high' },
-      });
-      expect(responseFixtureTools(payload)).toMatchObject([
-        { type: 'function', name: 'lookup' },
-        { type: 'web_search' },
-      ]);
-    },
-  });
   const upstream = {
     'https://chatgpt.com/backend-api/codex/responses': {
       url: codex.url,
       token: access,
-    },
-    'https://api.openai.com/v1/responses': {
-      url: openai.url,
-      token: 'synthetic-official-api',
     },
   };
   const requests: string[] = [];
@@ -315,7 +298,6 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
   });
   const bindings = [
     fallback,
-    official,
     freshCall(fallback),
     freshCall({
       ...fallback,
@@ -351,36 +333,13 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       routing.matches({ ...official, accountModelSelection: undefined }),
     ).toBe(false);
     const catalog = await routing.guestCatalog(base.vm, signal);
-    expect(catalog?.models).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ provider: api.provider, model: api.model }),
-      ]),
-    );
-    const foreign = {
-      ...base.vm,
-      organizationId: '00000000-0000-4000-8000-000000000099',
-      personId: 'unlisted-person',
-    };
-    expect(routing.offersOpenAiSolHigh(foreign)).toBe(true);
-    const foreignCatalog = await routing.guestCatalog(foreign, signal);
-    expect(foreignCatalog?.models).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ provider: api.provider, model: api.model }),
-      ]),
-    );
-    expect(routing.matches({ ...official, vm: foreign })).toBe(true);
     expect(
-      routing.matches({
-        ...official,
-        native: { ...official.native, parentSessionId: 'parent' },
-      }),
+      catalog?.models.some(({ provider }) => provider === api.provider),
     ).toBe(false);
-    expect(
-      routing.matches({
-        ...official,
-        accountModelSelection: fallback.accountModelSelection,
-      }),
-    ).toBe(false);
+    expect(routing.matches(official)).toBe(false);
+    await expect(routing.assertCurrent(official, signal)).rejects.toMatchObject(
+      { code: 'BINDING_INVALID' },
+    );
     for (let i = 0; i < bindings.length; i++) {
       const input = gateway.input();
       const attemptKind = bindings[i]!.native.attemptKind;
@@ -402,14 +361,8 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
         reason: { kind: 'stop' },
       });
     }
-    const [codexUrl, officialUrl] = Object.keys(upstream);
-    expect(requests).toEqual([
-      codexUrl,
-      officialUrl,
-      codexUrl,
-      codexUrl,
-      codexUrl,
-    ]);
+    const [codexUrl] = Object.keys(upstream);
+    expect(requests).toEqual([codexUrl, codexUrl, codexUrl, codexUrl]);
     expect(codexEfforts).toEqual(['high', 'high', 'high', 'low']);
     expect(
       [...gateway.store.rows.values()].map((receipt) => [
@@ -419,16 +372,13 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
       ]),
     ).toEqual([
       ['openai-codex', api.model, 15],
-      ['openai', api.model, 15],
       ['openai-codex', api.model, 15],
       ['openai-codex', api.model, 15],
       ['openai-codex', api.model, 15],
     ]);
     vi.stubEnv('ALLRICE_OPENAI_API_KEY', 'new-synthetic-key');
     expect(routing.offersOpenAiSolHigh(base.vm)).toBe(false);
-    expect(routing.offersOpenAiSolHigh(foreign)).toBe(false);
     expect(routing.matches(official)).toBe(false);
-    expect(routing.matches({ ...official, vm: foreign })).toBe(false);
     expect(routing.matches(fallback)).toBe(true);
     const withdrawn = await routing.guestCatalog(base.vm, signal);
     expect(
@@ -443,7 +393,7 @@ it('routes the same root from Codex Sol to official Sol High and back using dist
     );
   } finally {
     await gateway.close();
-    await Promise.all([routing.close(), codex.close(), openai.close()]);
+    await Promise.all([routing.close(), codex.close()]);
   }
 });
 

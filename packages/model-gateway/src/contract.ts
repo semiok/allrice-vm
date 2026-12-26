@@ -110,7 +110,8 @@ export type ModelCallBinding = ModelRouteKey &
     accountModelSelection?: Readonly<{
       connectionId: string;
       pickerRevision?: number | null;
-      reasoningEffort: 'low' | 'medium' | 'high' | 'xhigh';
+      reasoningEffort: string;
+      credentialRevision?: number;
     }>;
   }>;
 
@@ -273,7 +274,12 @@ export type ModelVisualReference = Readonly<{
 }>;
 export type GatewayFetchClassification = Readonly<{
   kind: 'model' | 'auth-refresh';
-  protocol: 'openai-chat-completions' | 'openai-responses' | 'opaque';
+  protocol:
+    | 'openai-chat-completions'
+    | 'openai-responses'
+    | 'anthropic-messages'
+    | 'google-generate-content'
+    | 'opaque';
 }>;
 /** Host-owned authority for the selected upstream generation. Its database
  * part can be locked by the business caller immediately before dispatch. */

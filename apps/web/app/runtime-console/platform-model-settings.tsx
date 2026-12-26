@@ -11,7 +11,9 @@ import {
 import styles from './governance-console.module.css';
 import { ImageOperationsPanel } from './image-operations-panel';
 
-export function PlatformModelSettingsPanel() {
+export function PlatformModelSettingsPanel({
+  showWorkModel = true,
+}: { showWorkModel?: boolean } = {}) {
   const [settings, setSettings] = useState<PlatformModelSettings | null>(null);
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
@@ -52,57 +54,63 @@ export function PlatformModelSettingsPanel() {
   const configuration = settings?.configuration;
   return (
     <section className={styles.quota} aria-label="平台模型配置">
-      <h2>平台模型配置</h2>
-      <p>所有员工共用下方 Codex 订阅授权，自动使用这里的模型。</p>
+      <h2>{showWorkModel ? '平台模型配置' : 'Codex 出图设置'}</h2>
+      {showWorkModel && (
+        <p>所有员工共用下方 Codex 订阅授权，自动使用这里的模型。</p>
+      )}
       {settings && configuration ? (
         <div className={styles.quotaForm}>
-          <label>
-            对话与理解
-            <SelectField
-              aria-label="对话与理解模型"
-              value={configuration.workModel}
-              disabled={busy}
-              onChange={(event) =>
-                setSettings({
-                  ...settings,
-                  configuration: {
-                    ...configuration,
-                    workModel: event.target
-                      .value as typeof configuration.workModel,
-                  },
-                })
-              }
-            >
-              {PLATFORM_WORK_MODELS.map((model) => (
-                <option key={model} value={model}>
-                  {PLATFORM_WORK_MODEL_LABELS[model]}
-                </option>
-              ))}
-            </SelectField>
-          </label>
-          <label>
-            推理强度
-            <SelectField
-              aria-label="推理强度"
-              value={configuration.reasoningEffort}
-              disabled={busy}
-              onChange={(event) =>
-                setSettings({
-                  ...settings,
-                  configuration: {
-                    ...configuration,
-                    reasoningEffort: event.target
-                      .value as typeof configuration.reasoningEffort,
-                  },
-                })
-              }
-            >
-              <option value="low">低</option>
-              <option value="medium">中</option>
-              <option value="high">高</option>
-              <option value="xhigh">极高</option>
-            </SelectField>
-          </label>
+          {showWorkModel && (
+            <>
+              <label>
+                对话与理解
+                <SelectField
+                  aria-label="对话与理解模型"
+                  value={configuration.workModel}
+                  disabled={busy}
+                  onChange={(event) =>
+                    setSettings({
+                      ...settings,
+                      configuration: {
+                        ...configuration,
+                        workModel: event.target
+                          .value as typeof configuration.workModel,
+                      },
+                    })
+                  }
+                >
+                  {PLATFORM_WORK_MODELS.map((model) => (
+                    <option key={model} value={model}>
+                      {PLATFORM_WORK_MODEL_LABELS[model]}
+                    </option>
+                  ))}
+                </SelectField>
+              </label>
+              <label>
+                推理强度
+                <SelectField
+                  aria-label="推理强度"
+                  value={configuration.reasoningEffort}
+                  disabled={busy}
+                  onChange={(event) =>
+                    setSettings({
+                      ...settings,
+                      configuration: {
+                        ...configuration,
+                        reasoningEffort: event.target
+                          .value as typeof configuration.reasoningEffort,
+                      },
+                    })
+                  }
+                >
+                  <option value="low">低</option>
+                  <option value="medium">中</option>
+                  <option value="high">高</option>
+                  <option value="xhigh">极高</option>
+                </SelectField>
+              </label>
+            </>
+          )}
           <label>
             图片生成与编辑
             <SelectField

@@ -1,3 +1,11 @@
+import {
+  PlatformModelApiConflict,
+  PlatformModelApiInvalid,
+  readPlatformApiCredentials,
+  readPlatformModelApiSettings,
+  writePlatformModelApiSettings,
+} from '@allrice/database/platform-model-api';
+import { withFixturePlatformAdministrator } from '../../../../scripts/acceptance/runtime/fixture-platform-authority.ts';
 import { employeeMemoryPersonaGuidance } from '@allrice/contracts/native-runtime';
 import { isFixedSessionSchedule } from '../d-entry/schedule-snapshot.js';
 import { isNativeScheduleChangeNotice } from './native-inbox-facts.mjs';
@@ -11560,6 +11568,134 @@ suite('A4 account queue and A1 dispatch against PostgreSQL', () => {
       joined.resolve();
       await Promise.allSettled([runtime.close()]);
     }
+  });
+
+  it('applies a model API credential, subset and default change to existing routes before a new upstream write', async (test) => {
+    const f = await setup();
+    await openModelGate(test);
+    const { db } = isolated;
+    const env = process.env.ALLRICE_MCP_CREDENTIAL_KEY;
+    process.env.ALLRICE_MCP_CREDENTIAL_KEY = randomBytes(32).toString('hex');
+    test.onTestFinished(async () => {
+      if (env === undefined) delete process.env.ALLRICE_MCP_CREDENTIAL_KEY;
+      else process.env.ALLRICE_MCP_CREDENTIAL_KEY = env;
+      await db`delete from allrice_runtime_metadata where key like 'platform-model-api:v1%'`;
+    });
+    const models = [
+      {
+        id: 'deepseek-v4-pro',
+        name: 'DeepSeek V4 Pro',
+        reasoning: {
+          efforts: [
+            { id: 'high', name: 'High' },
+            { id: 'max', name: 'Max' },
+          ],
+          defaultEffort: 'high',
+        },
+      },
+      { id: 'deepseek-flash', name: 'DeepSeek Flash' },
+    ];
+    const originalKey = 'synthetic-platform-key-alpha';
+    const newKey = 'synthetic-platform-key-bravo';
+    const save = (
+      revision: number,
+      apiKey?: string,
+      modelIds: string[] | null = null,
+    ) =>
+      writePlatformModelApiSettings(
+        f.context,
+        { action: 'save', provider: 'deepseek', modelIds, revision, apiKey },
+        models,
+        db,
+      );
+    const manage = <T>(change: () => Promise<T>) =>
+      withFixturePlatformAdministrator(f.a.personId, change);
+    expect(
+      (await readDEntryAccountModelPool(f.a, db)).some(
+        (row) => row.provider === 'deepseek',
+      ),
+    ).toBe(false);
+    await expect(save(0, originalKey)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await manage(() => save(0, originalKey));
+    await expect(manage(() => save(0, newKey))).rejects.toBeInstanceOf(
+      PlatformModelApiConflict,
+    );
+    const config = await readPlatformModelApiSettings(db);
+    expect(JSON.stringify(config)).not.toContain(originalKey);
+    const [connection] = config.providers;
+    expect(connection).toMatchObject({ mask: '••••lpha', revision: 1 });
+    const metadata =
+      await db`select value from allrice_runtime_metadata where key like 'platform-model-api:v1:key:%'`;
+    expect(metadata).toHaveLength(1);
+    expect(JSON.stringify(metadata)).not.toContain(originalKey);
+    expect((await readPlatformApiCredentials(config, db))[0]?.apiKey).toBe(
+      originalKey,
+    );
+    const initialPool = await readDEntryAccountModelPool(f.a, db);
+    expect(
+      initialPool
+        .filter((row) => row.provider === 'deepseek')
+        .map(({ model }) => model),
+    ).toEqual(['deepseek-v4-pro', 'deepseek-flash']);
+    expect(initialPool.some((row) => row.provider === 'minimax')).toBe(false);
+    const selection = {
+      provider: 'deepseek',
+      model: 'deepseek-v4-pro',
+      reasoningEffort: 'max',
+    } as const;
+    await manage(() =>
+      writePlatformModelApiSettings(
+        f.context,
+        { action: 'default', revision: 1, selection },
+        models,
+        db,
+      ),
+    );
+    await expect(
+      manage(() => save(2, undefined, ['deepseek-flash'])),
+    ).rejects.toBeInstanceOf(PlatformModelApiInvalid);
+    const route = {
+      connectionId: connection!.connectionId,
+      credentialRevision: connection!.revision,
+      model: selection.model,
+      reasoningEffort: selection.reasoningEffort,
+      pickerRevision: null,
+    };
+    const send = vi.fn(async () => {});
+    const write = (binding: typeof route) =>
+      withDEntryAccountModelPoolDispatch(f.a, binding, signal, send);
+    await write(route);
+    await manage(() => save(2, newKey, ['deepseek-v4-pro']));
+    expect(
+      (await readDEntryAccountModelPool(f.a, db)).filter(
+        (row) => row.provider === 'deepseek',
+      ),
+    ).toMatchObject([
+      { model: 'deepseek-v4-pro', defaultEffort: 'max', credentialRevision: 3 },
+    ]);
+    await expect(write(route)).rejects.toMatchObject({
+      code: 'authorization_denied',
+    });
+    await write({ ...route, credentialRevision: 3 });
+    await manage(() =>
+      writePlatformModelApiSettings(
+        f.context,
+        { action: 'delete', provider: 'deepseek', revision: 3 },
+        models,
+        db,
+      ),
+    );
+    expect(await readPlatformModelApiSettings(db)).toEqual({
+      revision: 4,
+      defaultModel: null,
+      providers: [],
+    });
+    await expect(
+      write({ ...route, credentialRevision: 3 }),
+    ).rejects.toMatchObject({ code: 'authorization_denied' });
+    expect(send).toHaveBeenCalledTimes(2);
   });
 
   it('locks the current employee model grant through the first upstream write', async (test) => {

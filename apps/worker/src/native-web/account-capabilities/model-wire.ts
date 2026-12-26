@@ -67,7 +67,7 @@ export function accountModelSyncPreparation(z: typeof Zod) {
 
 export function accountSelectedModelReceipt(z: typeof Zod) {
   return z.strictObject({
-    provider: z.enum(['openai-codex', 'openai']),
+    provider: z.string().min(1).max(80),
     model: z.string().min(1),
     reasoningEffort: z.string().min(1),
   });
@@ -81,6 +81,7 @@ export function accountPickerReceipt(z: typeof Zod) {
   return z.strictObject({
     connectionId: z.uuid(),
     pickerRevision: z.int().nonnegative().nullable(),
+    credentialRevision: z.int().positive().optional(),
   });
 }
 
@@ -107,7 +108,21 @@ export function promptModelMatches(
       (model) =>
         model?.provider === selected.provider &&
         model.model === selected.model &&
-        model.reasoningEffort === selected.reasoningEffort,
+        model.reasoningEffort === nativeAccountEffort(selected.reasoningEffort),
     )
   );
+}
+
+/** The account picker needs a durable value even when DSH has no effort. */
+export function nativeAccountEffort(effort?: string) {
+  return effort === 'none' ? undefined : effort;
+}
+
+export function nativeAccountModel(selected: AccountSelectedModel) {
+  const reasoningEffort = nativeAccountEffort(selected.reasoningEffort);
+  return {
+    provider: selected.provider,
+    model: selected.model,
+    ...(reasoningEffort !== undefined && { reasoningEffort }),
+  };
 }

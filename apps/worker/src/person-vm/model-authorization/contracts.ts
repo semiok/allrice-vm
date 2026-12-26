@@ -58,6 +58,7 @@ export type ProductionAccountModelOwner = NativeRunJournalOwners & {
       runId: string,
     ): void;
     openAiSolHigh?(): boolean;
+    platformApi?: true;
     readAcceptedMessage(
       nativeSessionId: string,
       messageId: string,

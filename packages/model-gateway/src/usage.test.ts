@@ -4,6 +4,60 @@ import type { ModelAttemptReceipt } from './contract.ts';
 
 const bytes = (value: string) => new TextEncoder().encode(value);
 describe('wire usage facts, independent of provider synthesized totals', () => {
+  it('meters Anthropic cached input and Gemini reasoning tokens from provider frames', () => {
+    const anthropic = new WireUsageObserver('anthropic-messages');
+    const gemini = new WireUsageObserver('google-generate-content');
+    const frame = (value: object) =>
+      bytes('data: ' + JSON.stringify(value) + '\n\n');
+    anthropic.push(
+      frame({
+        type: 'message_start',
+        message: {
+          usage: {
+            input_tokens: 6,
+            cache_read_input_tokens: 7,
+            cache_creation_input_tokens: 4,
+            output_tokens: 1,
+          },
+        },
+      }),
+    );
+    anthropic.push(
+      frame({ type: 'message_delta', usage: { output_tokens: 5 } }),
+    );
+    expect(anthropic.terminal).toBeNull();
+    anthropic.push(frame({ type: 'message_stop' }));
+    expect(anthropic.terminal).toBe('completed');
+    expect(anthropic.usage).toMatchObject({
+      inputTokens: 17,
+      outputTokens: 5,
+      totalTokens: 22,
+      cachedInputTokens: 7,
+      usageComplete: true,
+    });
+
+    gemini.push(
+      frame({
+        candidates: [{ finishReason: 'STOP' }],
+        usageMetadata: {
+          promptTokenCount: 9,
+          candidatesTokenCount: 2,
+          thoughtsTokenCount: 3,
+          cachedContentTokenCount: 4,
+          totalTokenCount: 14,
+        },
+      }),
+    );
+    expect(gemini.terminal).toBe('completed');
+    expect(gemini.usage).toMatchObject({
+      inputTokens: 9,
+      outputTokens: 5,
+      totalTokens: 14,
+      cachedInputTokens: 4,
+      usageComplete: true,
+    });
+  });
+
   it('Responses explicit failed frame is a failure fact; Codex done needs an explicit valid status', () => {
     const failed = new WireUsageObserver('openai-responses');
     failed.push(

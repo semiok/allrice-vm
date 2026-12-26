@@ -10,6 +10,10 @@
     ".": {
       "types": "./dist/index.d.ts",
       "default": "./dist/index.js"
+    },
+    "./platform-model-catalog": {
+      "types": "./dist/platform-model-catalog.d.ts",
+      "default": "./dist/platform-model-catalog.js"
     }
   },
   "scripts": {
@@ -23,14 +27,14 @@
     "@deepseek-ai/dsh-llm": "0.3.0-rc.4",
     "@deepseek-ai/dsh-session-title-llm": "0.3.0-rc.4",
     "postgres": "^3.4.7",
-    "undici": "7.29.0"
+    "undici": "7.29.0",
+    "@deepseek-ai/cordis": "4.2.1",
+    "@deepseek-ai/dsh-llm-pi-ai": "0.3.0-rc.4"
   },
   "devDependencies": {
-    "@deepseek-ai/cordis": "4.2.1",
     "@deepseek-ai/dsh-compaction-image-offload": "0.3.0-rc.4",
     "@deepseek-ai/dsh-credentials": "0.3.0-rc.4",
     "@deepseek-ai/dsh-credentials-local": "0.3.0-rc.4",
-    "@deepseek-ai/dsh-llm-pi-ai": "0.3.0-rc.4",
     "@earendil-works/pi-ai": "1.1.0"
   }
 }

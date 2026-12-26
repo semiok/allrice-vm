@@ -735,7 +735,9 @@ export function createModelTurnHandler(
             callId = await options.store.claimCall(binding, digest);
             requestStage = 'provider-stream';
             const accountDispatch =
-              ownedDelivery || binding.provider === 'openai-codex'
+              ownedDelivery ||
+              binding.provider === 'openai-codex' ||
+              binding.accountModelSelection?.credentialRevision !== undefined
                 ? options.authority.withAccountModelDispatch
                 : undefined;
             const observesDelivery = Boolean(

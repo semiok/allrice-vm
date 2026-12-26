@@ -2,6 +2,7 @@ import { addAbortListener } from 'node:events';
 import {
   ApiErrorSchema,
   accountAttachmentBinary,
+  accountDraftModelCatalogEndpoint,
   accountPortalDeadlineHeader,
   type AccountAttachmentQuery,
   type DEntrySelectionInput,
@@ -44,7 +45,12 @@ type AccountWorkerRequest = Pick<
 };
 
 export function isAccountCatalog(endpoint: unknown) {
-  return endpoint === 'session/list' || endpoint === 'schedule/catalog';
+  return (
+    endpoint === 'session/list' ||
+    endpoint === 'schedule/catalog' ||
+    endpoint === 'models/catalog' ||
+    endpoint === accountDraftModelCatalogEndpoint
+  );
 }
 
 function accountPublicationHeaders(
@@ -54,7 +60,7 @@ function accountPublicationHeaders(
   const publication = input.publication;
   if (!publication) return {};
   return {
-    // Opt in to the body receipt for native session and schedule catalogs.
+    // Catalog proofs can include more rows than fit in HTTP response headers.
     // Existing direct Worker clients continue to receive the v1 header.
     [accountPublicationHeader]: catalog ? 'catalog' : '1',
     ...(input.context.workspaceId && {

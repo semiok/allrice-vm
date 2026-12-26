@@ -1,3 +1,4 @@
+import { lockPlatformModelApiSettingsForWrite } from './platform-model-api.ts';
 import { randomUUID } from 'node:crypto';
 import type postgres from 'postgres';
 
@@ -273,6 +274,7 @@ export async function updateProviderGovernance(input: {
   const update = UpdateProviderGovernanceInputSchema.parse(input.update);
   const sql = getDatabase();
   await sql.begin(async (transaction) => {
+    await lockPlatformModelApiSettingsForWrite(transaction);
     const connections = await transaction<{ id: string }[]>`
       select id from allrice_model_connections
       where id = ${connectionId} and scope = 'platform'

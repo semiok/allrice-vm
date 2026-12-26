@@ -14,6 +14,7 @@ import {
 import { createProductionAccountModel } from '../production-account-model.js';
 import { createProductionAccountSearchAuthority } from './account-search-authority.js';
 import {
+  inheritPlatformTitleModel,
   readAccountModelAuthority,
   resolveAccountModelRoute,
 } from '../../native-web/account-model-selection.js';
@@ -2410,6 +2411,7 @@ export function createProductionNativeModelExecution(
                         {
                           ...option,
                           openAiSolHigh: accountAdmission.openAiSolHigh,
+                          platformApi: accountAdmission.platformApi,
                         },
                         useConversationChoice
                           ? {
@@ -2423,7 +2425,21 @@ export function createProductionNativeModelExecution(
                     (checking) => assertAdmission(checking),
                   )
                 : null;
-              const route = preference?.selected ?? fallback;
+              const inheritsTitle =
+                native.attemptKind === 'session-title' && !pin;
+              const titleSource = inheritsTitle
+                ? accountAdmission.offerModelRoute
+                : undefined;
+              const hasPlatformTitle =
+                inheritsTitle &&
+                (preference?.credentialRevision !== undefined ||
+                  titleSource?.credentialRevision !== undefined);
+              // A title uses the original turn's picker and credential.
+              const selectedRoute = hasPlatformTitle
+                ? inheritPlatformTitleModel(preference, titleSource)
+                : preference;
+              if (hasPlatformTitle && !selectedRoute) return reject();
+              const route = selectedRoute?.selected ?? fallback;
               if (
                 (canChoose && !preference) ||
                 !sameModelRoute(wanted, route)
@@ -2450,6 +2466,9 @@ export function createProductionNativeModelExecution(
                     ? {
                         connectionId: preference.connectionId,
                         pickerRevision: preference.pickerRevision,
+                        ...(preference.credentialRevision !== undefined && {
+                          credentialRevision: preference.credentialRevision,
+                        }),
                         reasoningEffort: preference.selected.reasoningEffort,
                       }
                     : null,
@@ -2494,13 +2513,16 @@ export function createProductionNativeModelExecution(
                   provider: route.provider,
                   model: route.model,
                   ...(option &&
-                    preference && {
+                    selectedRoute && {
                       accountModelSelection: {
-                        connectionId: preference.connectionId,
-                        ...(useConversationChoice && {
-                          pickerRevision: preference.pickerRevision,
+                        connectionId: selectedRoute.connectionId,
+                        ...(selectedRoute.credentialRevision !== undefined && {
+                          credentialRevision: selectedRoute.credentialRevision,
                         }),
-                        reasoningEffort: preference.selected.reasoningEffort,
+                        ...((useConversationChoice || hasPlatformTitle) && {
+                          pickerRevision: selectedRoute.pickerRevision,
+                        }),
+                        reasoningEffort: selectedRoute.selected.reasoningEffort,
                       },
                     }),
                 },

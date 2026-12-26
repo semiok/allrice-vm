@@ -1,3 +1,4 @@
+import { PlatformModelRouteSchema } from '@allrice/contracts/platform-model-api';
 import { randomBytes, randomUUID, timingSafeEqual } from 'node:crypto';
 import type { IncomingMessage } from 'node:http';
 import { isDeepStrictEqual } from 'node:util';
@@ -36,10 +37,10 @@ const selectionSchema = z.strictObject({
     sequence: z.int().nonnegative(),
   }),
   sessionId: z.string().min(1).max(256),
-  provider: z.enum(['openai-codex', 'openai', 'deepseek']),
-  model: z.string().min(1).max(128),
+  provider: PlatformModelRouteSchema.shape.provider,
+  model: PlatformModelRouteSchema.shape.model,
   modelChoice: accountPickerReceipt(z)
-    .extend({ reasoningEffort: z.string().min(1).max(32) })
+    .extend({ reasoningEffort: z.string().min(1).max(80) })
     .nullable(),
   adapterId: z.string().regex(/^[a-f0-9]{64}$/),
   recipient: z.string().length(43),

@@ -23,6 +23,10 @@
     "./technical-contracts": {
       "types": "./dist/platform-technical-contracts.d.ts",
       "default": "./dist/platform-technical-contracts.js"
+    },
+    "./platform-model-api": {
+      "types": "./dist/providers/platform-model-api.d.ts",
+      "default": "./dist/providers/platform-model-api.js"
     }
   },
   "files": [

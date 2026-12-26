@@ -114,6 +114,7 @@ import {
   accountModelSyncOperation,
   accountModelSyncPreparation,
   accountSelectedModelReceipt,
+  nativeAccountModel,
   promptModelMatches,
   type AccountModelSyncJoinOutcome,
   type AccountModelSyncOperation,
@@ -239,6 +240,7 @@ type Configuration = {
   secret: string;
   turnContext?: true;
   modelSelection?: true;
+  platformApi?: true;
   openAiSolHigh?: Pick<
     typeof ACCOUNT_OPENAI_SOL_HIGH,
     'provider' | 'model' | 'reasoningEffort'
@@ -280,10 +282,11 @@ export function assertAccountModelWriteDeadline(deadline: number) {
 export function installAccountModelWriteFence(ctx: Context) {
   const current = new AsyncLocalStorage<{
     session: NativeSession.Session;
-    selected: AccountModel;
+    selected: ReturnType<typeof nativeAccountModel>;
     assertCurrent: () => void;
     accepted: boolean;
     refusedAtAppend: boolean;
+    closed: boolean;
   }>();
   const active = new Set<Promise<unknown>>();
   const stop = new AbortController();
@@ -322,7 +325,7 @@ export function installAccountModelWriteFence(ctx: Context) {
       await Promise.allSettled(active);
     };
   });
-  return async function run(
+  async function run(
     agent: Agent,
     selected: AccountModel,
     assertCurrent: () => void,
@@ -330,30 +333,54 @@ export function installAccountModelWriteFence(ctx: Context) {
   ) {
     stop.signal.throwIfAborted();
     let started = false;
-    let result: Promise<boolean>;
+    let result: Promise<boolean | 'unchanged'>;
     try {
       // AgentLoop cancels and joins maintenance before detaching this Session.
       result = agent.runMaintenance((maintenance) => {
         started = true;
         const write = {
           session: agent.session,
-          selected,
+          selected: nativeAccountModel(selected),
           accepted: false,
           refusedAtAppend: false,
+          closed: false,
           assertCurrent() {
             maintenance.throwIfAborted();
             assertCurrent();
           },
         };
+        const matchesRecorded = () =>
+          isDeepStrictEqual(
+            ctx
+              .get('sessionProjections')
+              ?.snapshot(write.session, ['modelSelection']).values
+              .modelSelection?.next,
+            write.selected,
+          );
+        const alreadyRecorded = matchesRecorded();
         return current.run(write, async () => {
           try {
-            await invoke();
-          } catch (error) {
-            if (!write.refusedAtAppend || write.accepted) throw error;
+            try {
+              await invoke();
+            } catch (error) {
+              if (!write.refusedAtAppend || write.accepted) throw error;
+            }
+            if (write.accepted) return true;
+            if (write.refusedAtAppend) return false;
+            // DSH skips a duplicate append when the exact choice is already
+            // durable. The controller must still finish under the same fence.
+            if (!alreadyRecorded || !matchesRecorded())
+              throw new AccountModelSelectionError('denied');
+            try {
+              write.assertCurrent();
+              return 'unchanged';
+            } catch (error) {
+              if (error instanceof AccountModelWriteExpired) return false;
+              throw error;
+            }
+          } finally {
+            write.closed = true;
           }
-          if (!write.accepted && !write.refusedAtAppend)
-            throw new AccountModelSelectionError('denied');
-          return write.accepted;
         });
       });
     } catch (error) {
@@ -366,7 +393,15 @@ export function installAccountModelWriteFence(ctx: Context) {
     } finally {
       active.delete(result);
     }
-  };
+  }
+  return Object.assign(run, {
+    currentSelection() {
+      const write = current.getStore();
+      return write && !write.accepted && !write.closed
+        ? write.selected
+        : undefined;
+    },
+  });
 }
 
 /** A4 serializes dispatch by native Session. Keep its one exact operation on
@@ -1533,6 +1568,7 @@ export async function apply(ctx: Context, config: Configuration) {
           : accountTurnPreparationCapability,
       }),
       ...(modelWrite && { modelSync: accountModelSyncCapability }),
+      ...(modelWrite && config.platformApi && { platformApi: true }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
           openAiSolHigh: config.openAiSolHigh,
@@ -2129,7 +2165,9 @@ export async function apply(ctx: Context, config: Configuration) {
         !modelWrite ||
         typeof args.id !== 'string' ||
         !args.id ||
-        (selected?.provider !== 'openai-codex' &&
+        typeof selected?.provider !== 'string' ||
+        (selected.provider !== 'openai-codex' &&
+          !config.platformApi &&
           !(
             config.openAiSolHigh &&
             selected?.provider === config.openAiSolHigh.provider &&
@@ -2216,14 +2254,13 @@ export async function apply(ctx: Context, config: Configuration) {
               selected,
               assertWrite,
               async () => {
+                const nativeSelected = nativeAccountModel(selected);
                 const result = await ctx.sessionController.selectModel({
                   sessionId: id,
-                  provider: selected.provider,
-                  model: selected.model,
-                  reasoningEffort: selected.reasoningEffort,
+                  ...nativeSelected,
                 });
                 if (
-                  !isDeepStrictEqual(result.selected, selected) ||
+                  !isDeepStrictEqual(result.selected, nativeSelected) ||
                   agent !== ctx.agents.get(id) ||
                   live !== ctx.sessions.get(id) ||
                   !(await ctx.sessions.flush(live)) ||
@@ -2235,7 +2272,11 @@ export async function apply(ctx: Context, config: Configuration) {
             );
             // Keep a positive durability result even when the requester
             // cannot receive it. The reply still checks its own signal.
-            return joined ? 'written' : 'deferred';
+            return joined === 'unchanged'
+              ? joined
+              : joined
+                ? 'written'
+                : 'deferred';
           } finally {
             held?.[Symbol.dispose]();
           }
@@ -2735,6 +2776,10 @@ export async function apply(ctx: Context, config: Configuration) {
       return binding.cwd;
     },
     ...(config.modelSelection && { readModel }),
+    ...(config.platformApi &&
+      modelWrite && {
+        platformModelDuringSync: modelWrite.currentSelection,
+      }),
   });
   ctx.effect(() => () => closing.abort());
 }

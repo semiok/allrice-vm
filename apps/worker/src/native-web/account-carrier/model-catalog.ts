@@ -19,6 +19,12 @@ import {
 } from '../../d-entry/account-workbench-http.js';
 import { sameModelRoute } from '@allrice/model-gateway';
 import {
+  isPlatformModelApiProvider,
+  platformModelApiProviders,
+} from '@allrice/contracts/platform-model-api';
+import { readPlatformModelCatalog } from '@allrice/model-gateway/platform-model-catalog';
+import { nativeAccountEffort } from '../account-capabilities/model-wire.js';
+import {
   pinnedAccountModelRoute,
   readAccountModelChoices,
 } from '../account-model-selection.js';
@@ -37,68 +43,141 @@ export function createAccountModelCatalog(
   async function modelCatalog(
     value: JsonValue | undefined,
     target: AccountRoot,
+    signal: AbortSignal,
   ) {
     const codec = TYPERT_REMOTE.methods['models/catalog'].result.create();
     const catalog = codec.parse(value);
     const adapter = native.adapter;
     const option = adapter?.accountModelSelection;
     if (!option)
-      return codec.parse({ ...catalog, groups: [], routableProviders: [] });
+      return codec.parse({
+        default: { provider: '', model: '' },
+        groups: [],
+        routableProviders: [],
+        failures: [],
+      });
     const pin = pinnedAccountModelRoute(adapter, target.nativeSessionId);
-    const defaultRoute = pin ?? {
+    const codexAvailable = await option.codexAvailable?.(signal);
+    const preferred = {
       provider: adapter.provider,
       model: adapter.model,
+      reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
     };
-    const { choices, defaultModel } = pin
-      ? { choices: [], defaultModel: undefined }
-      : await readAccountModelChoices(target, option);
-    const hasApi = choices.some(
-      ({ provider }) => provider === ACCOUNT_OPENAI_SOL_HIGH.provider,
-    );
-    const groups = catalog.groups.flatMap((group) => {
-      const models = group.models.flatMap((model) => {
-        const key = { provider: group.id, model: model.id };
-        const entry = choices.find((choice) => sameModelRoute(choice, key));
-        if (!entry) return [];
-        const efforts = model.reasoning?.efforts.filter(({ id }) =>
-          entry.efforts.some((effort) => effort === id),
+    const { choices, modelRoutes, defaultModel, defaultReasoningEffort } = pin
+      ? {
+          choices: [],
+          modelRoutes: [],
+          defaultModel: undefined,
+          defaultReasoningEffort: undefined,
+        }
+      : await readAccountModelChoices(
+          target,
+          option,
+          undefined,
+          codexAvailable,
+          preferred,
         );
-        if (!efforts?.length) return [];
+    const directory = option.platformApi
+      ? (await readPlatformModelCatalog()).models
+      : undefined;
+    const legacyApi = choices.some(
+      (choice) => choice.connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId,
+    );
+    const visibleGroups = catalog.groups.map((group) => ({
+      ...group,
+      models: group.models.filter((model) =>
+        choices.some(
+          (choice) =>
+            choice.credentialRevision === undefined &&
+            sameModelRoute(choice, { provider: group.id, model: model.id }),
+        ),
+      ),
+    }));
+    for (const provider of new Set(
+      choices
+        .filter((choice) => choice.credentialRevision !== undefined)
+        .map((choice) => choice.provider),
+    )) {
+      if (!isPlatformModelApiProvider(provider)) continue;
+      const models =
+        directory
+          ?.get(provider)
+          ?.filter((model) =>
+            choices.some((choice) =>
+              sameModelRoute(choice, { provider, model: model.id }),
+            ),
+          ) ?? [];
+      if (models.length)
+        visibleGroups.push({
+          id: provider,
+          name: platformModelApiProviders[provider],
+          models,
+        });
+    }
+    const groups = visibleGroups.flatMap((group) => {
+      const models = group.models.flatMap((model) => {
+        const entry = choices.find((choice) =>
+          sameModelRoute(choice, { provider: group.id, model: model.id }),
+        );
+        if (!entry) return [];
+        const { reasoning, ...metadata } = model;
+        const efforts = reasoning?.efforts.filter(({ id }) =>
+          entry.efforts.includes(id),
+        );
+        // The top-level selection carries any configured platform default.
+        const nativeDefault =
+          entry.credentialRevision === undefined
+            ? nativeAccountEffort(entry.defaultEffort)
+            : reasoning?.defaultEffort;
+        const defaultEffort = efforts?.find(
+          ({ id }) => id === nativeDefault,
+        )?.id;
         return [
           {
-            ...model,
-            ...(hasApi &&
+            ...metadata,
+            ...(legacyApi &&
               model.id === ACCOUNT_OPENAI_SOL_HIGH.model && {
                 name:
                   group.id === ACCOUNT_OPENAI_SOL_HIGH.provider
                     ? ACCOUNT_OPENAI_SOL_HIGH.label
                     : 'GPT-6.2 Sol · Codex OAuth',
               }),
-            reasoning: { efforts, defaultEffort: entry.defaultEffort },
+            ...(efforts?.length && {
+              reasoning: {
+                efforts,
+                ...(defaultEffort && { defaultEffort }),
+              },
+            }),
           },
         ];
       });
       return models.length ? [{ ...group, models }] : [];
     });
-    const allowedDefault = defaultModel?.defaultEffort
-      ? defaultModel
-      : undefined;
+    const allowedDefault =
+      defaultModel &&
+      groups.some(
+        (group) =>
+          group.id === defaultModel.provider &&
+          group.models.some((model) => model.id === defaultModel.model),
+      )
+        ? defaultModel
+        : undefined;
     captureDEntryAccountPublicationSource(() => ({
       ...rootSource(target),
-      modelRoutes: allowedDefault ? [...choices, allowedDefault] : choices,
+      modelRoutes,
     }));
+    const reasoningEffort = nativeAccountEffort(defaultReasoningEffort);
     return codec.parse({
       ...catalog,
       default: allowedDefault
         ? {
             provider: allowedDefault.provider,
             model: allowedDefault.model,
-            reasoningEffort: allowedDefault.defaultEffort,
+            ...(reasoningEffort && { reasoningEffort }),
           }
-        : sameModelRoute(catalog.default, defaultRoute)
-          ? catalog.default
-          : defaultRoute,
+        : { provider: '', model: '' },
       groups,
+      failures: [],
       routableProviders: groups.map(({ id }) => id),
     });
   }
@@ -115,7 +194,8 @@ export function createAccountModelCatalog(
       target.workspaceId !== context.workspaceId
     )
       throw denied();
-    const option = native.adapter?.accountModelSelection;
+    const adapter = native.adapter;
+    const option = adapter?.accountModelSelection;
     const source = {
       employeeInstanceId: target.employeeInstanceId,
       employeeVersionId: target.employeeVersionId,
@@ -124,7 +204,7 @@ export function createAccountModelCatalog(
       { host: native.host, jobId: native.jobId },
       source,
     );
-    if (!option) {
+    if (!adapter || !option) {
       captureDEntryAccountPublicationSource(() => source);
       return { options: [], current: null };
     }
@@ -133,30 +213,46 @@ export function createAccountModelCatalog(
       organizationId: context.organizationId,
       personId: context.actor.id,
     };
-    const { choices, defaultModel, saved } = await awaitAccountAuthorityRead(
-      signal,
-      (active) =>
-        withDatabaseShortRead(
-          active,
-          async (tx) => {
-            const catalog = await readAccountModelChoices(employee, option, tx);
-            const saved = await readDEntryAccountModelSelection(employee, tx);
-            return { ...catalog, saved };
-          },
-          getDatabase(),
-          { repeatableRead: true },
-        ),
+    const codexAvailable = await option.codexAvailable?.(signal);
+    const {
+      choices,
+      modelRoutes,
+      defaultModel,
+      defaultReasoningEffort,
+      saved,
+    } = await awaitAccountAuthorityRead(signal, (active) =>
+      withDatabaseShortRead(
+        active,
+        async (tx) => {
+          const catalog = await readAccountModelChoices(
+            employee,
+            option,
+            tx,
+            codexAvailable,
+            {
+              provider: adapter.provider,
+              model: adapter.model,
+              reasoningEffort: adapter.modelInfo?.reasoning?.defaultEffort,
+            },
+          );
+          const saved = await readDEntryAccountModelSelection(employee, tx);
+          return { ...catalog, saved };
+        },
+        getDatabase(),
+        { repeatableRead: true },
+      ),
     );
     signal.throwIfAborted();
     const hasApi = choices.some(
-      ({ provider }) => provider === ACCOUNT_OPENAI_SOL_HIGH.provider,
+      ({ connectionId }) =>
+        connectionId === ACCOUNT_OPENAI_SOL_HIGH.connectionId,
     );
     const current = saved
       ? choices.find(
           (choice) =>
             choice.connectionId === saved.connectionId &&
             sameModelRoute(choice, saved.selected) &&
-            choice.defaultEffort === saved.selected.reasoningEffort,
+            choice.efforts.includes(saved.selected.reasoningEffort),
         )
       : defaultModel && choices.includes(defaultModel)
         ? defaultModel
@@ -165,25 +261,37 @@ export function createAccountModelCatalog(
       provider,
       model,
       defaultEffort,
+      label,
     }: (typeof choices)[number]) => ({
       provider,
       model,
       reasoningEffort: defaultEffort,
       label:
-        provider === ACCOUNT_OPENAI_SOL_HIGH.provider
+        label ??
+        (provider === ACCOUNT_OPENAI_SOL_HIGH.provider
           ? ACCOUNT_OPENAI_SOL_HIGH.label
-          : hasApi
+          : hasApi && model === ACCOUNT_OPENAI_SOL_HIGH.model
             ? 'GPT-6.2 Sol · Codex OAuth'
-            : PLATFORM_WORK_MODEL_LABELS[model],
+            : PLATFORM_WORK_MODEL_LABELS[
+                model as keyof typeof PLATFORM_WORK_MODEL_LABELS
+              ]),
     });
     captureDEntryAccountPublicationSource(() => ({
       ...source,
-      modelRoutes: choices,
+      modelRoutes,
       modelSelectionRevision: saved?.revision ?? null,
     }));
     return accountDraftModelCatalogResult.parse({
       options: choices.map(display),
-      current: current ? display(current) : null,
+      current: current
+        ? display({
+            ...current,
+            defaultEffort:
+              saved?.selected.reasoningEffort ??
+              defaultReasoningEffort ??
+              current.defaultEffort,
+          })
+        : null,
     });
   }
 

@@ -8,6 +8,7 @@ import {
   loginLandingSessionParam,
   type RequestContext,
 } from '@allrice/contracts';
+import { PLATFORM_MODEL_DEFAULT_EFFORT } from '@allrice/contracts/platform-model-api';
 import { IdentityError } from '@allrice/database';
 import { pluginCarrierFixture } from '../../../../packages/dsh-web-composition/tests/fixtures/employee-plugin-carrier';
 import { createAccountReadLifetime } from '../../../../packages/dsh-web-composition/src/employee-account-read-lifetime';
@@ -6558,6 +6559,112 @@ it.each([false, true])(
   },
 );
 
+it.each(['gpt-5-pro', 'gpt-4.1'] as const)(
+  'uses the latest no-effort %s selection when admitting the first prompt',
+  async (model) => {
+    const f = fixture();
+    f.bootstrap.directory.workspace.sessions[0]!.awaitingFirstPrompt = true;
+    f.publishMux(f.socket(), f.connectionId, {
+      ...f.bootstrap.directory,
+      revision: 2,
+    });
+    const root = f.workbench.getDirectory()!.roots[0]!;
+    const requestId = crypto.randomUUID();
+    const taskId = crypto.randomUUID();
+    const firstSelection = {
+      provider: 'openai',
+      model: 'gpt-5-pro',
+      reasoningEffort: 'high',
+    } as const;
+    const nativeSelection = { provider: 'openai', model };
+    const saved = {
+      ...nativeSelection,
+      revision: 2,
+      reasoningEffort: PLATFORM_MODEL_DEFAULT_EFFORT,
+    };
+    const original = fetch;
+    const admitted = vi.fn();
+    vi.stubGlobal('fetch', async (url: string, init: RequestInit) => {
+      const body = JSON.parse(String(init.body));
+      if (body.endpoint === 'session/selectModel') {
+        const { rpcId } = JSON.parse(body.envelope);
+        const first = rpcId === 'initial-high';
+        return Response.json(
+          {
+            type: 'server-response',
+            rpcId,
+            result: {
+              ok: true,
+              value: { selected: first ? firstSelection : nativeSelection },
+            },
+          },
+          {
+            headers: {
+              [accountModelSelectionRevisionHeader]: first ? '1' : '2',
+            },
+          },
+        );
+      }
+      if (body.endpoint === 'session/prompt') {
+        if (body.promptReceipt)
+          return Response.json({
+            type: 'server-response',
+            rpcId: 'selected-first-prompt',
+            result: { ok: true, value: { accepted: true } },
+          });
+        admitted(body.draftModel);
+        const draft = body.draftModel;
+        if (
+          draft?.revision !== saved.revision ||
+          draft?.provider !== saved.provider ||
+          draft?.model !== saved.model ||
+          draft?.reasoningEffort !== saved.reasoningEffort
+        )
+          return Response.json(
+            { error: { code: 'ENTRY_PROMPT_NOT_ACCEPTED' } },
+            { status: 409 },
+          );
+        return Response.json({ taskId, requestId }, { status: 202 });
+      }
+      return original(url, init);
+    });
+    const select = (rpcId: string, selection: typeof nativeSelection) =>
+      f.transport.fetch('api/session/selectModel', {
+        method: 'POST',
+        body: rpcEnvelope('session/selectModel', rpcId, {
+          request: { sessionId: f.first.nativeSessionId, ...selection },
+        }),
+      });
+    try {
+      await select('initial-high', firstSelection);
+      const reply = await select('native-default', nativeSelection);
+      expect((await reply.json()).result.value.selected).toEqual(
+        nativeSelection,
+      );
+      expect(f.workbench.firstPrompt!.begin(root, requestId, '首条消息')).toBe(
+        true,
+      );
+      f.workbench.captureDraftSelection!(root)(requestId);
+      const response = await f.transport.fetch('api/session/prompt', {
+        method: 'POST',
+        body: rpcEnvelope('session/prompt', 'selected-first-prompt', {
+          request: {
+            sessionId: f.first.nativeSessionId,
+            requestId,
+            content: [{ type: 'text', text: '首条消息' }],
+          },
+        }),
+      });
+      expect(admitted).toHaveBeenCalledExactlyOnceWith(saved);
+      expect(await response.json()).toMatchObject({
+        result: { ok: true, value: { accepted: true } },
+      });
+    } finally {
+      f.cancel();
+    }
+  },
+);
+
 it('pins a native skill choice until the user explicitly reselects after a catalog change', async () => {
   const f = fixture();
   const original = globalThis.fetch;
@@ -7826,7 +7933,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       throw new Error(`Unexpected endpoint: ${body.endpoint}`);
     });
 
-    // 1. Warm all 3 caches, verify hits, then verify unrelated / malformed / baseline frames do NOT evict.
+    // 1. Warm the startup reads. A settled model catalog never masks a platform change.
     expect(
       (
         await (
@@ -7887,12 +7994,12 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
         await (
           await f.transport.fetch('api/models/catalog', {
             method: 'POST',
-            body: rpcEnvelope('models/catalog', 'mc-hit', {}),
+            body: rpcEnvelope('models/catalog', 'mc-fresh', {}),
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 1 });
-    expect(modelVersion).toBe(1);
+    ).toEqual({ version: 2 });
+    expect(modelVersion).toBe(2);
 
     // 2. Simulate DSH $on listeners attached AFTER createWebSocket firing synchronously on the same WS message.
     let refetchPromise: Promise<Response> | undefined;
@@ -7983,7 +8090,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
       sock.removeEventListener('message', onDshMessage);
     }
 
-    // modelSelection projection & api-session/status each evict models/catalog.
+    // Model projections and status changes keep later catalog reads current.
     sock.dispatchEvent(
       new MessageEvent('message', {
         data: JSON.stringify({
@@ -8007,8 +8114,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 2 });
-    expect(modelVersion).toBe(2);
+    ).toEqual({ version: 3 });
+    expect(modelVersion).toBe(3);
 
     sock.dispatchEvent(
       new MessageEvent('message', {
@@ -8032,8 +8139,8 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 3 });
-    expect(modelVersion).toBe(3);
+    ).toEqual({ version: 4 });
+    expect(modelVersion).toBe(4);
 
     // 3. Pre-event in-flight requests completing AFTER the WS event must never coalesce post-event reads or backfill cache.
     holdUpstream = true;
@@ -8146,7 +8253,7 @@ describe('startup read-only RPC deduplication and post-nav client timing', () =>
           })
         ).json()
       ).result.value,
-    ).toEqual({ version: 4 });
+    ).toEqual({ version: 5 });
 
     // Also test post-event flight starting BEFORE pre-event flight settles: must NOT join pre-event flight,
     // and pre-event completion must NOT erase post-event's fresh cache entry.

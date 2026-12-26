@@ -1,6 +1,17 @@
 import {
+  ModelEffortIdSchema,
+  PLATFORM_MODEL_DEFAULT_EFFORT,
+  PlatformModelApiProviderSchema,
+} from '@allrice/contracts/platform-model-api';
+import {
+  lockPlatformModelApiSettings,
+  PlatformModelApiConflict,
+  platformApiModelsInScope,
+  readPlatformApiCredentials,
+  readPlatformModelApiSettings,
+} from './providers/platform-model-api.ts';
+import {
   ACCOUNT_OPENAI_SOL_HIGH,
-  ACCOUNT_SOL_HIGH,
   PLATFORM_WORK_MODELS,
   PlatformModelConfigurationSchema,
   sameDEntryEmployeeSessionTarget,
@@ -43,7 +54,7 @@ type ModelEmployee = Omit<ModelThread, 'threadId'> & {
 };
 const deny = () => new DataAccessError('authorization_denied');
 
-export const DEntryAccountModelChoiceSchema = z.discriminatedUnion('provider', [
+export const DEntryAccountModelChoiceSchema = z.union([
   z.strictObject({
     provider: z.literal('openai-codex'),
     model,
@@ -54,10 +65,28 @@ export const DEntryAccountModelChoiceSchema = z.discriminatedUnion('provider', [
     model: z.literal(ACCOUNT_OPENAI_SOL_HIGH.model),
     reasoningEffort: z.literal(ACCOUNT_OPENAI_SOL_HIGH.reasoningEffort),
   }),
+  z.strictObject({
+    provider: PlatformModelApiProviderSchema,
+    model: z.string().min(1).max(200),
+    reasoningEffort: ModelEffortIdSchema,
+  }),
 ]);
 export type DEntryAccountModelChoice = z.infer<
   typeof DEntryAccountModelChoiceSchema
 >;
+
+export type DEntryAccountModelOption = {
+  connectionId: string;
+  provider: DEntryAccountModelChoice['provider'];
+  model: string;
+  label?: string;
+  efforts: string[];
+  defaultEffort?: string;
+  explicitPolicy: boolean;
+  platformDefault?: boolean;
+  platformDefaultConfigured?: boolean;
+  credentialRevision?: number;
+};
 
 export class DEntryAccountModelPolicyBusy extends Error {
   constructor() {
@@ -73,7 +102,7 @@ export async function readDEntryAccountModelPool(
   lock = false,
   openAiSolHigh = false,
   route?: { provider: string; model: string },
-) {
+): Promise<DEntryAccountModelOption[]> {
   const [employee] =
     'threadId' in target
       ? await sql<{ id: string }[]>`
@@ -113,9 +142,22 @@ export async function readDEntryAccountModelPool(
     where p.employee_id=${employee.id} and p.organization_id=${target.organizationId}
       and p.workspace_id=${target.workspaceId}
       and not p.implicit_default`;
+  if (lock) {
+    try {
+      await lockPlatformModelApiSettings(sql);
+    } catch (error) {
+      if (error instanceof PlatformModelApiConflict)
+        throw new DEntryAccountModelPolicyBusy();
+      throw error;
+    }
+  }
+  const platform = await readPlatformModelApiSettings(sql);
+  const sameDefault = (provider: string, modelId: string) =>
+    platform.defaultModel?.provider === provider &&
+    platform.defaultModel.model === modelId;
   // A fallback target is authorized only after a qualifying failure.
   const rows =
-    route?.provider === 'openai'
+    route && route.provider !== 'openai-codex'
       ? []
       : await sql<
           {
@@ -138,11 +180,12 @@ export async function readDEntryAccountModelPool(
       and v.auth_mode='chatgpt_subscription' and m.enabled
       and m.model=any(${[...PLATFORM_WORK_MODELS]}::text[])
       ${route ? sql`and m.model=${route.model}` : sql``}
+      and not exists (select 1 from allrice_provider_circuit_breakers b where b.connection_id=c.id and b.kill_switch)
       and exists (select 1 from allrice_codex_subscriptions where enabled
         ${lock ? sql`for share nowait` : sql``})
     order by m.model
     ${lock ? sql`for share of p,c,v,m nowait` : sql``}`;
-  const choices = rows.map((row) => {
+  const choices: DEntryAccountModelOption[] = rows.map((row) => {
     const efforts = z.array(z.string()).parse(row.efforts);
     const available = effort.options.filter(
       (value) =>
@@ -159,16 +202,51 @@ export async function readDEntryAccountModelPool(
       model: model.parse(row.model),
       efforts: available,
       explicitPolicy: Boolean(grant),
+      platformDefault: sameDefault('openai-codex', row.model),
+      platformDefaultConfigured: platform.defaultModel !== undefined,
       defaultEffort:
-        preferred.success && available.includes(preferred.data)
-          ? preferred.data
-          : available[0],
+        sameDefault('openai-codex', row.model) &&
+        platform.defaultModel?.reasoningEffort &&
+        available.some(
+          (value) => value === platform.defaultModel?.reasoningEffort,
+        )
+          ? platform.defaultModel.reasoningEffort
+          : preferred.success && available.includes(preferred.data)
+            ? preferred.data
+            : available[0],
     };
   });
-  // An explicit employee policy remains authoritative. The opt-in only
-  // augments the defaults for employees without an explicit policy.
-  if (!openAiSolHigh || grant || (route && route.provider !== 'openai'))
-    return choices;
+  // Policies with explicit provenance still bound the employee's route.
+  if (grant) return choices;
+  for (const connection of await readPlatformApiCredentials(
+    platform,
+    sql,
+    lock,
+  )) {
+    if (route && route.provider !== connection.id) continue;
+    for (const entry of platformApiModelsInScope(connection)) {
+      if (route && route.model !== entry.id) continue;
+      const levels = entry.reasoning?.efforts.map(({ id }) => id) ?? [];
+      const defaultEffort =
+        entry.reasoning?.defaultEffort ?? PLATFORM_MODEL_DEFAULT_EFFORT;
+      const isDefault = sameDefault(connection.id, entry.id);
+      choices.push({
+        connectionId: connection.connectionId,
+        provider: connection.id,
+        model: entry.id,
+        label: entry.name,
+        efforts: [...new Set([...levels, defaultEffort])],
+        defaultEffort: isDefault
+          ? (platform.defaultModel?.reasoningEffort ?? defaultEffort)
+          : defaultEffort,
+        explicitPolicy: false,
+        platformDefault: isDefault,
+        platformDefaultConfigured: platform.defaultModel !== undefined,
+        credentialRevision: connection.revision,
+      });
+    }
+  }
+  if (!openAiSolHigh || (route && route.provider !== 'openai')) return choices;
   const api = ACCOUNT_OPENAI_SOL_HIGH;
   const [official] = await sql`
     select c.id from allrice_model_connections c
@@ -204,12 +282,15 @@ export async function readDEntryAccountModelSelection(
     model: string;
     effort: string;
     revision: number;
+    provider_key: string;
   };
   const [row] =
     'threadId' in target
       ? await sql<Row[]>`
-    select m.connection_id,m.model,m.effort,m.revision
+    select m.connection_id,m.model,m.effort,m.revision,p.provider_key
     from allrice_d_entry_account_model_selections m
+    join allrice_model_connections c on c.id=m.connection_id
+    join allrice_model_providers p on p.id=c.provider_id
     join allrice_chat_sessions t on t.employee_instance_id=m.employee_instance_id
       and t.organization_id=m.organization_id and t.workspace_id=m.workspace_id and t.owner_id=m.person_id
     where t.id=${target.threadId} and t.organization_id=${target.organizationId}
@@ -218,8 +299,10 @@ export async function readDEntryAccountModelSelection(
       and t.visibility='private' and t.execution_generation='4.0'
     ${lock ? sql`for share of m nowait` : sql``}`
       : await sql<Row[]>`
-    select m.connection_id,m.model,m.effort,m.revision
+    select m.connection_id,m.model,m.effort,m.revision,p.provider_key
     from allrice_d_entry_account_model_selections m
+    join allrice_model_connections c on c.id=m.connection_id
+    join allrice_model_providers p on p.id=c.provider_id
     join allrice_employee_instances i on i.id=m.employee_instance_id and i.owner_id=m.person_id
       and i.organization_id=m.organization_id and i.workspace_id=m.workspace_id
     join allrice_employee_assignments a on a.id=i.assignment_id and a.user_id=i.owner_id
@@ -233,7 +316,9 @@ export async function readDEntryAccountModelSelection(
     provider:
       row.connection_id === ACCOUNT_OPENAI_SOL_HIGH.connectionId
         ? 'openai'
-        : 'openai-codex',
+        : row.provider_key.startsWith('platform-api-')
+          ? row.provider_key.slice('platform-api-'.length)
+          : 'openai-codex',
     model: row.model,
     reasoningEffort: row.effort,
   });
@@ -269,14 +354,7 @@ export async function saveDEntryAccountModelSelection(
   signal: AbortSignal,
   openAiSolHigh?: () => boolean,
 ) {
-  const { model, reasoningEffort } = ACCOUNT_SOL_HIGH;
-  if (
-    target.parentNativeSessionId !== null ||
-    requested.model !== model ||
-    (requested.reasoningEffort !== undefined &&
-      requested.reasoningEffort !== reasoningEffort)
-  )
-    throw deny();
+  if (target.parentNativeSessionId !== null) throw deny();
   return withDEntryEmployeeSessionAuthority(
     context,
     host,
@@ -301,11 +379,11 @@ export async function saveDEntryAccountModelSelection(
           entry.provider === requested.provider &&
           entry.model === requested.model,
       );
+      const reasoningEffort = requested.reasoningEffort ?? route?.defaultEffort;
       if (
         !route ||
-        !route.efforts.includes(reasoningEffort) ||
-        (route.provider === ACCOUNT_OPENAI_SOL_HIGH.provider &&
-          !openAiSolHigh?.())
+        !reasoningEffort ||
+        !route.efforts.includes(reasoningEffort)
       )
         throw deny();
       const selected = DEntryAccountModelChoiceSchema.parse({
@@ -327,6 +405,7 @@ export async function saveDEntryAccountModelSelection(
       return {
         selected,
         connectionId: route.connectionId,
+        credentialRevision: route.credentialRevision,
         revision: row.revision,
       };
     },
@@ -343,6 +422,7 @@ export async function withDEntryAccountModelPoolDispatch(
     model: string;
     reasoningEffort?: string;
     pickerRevision?: number | null;
+    credentialRevision?: number;
   },
   signal: AbortSignal,
   send: (tx: Sql, active: AbortSignal) => Promise<void>,
@@ -361,6 +441,12 @@ export async function withDEntryAccountModelPoolDispatch(
       (entry) =>
         entry.connectionId === route.connectionId &&
         entry.model === route.model &&
+        entry.credentialRevision === route.credentialRevision &&
+        (route.pickerRevision !== null ||
+          !entry.platformDefaultConfigured ||
+          entry.explicitPolicy ||
+          (entry.platformDefault &&
+            entry.defaultEffort === route.reasoningEffort)) &&
         entry.efforts.length > 0 &&
         (route.reasoningEffort === undefined ||
           entry.efforts.some((effort) => effort === route.reasoningEffort)),

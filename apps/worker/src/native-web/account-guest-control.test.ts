@@ -122,6 +122,129 @@ async function mountFixtureSubagents(ctx: Context) {
   await ctx.plugin(SpawnSubagents, { providerName: 'spawn' }).await();
 }
 
+it('admits only the Worker-pinned model during native sync, including a model without an effort', async () => {
+  const ctx = new Context();
+  const home = await mkdtemp(join(tmpdir(), 'account-platform-model-'));
+  try {
+    await ctx.plugin(AgentRegistry);
+    await ctx
+      .plugin(JsonlPersistence, {
+        root: join(home, 'sessions'),
+        compression: 'none',
+      })
+      .await();
+    await ctx.plugin(SessionStore);
+    await ctx.plugin(SessionData).await();
+    await ctx.plugin(SessionProjectionRegistry).await();
+    await ctx.plugin(SystemPrompt, {});
+    await ctx.plugin(ToolRuntime, {}).await();
+    await ctx.plugin(NativeTools).await();
+    await ctx.plugin(LlmRuntime);
+    await ctx.plugin(AgentLoop, {});
+    ctx.llm.registerAdapter(
+      ['fixture'],
+      new GatewayLlmAdapter('http://localhost/v1/stream', undefined, {
+        provider: 'fixture',
+        model: 'test',
+        modelInfo: { provider: 'fixture', id: 'test', name: 'Fixture' },
+        resolveCallReference: async () => {
+          throw Error('Unexpected inference request');
+        },
+      }),
+    );
+    let write!: ReturnType<typeof installAccountModelWriteFence>;
+    await ctx.plugin((child) => {
+      write = installAccountModelWriteFence(child);
+    });
+    const { agent } = await ctx.agents.create({
+      sessionId: SessionId(randomUUID()),
+      meta: { cwd: home },
+      agentOptions: { provider: 'fixture', model: 'test' },
+    });
+
+    const controller = await mountFixtureSessionController(ctx, home);
+    const model = { provider: 'openai', id: 'gpt-4.1', name: 'GPT-4.1' };
+    const other = { ...model, id: 'gpt-4.1-mini' };
+    const adapter = new GatewayLlmAdapter(
+      'http://localhost/v1/stream',
+      undefined,
+      {
+        provider: model.provider,
+        model: model.id,
+        models: [],
+        platformModels: [model, other],
+        platformModelDuringSync: write.currentSelection,
+        resolveCallReference: async () => {
+          throw Error('Unexpected inference request');
+        },
+      },
+    );
+    const registered = ctx.llm.registerAdapter([model.provider], adapter);
+    try {
+      const nativeSelected = { provider: model.provider, model: model.id };
+      expect(await ctx.llm.listModels(model.provider)).toEqual([]);
+      await expect(
+        controller.selectModel({ sessionId: agent.id, ...nativeSelected }),
+      ).rejects.toThrow('Select an available model');
+      await expect(
+        write(
+          agent,
+          { ...nativeSelected, reasoningEffort: 'none' },
+          () => {},
+          async () => {
+            expect(
+              await ctx.llm.isModelInCatalog(model.provider, other.id),
+            ).toBe(false);
+            expect(
+              await controller.selectModel({
+                sessionId: agent.id,
+                ...nativeSelected,
+              }),
+            ).toEqual({ selected: nativeSelected });
+          },
+        ),
+      ).resolves.toBe(true);
+      expect(
+        agent.session
+          .snapshotEvents()
+          .find((event) => event.type === 'model/selection')?.data,
+      ).toEqual(nativeSelected);
+      const check = vi.fn();
+      const originalEvents = agent.session
+        .snapshotEvents()
+        .filter((event) => event.type === 'model/selection');
+      await expect(
+        write(
+          agent,
+          { ...nativeSelected, reasoningEffort: 'none' },
+          check,
+          async () => {
+            expect(
+              await controller.selectModel({
+                sessionId: agent.id,
+                ...nativeSelected,
+              }),
+            ).toEqual({ selected: nativeSelected });
+            expect(await ctx.sessions.flush(agent.session)).toBe(true);
+          },
+        ),
+      ).resolves.toBe('unchanged');
+      expect(check).toHaveBeenCalledOnce();
+      expect(
+        agent.session
+          .snapshotEvents()
+          .filter((event) => event.type === 'model/selection'),
+      ).toEqual(originalEvents);
+      expect(await ctx.llm.listModels(model.provider)).toEqual([]);
+    } finally {
+      registered();
+    }
+  } finally {
+    await ctx.fiber.dispose();
+    await rm(home, { recursive: true, force: true });
+  }
+});
+
 it('loads the sealed account Guest with the staged files and no Worker packages', async () => {
   const directory = await mkdtemp(
     join(tmpdir(), 'allrice-account-guest-seal-'),

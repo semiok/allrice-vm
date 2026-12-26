@@ -84,6 +84,9 @@ type ManagedGuestModelCall = {
     modelInfo: LlmResolvedModelInfo;
   }[];
   readonly historicalModels?: readonly LlmResolvedModelInfo[];
+  /** These local descriptors resolve native requests. Only the Host can admit a call. */
+  readonly platformModels?: readonly LlmResolvedModelInfo[];
+  platformModelDuringSync?(): { provider: string; model: string } | undefined;
   readonly lifetime?: AbortSignal;
   prepareSkillHistory?(
     request: GenerateOptions,
@@ -200,13 +203,14 @@ export function createDshGatewayProvider(
       visualReferences,
       onPreparedReasoningEffort,
     ) {
+      const boundEffort = binding.accountModelSelection?.reasoningEffort;
+      const nativeEffort = boundEffort === 'none' ? undefined : boundEffort;
       if (
         binding.provider !== route.provider ||
         binding.model !== route.model ||
         (binding.accountModelSelection !== undefined &&
           binding.native.attemptKind === 'assistant' &&
-          binding.accountModelSelection.reasoningEffort !==
-            input.reasoningEffort) ||
+          nativeEffort !== input.reasoningEffort) ||
         route.transport !== 'sse'
       )
         throw new ModelGatewayError('BINDING_INVALID');
@@ -216,8 +220,7 @@ export function createDshGatewayProvider(
       let prepared;
       try {
         const selectedEffort =
-          binding.accountModelSelection?.reasoningEffort ??
-          input.reasoningEffort;
+          boundEffort === undefined ? input.reasoningEffort : nativeEffort;
         // Native titles select the least supported effort.
         // Compaction follows the admitted conversation choice.
         const effort = titleModelInfo
@@ -256,7 +259,9 @@ export function createDshGatewayProvider(
           // Guest replay metadata is never authority to replay native OpenAI
           // items under a shared Host credential. Use DSH's normal neutral
           // history conversion on this route, retaining text and tool history.
-          ...(route.provider === 'openai' || route.provider === 'deepseek'
+          ...(binding.accountModelSelection?.credentialRevision !== undefined ||
+          route.provider === 'openai' ||
+          route.provider === 'deepseek'
             ? {
                 messages: input.messages.map((message) => {
                   if (message.role !== 'assistant') return message;
@@ -297,9 +302,18 @@ export class GatewayLlmAdapter extends LlmAdapter {
     if (!route || route.provider !== provider)
       return super.listModels(provider);
     route.lifetime?.throwIfAborted();
-    return route.models
-      ? route.models.map(({ modelInfo }) => modelInfo)
-      : [await this.resolveModel(provider, route.model)];
+    if (!route.models) return [await this.resolveModel(provider, route.model)];
+    const models = route.models.map(({ modelInfo }) => modelInfo);
+    const selected = route.platformModelDuringSync?.();
+    if (
+      selected?.provider !== provider ||
+      models.some(({ id }) => id === selected.model)
+    )
+      return models;
+    const authorized = route.platformModels?.find(
+      ({ id }) => id === selected.model,
+    );
+    return authorized ? [...models, authorized] : models;
   }
   override async resolveModel(
     provider: string,
@@ -318,6 +332,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
     } else if (route.model === model) {
       return route.modelInfo ?? super.resolveModel(provider, model, signal);
     }
+    const platform = route.platformModels?.find(({ id }) => id === model);
+    if (platform) return platform;
     // Native image admission and compaction size retained history from its
     // recorded model. Historical descriptors never appear in listModels or
     // confer authority to stream against that model.
@@ -349,7 +365,8 @@ export class GatewayLlmAdapter extends LlmAdapter {
         if (
           provider !== this.managed.provider ||
           (this.managed.models
-            ? !this.managed.models.some((value) => value.model === model)
+            ? !this.managed.models.some((value) => value.model === model) &&
+              !this.managed.platformModels?.some(({ id }) => id === model)
             : model !== this.managed.model) ||
           !sessionId ||
           !signal
