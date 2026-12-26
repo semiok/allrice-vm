@@ -13,6 +13,7 @@ import {
   listBrowserWorkspaces,
 } from './browser-control.ts';
 import { lockBrowserBindingOperations } from './browser-control-authority.ts';
+import { lockDEntryBrowserOpeningPolicies } from './d-entry-browser-continuation.ts';
 import {
   localBrowserEffectStatus,
   ownedLocalBrowserOperation,
@@ -197,6 +198,43 @@ suite(
       if (storageRoot?.includes('/allrice-browser-locks-'))
         await rm(storageRoot, { recursive: true, force: true });
       vi.unstubAllEnvs();
+    });
+
+    it('defers a locked browser policy and denies a missing policy immediately', async () => {
+      const f = await createLocalBrowserFixture(db, storageRoot);
+      const operation = await createBrowserOperation(
+        f.context,
+        f.browser.command,
+        randomUUID(),
+        db,
+      );
+      const id = operation.snapshot.binding.attempt.operationId;
+      const locked = deferred<void>();
+      const release = deferred<void>();
+      const hold = db.begin(async (tx) => {
+        expect(
+          await tx`select 1 as policy from allrice_runtime_policy_controls
+          where organization_id=${f.org} and workspace_id=${f.workspace} for update`,
+        ).toHaveLength(1);
+        locked.resolve();
+        await release.promise;
+      });
+      try {
+        await Promise.race([locked.promise, hold]);
+        await expect(
+          db.begin((tx) => lockDEntryBrowserOpeningPolicies(tx, [id])),
+        ).resolves.toEqual([{ id, allowed: false, busy: true }]);
+      } finally {
+        release.resolve();
+        await hold;
+      }
+      await db.begin(async (tx) => {
+        await tx`delete from allrice_runtime_policy_controls
+          where organization_id=${f.org} and workspace_id=${f.workspace}`;
+        expect(await lockDEntryBrowserOpeningPolicies(tx, [id])).toEqual([
+          { id, allowed: false, busy: false },
+        ]);
+      });
     });
 
     it('serializes account capacity with a real advisory lock, in persisted FIFO order', async () => {

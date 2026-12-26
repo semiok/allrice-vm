@@ -63,7 +63,7 @@ it('reads only in the foreground without a live viewer and stops after denial', 
   }
 });
 
-it('discards an older decode and refuses input until the new viewport is painted', async () => {
+function stubSidebarSocket() {
   const sent: Array<Record<string, unknown>> = [];
   class FakeSocket {
     static OPEN = 1;
@@ -88,6 +88,44 @@ it('discards an older decode and refuses input until the new viewport is painted
     CLOSING: FakeSocket.CLOSING,
   });
   vi.stubGlobal('location', new URL('https://workbench.test/'));
+  const json = (data: unknown) =>
+    socket.onmessage?.({ data: JSON.stringify(data) });
+  return { sent, socket, json };
+}
+
+const view = {
+  id: '00000000-0000-4000-8000-000000000099',
+  fence: 7,
+  mode: 'human',
+  address: null,
+  occupyingEmployee: null,
+};
+
+function deliverFrame(
+  socket: ReturnType<typeof stubSidebarSocket>['socket'],
+  revision: number,
+) {
+  const bytes = new ArrayBuffer(10);
+  const header = new DataView(bytes);
+  header.setUint32(0, view.fence);
+  header.setUint32(4, revision);
+  header.setUint16(8, 0xffd8);
+  socket.onmessage?.({ data: bytes });
+}
+
+function sidebarEvents() {
+  return {
+    ready: vi.fn(),
+    viewport: vi.fn(),
+    painted: vi.fn(),
+    point: vi.fn(),
+    notice: vi.fn(),
+    disconnected: vi.fn(),
+  };
+}
+
+it('discards an older decode and refuses input until the new viewport is painted', async () => {
+  const { sent, socket, json } = stubSidebarSocket();
   const stale = Promise.withResolvers<ImageBitmap>();
   const fresh = Promise.withResolvers<ImageBitmap>();
   const decode = vi
@@ -102,31 +140,9 @@ it('discards an older decode and refuses input until the new viewport is painted
     getContext: () => ({ drawImage }),
     getBoundingClientRect: () => ({ left: 0, top: 0, width: 400, height: 400 }),
   } as unknown as HTMLCanvasElement;
-  const events = {
-    ready: vi.fn(),
-    painted: vi.fn(),
-    point: vi.fn(),
-    notice: vi.fn(),
-    disconnected: vi.fn(),
-  };
-  const view = {
-    id: '00000000-0000-4000-8000-000000000099',
-    fence: 7,
-    mode: 'human',
-    address: null,
-    occupyingEmployee: null,
-  };
+  const events = sidebarEvents();
   const renderer = connectSidebarBrowser(selection, view, canvas, events);
-  const json = (data: unknown) =>
-    socket.onmessage?.({ data: JSON.stringify(data) });
-  const frame = (revision: number) => {
-    const bytes = new ArrayBuffer(10);
-    const header = new DataView(bytes);
-    header.setUint32(0, view.fence);
-    header.setUint32(4, revision);
-    header.setUint16(8, 0xffd8);
-    socket.onmessage?.({ data: bytes });
-  };
+  const frame = (revision: number) => deliverFrame(socket, revision);
   try {
     socket.onopen?.();
     json({
@@ -176,6 +192,14 @@ it('discards an older decode and refuses input until the new viewport is painted
       viewportRevision: 2,
     });
     json({ kind: 'ack', seq: 2 });
+    expect(renderer.input({ type: 'zoom', scale: 1.25 })).toBe(true);
+    expect(events.viewport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ zoom: 1 }),
+    );
+    json({ kind: 'ack', seq: 3, failed: true });
+    expect(events.viewport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ zoom: 1 }),
+    );
     const beforeZoom = Promise.withResolvers<ImageBitmap>();
     const afterZoom = Promise.withResolvers<ImageBitmap>();
     decode
@@ -186,9 +210,12 @@ it('discards an older decode and refuses input until the new viewport is painted
     expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(false);
     json({
       kind: 'ack',
-      seq: 3,
-      viewport: { width: 390, height: 780, viewportRevision: 3 },
+      seq: 4,
+      viewport: { width: 390, height: 780, viewportRevision: 3, zoom: 1.25 },
     });
+    expect(events.viewport).toHaveBeenLastCalledWith(
+      expect.objectContaining({ zoom: 1.25 }),
+    );
     frame(3);
     beforeZoom.resolve(image);
     await expect.poll(() => decode.mock.calls.length).toBe(4);
@@ -199,9 +226,71 @@ it('discards an older decode and refuses input until the new viewport is painted
     expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(true);
     expect(sent.at(-1)).toMatchObject({
       kind: 'input',
-      seq: 4,
+      seq: 5,
       viewportRevision: 3,
     });
+  } finally {
+    renderer.close();
+  }
+});
+
+it('retries a busy viewport after composition and coalesces a newer target while waiting', async () => {
+  vi.useFakeTimers();
+  const { sent, socket, json } = stubSidebarSocket();
+  vi.stubGlobal(
+    'createImageBitmap',
+    vi.fn(async () => ({ width: 640, height: 360, close() {} })),
+  );
+  const canvas = {
+    width: 0,
+    height: 0,
+    getContext: () => ({ drawImage() {} }),
+  } as unknown as HTMLCanvasElement;
+  const events = sidebarEvents();
+  const renderer = connectSidebarBrowser(selection, view, canvas, events);
+  const portrait = { width: 390, height: 780 };
+  const larger = { width: 520, height: 950 };
+  try {
+    json({
+      kind: 'state',
+      view,
+      viewport: { width: 1280, height: 720, viewportRevision: 1 },
+    });
+    deliverFrame(socket, 1);
+    await vi.advanceTimersByTimeAsync(0);
+    expect(renderer.input({ type: 'composition', text: 'ni' })).toBe(true);
+    json({ kind: 'ack', seq: 1 });
+    renderer.resize(portrait);
+    expect(sent).toHaveLength(1);
+    expect(renderer.input({ type: 'commit', text: '你' })).toBe(true);
+    json({ kind: 'ack', seq: 2 });
+    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 3, size: portrait });
+    json({ kind: 'viewport', seq: 3, failed: true });
+    await vi.advanceTimersByTimeAsync(99);
+    expect(sent).toHaveLength(3);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 4, size: portrait });
+    renderer.resize(larger);
+    json({ kind: 'viewport', seq: 4, failed: true });
+    await vi.advanceTimersByTimeAsync(100);
+    expect(sent.at(-1)).toEqual({ kind: 'viewport', seq: 5, size: larger });
+    json({
+      kind: 'viewport',
+      seq: 5,
+      viewport: { ...larger, viewportRevision: 2 },
+    });
+    expect(events.viewport).toHaveBeenLastCalledWith({
+      ...larger,
+      viewportRevision: 2,
+      zoom: 1,
+    });
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sent).toHaveLength(5);
+    renderer.resize(portrait);
+    json({ kind: 'viewport', seq: 6, failed: true });
+    renderer.close();
+    await vi.advanceTimersByTimeAsync(5000);
+    expect(sent).toHaveLength(6);
   } finally {
     renderer.close();
   }

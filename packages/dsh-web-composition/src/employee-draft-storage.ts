@@ -26,6 +26,14 @@ const tabViewKey = (key: string) =>
 const accountTabKey = (key: string) =>
   tabViewKey(key) || conversationKey(key) || key.startsWith(sidebarPrefix);
 let installed = false;
+let durableAccountTabStorage:
+  Pick<Storage, 'getItem' | 'setItem' | 'removeItem'> | undefined;
+
+/** A committed request ID must survive a reload. Do not use the draft
+ * adapter's in-memory recovery for requests that can already be dispatched. */
+export function accountRequestTabStorage() {
+  return installed ? durableAccountTabStorage : globalThis.sessionStorage;
+}
 
 const conversationKey = (key: string) =>
   key.startsWith(conversationPrefix) && key !== widthKey;
@@ -622,6 +630,13 @@ export function installAccountWorkbenchDraftStorage(
     '/';
   const session =
     browserStorage('sessionStorage', undefined) ?? window.sessionStorage;
+  if (session instanceof window.Storage) {
+    durableAccountTabStorage = {
+      getItem: session.getItem.bind(session),
+      setItem: session.setItem.bind(session),
+      removeItem: session.removeItem.bind(session),
+    };
+  }
   const migrated = new Set<string>();
   const mapKey = (key: string) => {
     if (!accountTabKey(key)) return key;

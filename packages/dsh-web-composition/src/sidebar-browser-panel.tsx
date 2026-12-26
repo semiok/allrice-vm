@@ -153,9 +153,10 @@ export function SidebarBrowserPanel({
   authority: AbortSignal;
   requestOpen(
     url: string,
+    dismissUnknownRequestId?: string,
   ): Promise<
     | { kind: 'success' | 'error'; text?: string }
-    | { kind: 'pending'; requestId: string }
+    | { kind: 'pending' | 'unconfirmed-failure'; requestId: string }
   >;
 }) {
   const { view, availability } = useSyncExternalStore(
@@ -175,6 +176,10 @@ export function SidebarBrowserPanel({
   const [opening, setOpening] = useState(false);
   const [destination, setDestination] = useState('');
   const [openError, setOpenError] = useState('');
+  const [unknownOpen, setUnknownOpen] = useState<{
+    requestId: string;
+    url: string;
+  }>();
   const [submittingOpen, setSubmittingOpen] = useState(false);
   const openInFlight = useRef(false);
   const openForm = useId();
@@ -259,6 +264,7 @@ export function SidebarBrowserPanel({
                 pending === 'reconnecting' ? null : pending,
               );
           },
+          viewport: (current) => setZoom(current.zoom),
           painted: (current) => {
             setPainted(current);
             if (!current) {
@@ -336,23 +342,22 @@ export function SidebarBrowserPanel({
     const surface = stage.current;
     if (!surface || !ready || replaced) return;
     let timer: ReturnType<typeof setTimeout> | undefined;
-    let lastWidth = 0;
-    let lastHeight = 0;
+    let targetWidth = 0;
+    let targetHeight = 0;
     const observer = new ResizeObserver(([entry]) => {
-      clearTimeout(timer);
       if (!entry || document.hidden) return;
       const width = Math.round(entry.contentRect.width);
       const height = Math.round(entry.contentRect.height);
-      if (
-        width < 1 ||
-        height < 1 ||
-        (width === lastWidth && height === lastHeight)
-      )
-        return;
+      if (width === targetWidth && height === targetHeight) return;
+      clearTimeout(timer);
+      targetWidth = width;
+      targetHeight = height;
+      if (width < 1 || height < 1) return;
       timer = setTimeout(() => {
-        if (document.hidden || !surface.getClientRects().length) return;
-        lastWidth = width;
-        lastHeight = height;
+        if (document.hidden || !surface.getClientRects().length) {
+          targetWidth = targetHeight = 0;
+          return;
+        }
         transport.current?.resize({ width, height });
       }, 100);
     });
@@ -451,6 +456,42 @@ export function SidebarBrowserPanel({
     if (!human || !ready || controlPending) return false;
     return transport.current?.input(event) ?? false;
   }
+  async function submitOpen(url: string, dismissUnknownRequestId?: string) {
+    if (openInFlight.current || authority.aborted) return;
+    openInFlight.current = true;
+    setSubmittingOpen(true);
+    setOpenError('');
+    try {
+      const result = await requestOpen(url, dismissUnknownRequestId);
+      if (authority.aborted) return;
+      if (result.kind === 'unconfirmed-failure') {
+        setUnknownOpen({ requestId: result.requestId, url });
+        setOpenError(
+          '原请求已结束，暂时无法确认是否受理。可结束核对后手动重新提交。',
+        );
+        return;
+      }
+      setUnknownOpen(undefined);
+      if (result.kind === 'pending') {
+        setOpenError('正在核对原打开请求。可在当前会话的任务队列查看状态。');
+        return;
+      }
+      if (result.kind === 'error') {
+        setOpenError(result.text || '未能提交打开请求，请重试。');
+        return;
+      }
+      setOpening(false);
+      setDestination('');
+      setNotice('打开请求已提交给当前员工。');
+      source.refresh();
+    } catch {
+      if (!authority.aborted)
+        setOpenError('暂未确认打开请求，请查看会话中的发送状态。');
+    } finally {
+      openInFlight.current = false;
+      if (!authority.aborted) setSubmittingOpen(false);
+    }
+  }
   const shownAddress =
     address && address !== 'about:blank' ? address : view?.address;
   const domain = shownAddress?.replace(/^https?:\/\//, '');
@@ -533,24 +574,25 @@ export function SidebarBrowserPanel({
                   size="sm"
                   variant="ghost"
                   aria-label="缩小"
-                  disabled={!ready || controlPending || zoom <= 0.75}
-                  onClick={() => {
-                    if (sendInput({ type: 'zoom', scale: zoom - 0.25 }))
-                      setZoom(zoom - 0.25);
-                  }}
+                  disabled={!painted || !ready || controlPending || zoom <= 1}
+                  onClick={() =>
+                    sendInput({ type: 'zoom', scale: Math.max(1, zoom - 0.25) })
+                  }
                 >
                   −
                 </Button>
-                <span>{zoom * 100}%</span>
+                <span>{Math.round(zoom * 100)}%</span>
                 <Button
                   size="sm"
                   variant="ghost"
                   aria-label="放大"
-                  disabled={!ready || controlPending || zoom >= 1.5}
-                  onClick={() => {
-                    if (sendInput({ type: 'zoom', scale: zoom + 0.25 }))
-                      setZoom(zoom + 0.25);
-                  }}
+                  disabled={!painted || !ready || controlPending || zoom >= 1.5}
+                  onClick={() =>
+                    sendInput({
+                      type: 'zoom',
+                      scale: Math.min(1.5, zoom + 0.25),
+                    })
+                  }
                 >
                   +
                 </Button>
@@ -794,6 +836,7 @@ export function SidebarBrowserPanel({
             onClick={() => {
               setOpening(true);
               setOpenError('');
+              setUnknownOpen(undefined);
             }}
           >
             手动打开浏览器
@@ -805,12 +848,7 @@ export function SidebarBrowserPanel({
           {notice}
         </div>
       )}
-      <Dialog
-        open={opening}
-        onOpenChange={(open) => {
-          if (!openInFlight.current) setOpening(open);
-        }}
-      >
+      <Dialog open={opening} onOpenChange={setOpening}>
         <DialogContent size="compact">
           <DialogHeader
             close={
@@ -820,7 +858,6 @@ export function SidebarBrowserPanel({
                     type="button"
                     variant="ghost"
                     size="sm"
-                    disabled={submittingOpen}
                     aria-label="关闭"
                   >
                     <IconCloseOutlineRegular size={16} />
@@ -839,7 +876,7 @@ export function SidebarBrowserPanel({
               id={openForm}
               noValidate
               className={css.openSite}
-              onSubmit={async (event) => {
+              onSubmit={(event) => {
                 event.preventDefault();
                 if (openInFlight.current || authority.aborted) return;
                 const site = sidebarBrowserAddress(destination);
@@ -851,33 +888,7 @@ export function SidebarBrowserPanel({
                   );
                   return;
                 }
-                openInFlight.current = true;
-                setSubmittingOpen(true);
-                setOpenError('');
-                try {
-                  const result = await requestOpen(site);
-                  if (authority.aborted) return;
-                  if (result.kind === 'pending') {
-                    setOpenError(
-                      '正在核对原打开请求。可在当前会话的任务队列查看状态。',
-                    );
-                    return;
-                  }
-                  if (result.kind === 'error') {
-                    setOpenError(result.text || '未能提交打开请求，请重试。');
-                    return;
-                  }
-                  setOpening(false);
-                  setDestination('');
-                  setNotice('打开请求已提交给当前员工。');
-                  source.refresh();
-                } catch {
-                  if (!authority.aborted)
-                    setOpenError('暂未确认打开请求，请查看会话中的发送状态。');
-                } finally {
-                  openInFlight.current = false;
-                  if (!authority.aborted) setSubmittingOpen(false);
-                }
+                void submitOpen(site);
               }}
             >
               <Input
@@ -909,17 +920,25 @@ export function SidebarBrowserPanel({
                   {openError}
                 </span>
               )}
+              {unknownOpen && (
+                <Button
+                  type="button"
+                  size="sm"
+                  variant="outline"
+                  disabled={submittingOpen}
+                  onClick={() =>
+                    void submitOpen(unknownOpen.url, unknownOpen.requestId)
+                  }
+                >
+                  结束核对原请求
+                </Button>
+              )}
             </form>
           </DialogBody>
           <DialogFooter>
             <DialogClose
               render={
-                <Button
-                  type="button"
-                  variant="ghost"
-                  size="sm"
-                  disabled={submittingOpen}
-                >
+                <Button type="button" variant="ghost" size="sm">
                   取消
                 </Button>
               }

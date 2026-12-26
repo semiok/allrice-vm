@@ -343,6 +343,22 @@ suite(
           driver.perform({ type: 'click', elementId: target.id }, before),
         ).rejects.toThrow('BROWSER_OBSERVATION_STALE');
         expect(driver.viewportSize()).toEqual({ width: 390, height: 780 });
+        const page = context.pages()[0]!;
+        const start = page.screencast.start.bind(page.screencast);
+        vi.spyOn(page.screencast, 'start').mockImplementationOnce((options) =>
+          start({
+            ...options,
+            onFrame: (frame) =>
+              options?.onFrame?.({
+                ...frame,
+                data: Buffer.concat([
+                  frame.data.subarray(0, 3),
+                  Buffer.from([0xff, 0xff]),
+                  frame.data.subarray(3),
+                ]),
+              }),
+          }),
+        );
         const frame = deferred<{
           data: Buffer;
           viewportWidth: number;
@@ -351,7 +367,9 @@ suite(
         await driver.startScreencast(frame.resolve);
         const cast = await frame.promise;
         expect([cast.viewportWidth, cast.viewportHeight]).toEqual([390, 780]);
-        const page = context.pages()[0]!;
+        expect([...cast.data.subarray(0, 5)]).toEqual([
+          0xff, 0xd8, 0xff, 0xff, 0xff,
+        ]);
         const pixels = await page.evaluate(async (wire) => {
           const bytes = Uint8Array.from(atob(wire), (unit) =>
             unit.charCodeAt(0),
@@ -380,6 +398,7 @@ suite(
         expect(fresh.revision).toBeGreaterThan(before.revision);
         await driver.stopScreencast();
         await driver.input({ type: 'zoom', scale: 1.25 });
+        await expect(driver.viewportZoom()).resolves.toBeCloseTo(1.25);
         const point = await page.evaluate(() => {
           const viewport = visualViewport!;
           const rect = document
@@ -398,6 +417,10 @@ suite(
           y: point.y / 779,
         });
         expect(await page.locator('output').textContent()).toBe('zoom hit');
+        await driver.input({ type: 'refresh' });
+        await expect(driver.viewportZoom()).resolves.toBe(
+          await page.evaluate(() => visualViewport!.scale),
+        );
         await driver.close();
       } finally {
         await pinned.close();

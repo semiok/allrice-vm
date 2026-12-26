@@ -1,5 +1,6 @@
 import {
   type DEntryFirstPromptSchema,
+  type DEntryPromptReceipt,
   DEntryPromptReceiptSchema,
   DEntryPromptRequestIdSchema,
 } from '@allrice/contracts';
@@ -34,9 +35,7 @@ const receiptEnvelope = z.object({
 type BlankPromptPhase = 'sending' | 'checking' | 'accepted' | 'retired';
 const pendingFirstPrompt = z.object({ requestId: DEntryPromptRequestIdSchema });
 
-type PromptReceipt = z.infer<typeof DEntryPromptReceiptSchema>;
-
-export function accountFirstPromptReceiptPhase(receipt: PromptReceipt) {
+export function accountFirstPromptReceiptPhase(receipt: DEntryPromptReceipt) {
   if (receipt.state === 'cancelled') return;
   if (receipt.nativeNotAccepted) return 'rejected';
   if (receipt.state === 'failed')
@@ -48,7 +47,7 @@ export function accountFirstPromptReceiptPhase(receipt: PromptReceipt) {
 
 export function accountFirstPromptDisplayPhase(
   local: FirstPrompt | undefined,
-  receipt: PromptReceipt | undefined,
+  receipt: DEntryPromptReceipt | undefined,
 ) {
   if (local?.confirmedFailure) return local.phase;
   if (!receipt || (local && local.requestId !== receipt.requestId))
@@ -81,23 +80,26 @@ export async function readAccountPromptReceipt(
   signal: AbortSignal,
   {
     retireUnrecorded = false,
-    includeTextDigest = false,
+    textProofEmployeeId,
   }: {
     retireUnrecorded?: boolean;
-    includeTextDigest?: boolean;
+    textProofEmployeeId?: string;
   } = {},
 ): Promise<{
   withdrawn: boolean;
   loginRequired?: true;
   empty?: true;
-  receipt?: PromptReceipt;
+  receipt?: DEntryPromptReceipt;
 }> {
   const response = await fetch(
     '/api/v1/me/native-task-queue?' +
       new URLSearchParams({
         threadId,
         requestId,
-        ...(includeTextDigest && { includeTextDigest: '1' }),
+        ...(textProofEmployeeId && {
+          includeTextDigest: '1',
+          employeeInstanceId: textProofEmployeeId,
+        }),
         ...(retireUnrecorded && { action: 'retire-unrecorded' }),
       }),
     {
@@ -216,7 +218,7 @@ export function createAccountFirstPromptTracker(
     else if (phase === 'rejected') void recordBlank(record, 'retired');
     publish();
   }
-  function applyReceipt(record: Pending, receipt: PromptReceipt) {
+  function applyReceipt(record: Pending, receipt: DEntryPromptReceipt) {
     if (receipt.requestId !== record.value.requestId) return;
     const accepted = receipt.nativeAccepted && noteAcceptance(record);
     const phase = accountFirstPromptReceiptPhase(receipt);
@@ -362,6 +364,10 @@ export function createAccountFirstPromptTracker(
       }
       update(record, 'accepted');
       if (record.finished) record.forget();
+    },
+    observeReceipt(root: AccountWorkbenchRoot, receipt: DEntryPromptReceipt) {
+      const record = get(root);
+      if (record?.dispatched) applyReceipt(record, receipt);
     },
     restore(
       root: AccountWorkbenchRoot,

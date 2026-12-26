@@ -840,6 +840,7 @@ async function currentContinuingWorkspace(
   input: DEntryDataAction & { workerId: string },
   open?: z.infer<typeof workspaceOpen>,
 ) {
+  if (open?.location === 'local' || open?.requireLocalInputs) return null;
   const { organizationId, workspaceId } = input.claim.session;
   const rows = dEntryBrowserContinuations(
     tx,

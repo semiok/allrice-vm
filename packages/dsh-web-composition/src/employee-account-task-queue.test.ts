@@ -6,22 +6,36 @@ import type {
   SessionLiveEventEntry,
   SessionTransientEventEntry,
 } from '@deepseek-ai/dsh-api-session-controller/client';
-import { describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   bindCancelledQueuedPromptConvergence,
   readNativeFirstPrompt,
   submitEmployeeSessionRequest,
 } from './employee-account-task-queue';
-import type { AccountFirstPromptTracker } from '../../../apps/web/lib/d-entry/account-first-prompt';
+import {
+  createAccountFirstPromptTracker,
+  type AccountFirstPromptTracker,
+} from '../../../apps/web/lib/d-entry/account-first-prompt';
 import type { EmployeeAccountSelection } from './employee-account-workbench';
 
 const browserReceiptScope = {
   organizationId: 'organization',
   workspaceId: 'workspace',
+  employeeInstanceId: 'employee',
   personId: 'person',
   loginSessionId: 'login',
   threadId: 'thread',
 };
+
+function stubReceiptStorage() {
+  const saved = new Map<string, string>();
+  vi.stubGlobal('sessionStorage', {
+    getItem: (key: string) => saved.get(key) ?? null,
+    setItem: (key: string, value: string) => saved.set(key, value),
+    removeItem: (key: string) => saved.delete(key),
+  });
+  return saved;
+}
 
 function acceptedBrowserReceipt(requestId: string, text: string) {
   return Response.json({
@@ -272,6 +286,10 @@ function createHarness(
 }
 
 describe('bindCancelledQueuedPromptConvergence', () => {
+  beforeEach(() => {
+    stubReceiptStorage();
+  });
+  afterEach(() => vi.unstubAllGlobals());
   it('tracks the pre-receipt composer echo until Inbox acceptance, without accepting or releasing its attachments early', async () => {
     const receipt = Promise.withResolvers<unknown>();
     const harness = createHarness(() => receipt.promise);
@@ -584,12 +602,7 @@ describe('bindCancelledQueuedPromptConvergence', () => {
       .mockImplementationOnce(() => initial.promise)
       .mockResolvedValue({ ok: true });
     const harness = createHarness(remote);
-    const saved = new Map<string, string>();
-    vi.stubGlobal('sessionStorage', {
-      getItem: (key: string) => saved.get(key) ?? null,
-      setItem: (key: string, value: string) => saved.set(key, value),
-      removeItem: (key: string) => saved.delete(key),
-    });
+    const saved = stubReceiptStorage();
     const receipt = (state: 'queued' | 'cancelled' | 'failed') =>
       Response.json({
         receipt: { requestId: 'req-1', state, nativeAccepted: false },
@@ -637,7 +650,7 @@ describe('bindCancelledQueuedPromptConvergence', () => {
         requestId: 'req-1',
       });
       expect(fetchReceipt).toHaveBeenCalledWith(
-        '/api/v1/me/native-task-queue?threadId=thread&requestId=req-1&includeTextDigest=1',
+        '/api/v1/me/native-task-queue?threadId=thread&requestId=req-1&includeTextDigest=1&employeeInstanceId=employee',
         expect.objectContaining({ method: 'GET' }),
       );
       expect(remote).toHaveBeenCalledOnce();
@@ -650,7 +663,7 @@ describe('bindCancelledQueuedPromptConvergence', () => {
         text: '原打开请求已结束，可以重新提交网址。',
       });
       expect(fetchReceipt).toHaveBeenLastCalledWith(
-        '/api/v1/me/native-task-queue?threadId=thread&requestId=req-1&includeTextDigest=1&action=retire-unrecorded',
+        '/api/v1/me/native-task-queue?threadId=thread&requestId=req-1&includeTextDigest=1&employeeInstanceId=employee&action=retire-unrecorded',
         expect.objectContaining({ method: 'POST' }),
       );
       expect(saved.size).toBe(0);
@@ -712,6 +725,208 @@ describe('bindCancelledQueuedPromptConvergence', () => {
       }
     },
   );
+
+  it('retires a missing browser request from the blank session first-prompt tracker before retrying', async () => {
+    const remote = vi.fn();
+    const harness = createHarness(remote);
+    Object.assign(harness.session, { getSnapshot: () => ({ blank: true }) });
+    const lifetime = new AbortController();
+    const { signal } = lifetime;
+    const root = {
+      signal,
+      target: {
+        ...browserReceiptScope,
+        employeeInstanceId: 'employee',
+        nativeWorkspaceId: 'native-workspace',
+        nativeSessionId: harness.session.sessionId,
+        vmId: 'vm',
+      },
+    };
+    const tracker = createAccountFirstPromptTracker('login', signal);
+    const view = { root, signal } as ReturnType<
+      EmployeeAccountSelection['getSnapshot']
+    >;
+    const text = '请打开 https://example.com/';
+    const scope = harness.root.plugin((ctx) =>
+      bindCancelledQueuedPromptConvergence(ctx, undefined, {
+        tracker,
+        selection: { getSnapshot: () => view } as EmployeeAccountSelection,
+      }),
+    );
+    await scope;
+    remote
+      .mockImplementationOnce(async ({ requestId }) => {
+        await tracker.dispatch(
+          root,
+          requestId,
+          'rpc-1',
+          async () => new Response(null, { status: 503 }),
+        );
+        return { ok: false, error: { code: 'gateway/unavailable' } };
+      })
+      .mockImplementationOnce(async ({ requestId }) => {
+        const result = { ok: true, value: { accepted: true } };
+        await tracker.dispatch(root, requestId, 'rpc-2', async () =>
+          Response.json({
+            type: 'server-response',
+            rpcId: 'rpc-2',
+            result,
+          }),
+        );
+        return result;
+      });
+    const receipt = vi
+      .fn()
+      .mockResolvedValueOnce(Response.json({ receipt: null }))
+      .mockResolvedValueOnce(
+        Response.json({
+          receipt: {
+            requestId: 'req-1',
+            state: 'cancelled',
+            nativeAccepted: false,
+            nativeNotAccepted: true,
+          },
+        }),
+      )
+      .mockResolvedValueOnce(acceptedBrowserReceipt('req-2', text));
+    vi.stubGlobal('fetch', receipt);
+    const submit = () =>
+      submitEmployeeSessionRequest(
+        harness.conversation as unknown as Parameters<
+          typeof submitEmployeeSessionRequest
+        >[0],
+        harness.session as unknown as Parameters<
+          typeof submitEmployeeSessionRequest
+        >[1],
+        text,
+        signal,
+        {
+          ...browserReceiptScope,
+          onReceipt: (current) => tracker.observeReceipt(root, current),
+        },
+      );
+    try {
+      await expect(submit()).resolves.toEqual({
+        kind: 'pending',
+        requestId: 'req-1',
+      });
+      expect(tracker.read(root)).toMatchObject({
+        requestId: 'req-1',
+        phase: 'checking',
+      });
+      await expect(submit()).resolves.toMatchObject({ kind: 'error' });
+      expect(tracker.draftReceipt(root, 'req-1')).toBe('rejected');
+      expect(tracker.read(root)).toBeUndefined();
+      expect(remote).toHaveBeenCalledOnce();
+      await expect(submit()).resolves.toEqual({ kind: 'success' });
+      expect(tracker.draftReceipt(root, 'req-2')).toBe('accepted');
+      expect(remote).toHaveBeenCalledTimes(2);
+    } finally {
+      lifetime.abort();
+      await scope.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('requires explicit dismissal of an unconfirmed terminal request in a published session', async () => {
+    const remote = vi
+      .fn()
+      .mockResolvedValueOnce({ ok: false })
+      .mockResolvedValue({ ok: true });
+    const harness = createHarness(remote);
+    Object.assign(harness.session, { getSnapshot: () => ({ blank: false }) });
+    const terminal = () =>
+      Response.json({
+        receipt: { requestId: 'req-1', state: 'failed', nativeAccepted: false },
+      });
+    const fetch = vi
+      .fn()
+      .mockImplementationOnce(terminal)
+      .mockImplementationOnce(terminal)
+      .mockResolvedValueOnce(acceptedBrowserReceipt('req-2', '打开网站'));
+    vi.stubGlobal('fetch', fetch);
+    const scope = harness.root.plugin((ctx) =>
+      bindCancelledQueuedPromptConvergence(ctx),
+    );
+    await scope;
+    const submit = (dismissUnknownRequestId?: string) =>
+      submitEmployeeSessionRequest(
+        harness.conversation as unknown as Parameters<
+          typeof submitEmployeeSessionRequest
+        >[0],
+        harness.session as unknown as Parameters<
+          typeof submitEmployeeSessionRequest
+        >[1],
+        '打开网站',
+        new AbortController().signal,
+        { ...browserReceiptScope, dismissUnknownRequestId },
+      );
+    try {
+      await expect(submit()).resolves.toEqual({
+        kind: 'pending',
+        requestId: 'req-1',
+      });
+      await expect(submit()).resolves.toEqual({
+        kind: 'unconfirmed-failure',
+        requestId: 'req-1',
+      });
+      await expect(submit('another-request')).resolves.toMatchObject({
+        kind: 'error',
+      });
+      await expect(submit('req-1')).resolves.toMatchObject({
+        kind: 'error',
+        text: '已结束核对。请确认要打开的网址后重新提交。',
+      });
+      expect(remote).toHaveBeenCalledOnce();
+      expect(fetch).toHaveBeenCalledTimes(2);
+      expect(
+        fetch.mock.calls.every(([, options]) => options.method === 'GET'),
+      ).toBe(true);
+      await expect(submit()).resolves.toEqual({ kind: 'success' });
+      expect(remote).toHaveBeenCalledTimes(2);
+    } finally {
+      await scope.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
+
+  it('does not dispatch if the browser cannot preserve the request ID', async () => {
+    const remote = vi.fn();
+    const harness = createHarness(remote);
+    vi.stubGlobal('sessionStorage', {
+      getItem: () => null,
+      setItem: () => {
+        throw new DOMException('Quota exceeded', 'QuotaExceededError');
+      },
+    });
+    const scope = harness.root.plugin((ctx) =>
+      bindCancelledQueuedPromptConvergence(ctx),
+    );
+    await scope;
+    try {
+      await expect(
+        submitEmployeeSessionRequest(
+          harness.conversation as unknown as Parameters<
+            typeof submitEmployeeSessionRequest
+          >[0],
+          harness.session as unknown as Parameters<
+            typeof submitEmployeeSessionRequest
+          >[1],
+          '打开网站',
+          new AbortController().signal,
+          browserReceiptScope,
+        ),
+      ).resolves.toMatchObject({
+        kind: 'error',
+        text: expect.stringContaining('会话存储'),
+      });
+      expect(remote).not.toHaveBeenCalled();
+      expect(harness.session.getPending()).toEqual([]);
+    } finally {
+      await scope.dispose();
+      vi.unstubAllGlobals();
+    }
+  });
 
   it('silently converges ENTRY_TASK_CANCELLED without setting promptError and releases echo and attachments', async () => {
     const harness = createHarness(async () => ({

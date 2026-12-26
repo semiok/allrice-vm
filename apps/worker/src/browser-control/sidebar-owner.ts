@@ -172,11 +172,12 @@ export class SidebarBrowserOwner {
     };
   }
 
-  viewport(): SidebarBrowserViewport {
+  async viewport(): Promise<SidebarBrowserViewport> {
     if (!this.driver) throw Error('BROWSER_VIEWPORT_UNAVAILABLE');
     return {
       ...this.driver.viewportSize(),
       viewportRevision: this.viewportRevision,
+      zoom: await this.driver.viewportZoom(),
     };
   }
 
@@ -281,9 +282,10 @@ export class SidebarBrowserOwner {
     if (this.composing || this.resizeInFlight)
       throw Error('BROWSER_VIEWPORT_BUSY');
     const size = fitSidebarBrowserViewport(request);
-    const current = this.viewport();
+    const current = driver.viewportSize();
+    const revision = this.viewportRevision;
     if (size.width === current.width && size.height === current.height)
-      return current;
+      return this.viewport();
     const resize = async () => {
       await Promise.all([this.aiInFlight, this.inputInFlight, this.draining]);
       if (this.viewer !== viewer || !this.canView(fence) || this.composing)
@@ -301,10 +303,7 @@ export class SidebarBrowserOwner {
     try {
       return await pending;
     } catch (error) {
-      if (
-        this.viewportRevision !== current.viewportRevision &&
-        this.viewer === viewer
-      )
+      if (this.viewportRevision !== revision && this.viewer === viewer)
         this.disconnect();
       throw error;
     } finally {
@@ -323,11 +322,12 @@ export class SidebarBrowserOwner {
       throw Error('BROWSER_VIEWPORT_CHANGED');
     const driver = this.driver;
     if (!driver || this.inputInFlight) throw Error('BROWSER_INPUT_BUSY');
+    const changesViewport = event.type === 'zoom' || event.type === 'refresh';
     if (event.type === 'zoom' && this.composing)
       throw Error('BROWSER_VIEWPORT_BUSY');
     this.inputViewer = viewer;
     const perform = async () => {
-      if (event.type !== 'zoom') {
+      if (!changesViewport) {
         await driver.input(event);
         return;
       }
@@ -349,13 +349,14 @@ export class SidebarBrowserOwner {
         if (
           event.type === 'commit' ||
           event.type === 'blur' ||
-          event.type === 'click'
+          event.type === 'click' ||
+          event.type === 'refresh'
         )
           this.composing = false;
       }
       return viewport;
     } catch (error) {
-      if (event.type === 'zoom' && this.viewer === viewer) this.disconnect();
+      if (changesViewport && this.viewer === viewer) this.disconnect();
       throw error;
     } finally {
       if (this.inputInFlight === pending) this.inputInFlight = undefined;

@@ -201,6 +201,7 @@ export function connectSidebarBrowser(
   canvas: HTMLCanvasElement,
   events: {
     ready(view: SidebarBrowserView): void;
+    viewport(current: SidebarBrowserViewport): void;
     painted(current: boolean): void;
     point(x: number, y: number): void;
     notice(text: string): void;
@@ -219,9 +220,11 @@ export function connectSidebarBrowser(
   let seq = 0;
   let awaiting = 0;
   let resizing = 0;
-  let zooming = 0;
+  let changingViewport = 0;
   let viewport: SidebarBrowserViewport | undefined;
-  let requestedViewport: SidebarBrowserViewportSize | undefined;
+  let desiredViewport: SidebarBrowserViewportSize | undefined;
+  let viewportRetry: ReturnType<typeof setTimeout> | undefined;
+  let viewportBackoff = 100;
   let paintedRevision = 0;
   let composing = false;
   let latest: { data: Blob; revision: number } | undefined;
@@ -235,8 +238,21 @@ export function connectSidebarBrowser(
       viewport &&
       paintedRevision === viewport.viewportRevision &&
       !resizing &&
-      !zooming,
+      !changingViewport,
     );
+  const needsResize = () =>
+    desiredViewport &&
+    (viewport?.width !== desiredViewport.width ||
+      viewport?.height !== desiredViewport.height);
+
+  function retryViewport() {
+    if (viewportRetry || !needsResize()) return;
+    viewportRetry = setTimeout(() => {
+      viewportRetry = undefined;
+      transmit();
+    }, viewportBackoff);
+    viewportBackoff = Math.min(1600, viewportBackoff * 2);
+  }
 
   function transmit() {
     if (
@@ -252,8 +268,8 @@ export function connectSidebarBrowser(
     const next = input.shift();
     if (next) {
       awaiting = ++seq;
-      if (next.type === 'zoom') {
-        zooming = awaiting;
+      if (next.type === 'zoom' || next.type === 'refresh') {
+        changingViewport = awaiting;
         events.painted(false);
       }
       ws.send(
@@ -268,14 +284,10 @@ export function connectSidebarBrowser(
       controlInFlight = true;
       ws.send(JSON.stringify({ kind: 'control', control }));
       control = undefined;
-    } else if (requestedViewport && !composing) {
-      const size = requestedViewport;
-      requestedViewport = undefined;
-      if (viewport.width === size.width && viewport.height === size.height)
-        return;
+    } else if (!viewportRetry && !composing && needsResize()) {
       resizing = ++seq;
       events.painted(false);
-      ws.send(JSON.stringify({ kind: 'viewport', seq, size }));
+      ws.send(JSON.stringify({ kind: 'viewport', seq, size: desiredViewport }));
     }
   }
 
@@ -283,9 +295,12 @@ export function connectSidebarBrowser(
     ready = false;
     awaiting = 0;
     resizing = 0;
-    zooming = 0;
+    changingViewport = 0;
     viewport = undefined;
-    requestedViewport = undefined;
+    desiredViewport = undefined;
+    clearTimeout(viewportRetry);
+    viewportRetry = undefined;
+    viewportBackoff = 100;
     paintedRevision = 0;
     composing = false;
     controlInFlight = false;
@@ -300,12 +315,15 @@ export function connectSidebarBrowser(
     if (viewport && next.viewportRevision <= viewport.viewportRevision) {
       if (
         next.viewportRevision === viewport.viewportRevision &&
-        (next.width !== viewport.width || next.height !== viewport.height)
+        (next.width !== viewport.width ||
+          next.height !== viewport.height ||
+          next.zoom !== viewport.zoom)
       )
         ws.close();
       return;
     }
     viewport = next;
+    events.viewport(next);
     if (latest && latest.revision < next.viewportRevision) latest = undefined;
     paintedRevision = 0;
     canvas.width = 0;
@@ -321,7 +339,7 @@ export function connectSidebarBrowser(
       disposed ||
       !ready ||
       resizing ||
-      zooming ||
+      changingViewport ||
       frame.revision !== viewport?.viewportRevision
     )
       return;
@@ -334,7 +352,7 @@ export function connectSidebarBrowser(
           disposed ||
           !ready ||
           resizing ||
-          zooming ||
+          changingViewport ||
           frame.revision !== viewport?.viewportRevision
         )
           return;
@@ -404,14 +422,17 @@ export function connectSidebarBrowser(
         resizing === message.seq
       ) {
         resizing = 0;
-        if (!message.failed)
+        if (message.failed) retryViewport();
+        else {
           applyViewport(sidebarBrowserViewport.parse(message.viewport));
+          viewportBackoff = 100;
+        }
         if (hasCurrentPaint()) events.painted(true);
         void paint();
         transmit();
       } else if (message.kind === 'ack' && awaiting === message.seq) {
-        if (zooming === awaiting) {
-          zooming = 0;
+        if (changingViewport === awaiting) {
+          changingViewport = 0;
           if (!message.failed)
             applyViewport(sidebarBrowserViewport.parse(message.viewport));
           if (hasCurrentPaint()) events.painted(true);
@@ -438,6 +459,7 @@ export function connectSidebarBrowser(
               ? '为保护已输入的内容，此页面仍由你操作。'
               : '控制权已更新，请重试。',
         );
+        transmit();
       }
     } catch {
       ws.close();
@@ -458,7 +480,16 @@ export function connectSidebarBrowser(
   return {
     resize(size: SidebarBrowserViewportSize) {
       if (disposed || !size.width || !size.height) return;
-      requestedViewport = fitSidebarBrowserViewport(size);
+      const next = fitSidebarBrowserViewport(size);
+      if (
+        desiredViewport?.width === next.width &&
+        desiredViewport.height === next.height
+      )
+        return;
+      desiredViewport = next;
+      clearTimeout(viewportRetry);
+      viewportRetry = undefined;
+      viewportBackoff = 100;
       transmit();
     },
     paintedRect: () => (hasCurrentPaint() ? paintedRect(canvas) : null),
@@ -477,7 +508,8 @@ export function connectSidebarBrowser(
       if (
         event.type === 'commit' ||
         event.type === 'blur' ||
-        event.type === 'click'
+        event.type === 'click' ||
+        event.type === 'refresh'
       )
         composing = false;
       const recent = input.at(-1);

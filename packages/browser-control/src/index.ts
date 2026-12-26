@@ -125,6 +125,8 @@ function jpegDimensions(bytes: Buffer) {
   let offset = 2;
   while (offset + 4 <= bytes.length) {
     if (bytes[offset++] !== 0xff) return null;
+    while (bytes[offset] === 0xff) offset++;
+    if (offset + 3 > bytes.length) return null;
     const marker = bytes[offset++];
     if (marker === 0xda || marker === 0xd9) return null;
     const size = bytes.readUInt16BE(offset);
@@ -156,6 +158,7 @@ export type LiveBrowserDriver = BrowserDriver & {
   ) => Promise<void>;
   stopScreencast: () => Promise<void>;
   viewportSize: () => SidebarBrowserViewportSize;
+  viewportZoom: () => Promise<number>;
   resizeViewport: (size: SidebarBrowserViewportSize) => Promise<void>;
   needsLogin: () => Promise<boolean>;
   input: (event: SidebarBrowserInput) => Promise<void>;
@@ -1071,12 +1074,14 @@ export async function createControlledBrowserRenderer(
     if (submissionRequest || (await needsLogin()))
       throw Error('BROWSER_LOGIN_REQUIRED');
   }
-  function readVisualViewport() {
-    return page.evaluate(() => ({
-      scale: window.visualViewport?.scale ?? 1,
-      left: window.visualViewport?.offsetLeft ?? 0,
-      top: window.visualViewport?.offsetTop ?? 0,
-    }));
+  async function readVisualViewport() {
+    cdp ??= await context.newCDPSession(page);
+    const { cssVisualViewport } = await cdp.send('Page.getLayoutMetrics');
+    return {
+      scale: cssVisualViewport.scale,
+      left: cssVisualViewport.offsetX,
+      top: cssVisualViewport.offsetY,
+    };
   }
 
   async function input(event: SidebarBrowserInput) {
@@ -1146,6 +1151,7 @@ export async function createControlledBrowserRenderer(
     }
     if (event.type === 'refresh') {
       await clearInput();
+      await clearObservation();
       await options.assertHuman();
       await page.reload({ waitUntil: 'domcontentloaded' });
       return;
@@ -1300,6 +1306,10 @@ export async function createControlledBrowserRenderer(
     },
     stopScreencast,
     viewportSize,
+    viewportZoom: async () =>
+      visualZoom
+        ? Math.min(1.5, Math.max(0.75, (await readVisualViewport()).scale))
+        : 1,
     resizeViewport,
     needsLogin,
     input: (event) =>

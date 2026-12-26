@@ -387,6 +387,10 @@ export function bindEmployeeAccountPanels(
     return {
       scopeKey,
       dataAuthority: denied ? undefined : active,
+      onBrowserOpenReceipt(receipt) {
+        if (!denied && !active.aborted)
+          workbench.firstPrompt?.observeReceipt(view.root, receipt);
+      },
       filePreview:
         previewId && !filesQueryScope?.signal.aborted
           ? filePreview(previewId)

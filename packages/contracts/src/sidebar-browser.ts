@@ -64,6 +64,8 @@ const text = z
   .string()
   .max(512)
   .refine((value) => !value.includes('\0'));
+const zoomScale = z.number().min(0.75).max(1.5);
+
 export const sidebarBrowserInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('click'), ...position }),
   z.strictObject({ type: z.literal('move'), ...position }),
@@ -79,7 +81,7 @@ export const sidebarBrowserInput = z.discriminatedUnion('type', [
   z.strictObject({ type: z.literal('commit'), text }),
   z.strictObject({
     type: z.literal('zoom'),
-    scale: z.number().min(0.75).max(1.5),
+    scale: zoomScale,
   }),
   z.strictObject({ type: z.literal('refresh') }),
   z.strictObject({ type: z.literal('blur') }),
@@ -103,6 +105,7 @@ export const sidebarBrowserViewport = z
     width: z.int().positive().max(1280),
     height: z.int().positive().max(1280),
     viewportRevision: frameRevision,
+    zoom: zoomScale.default(1),
   })
   .refine(({ width, height }) => width * height <= 1280 * 720);
 

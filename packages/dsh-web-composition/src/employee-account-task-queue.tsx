@@ -1,6 +1,7 @@
 import type { Context } from '@deepseek-ai/cordis';
 import {
   DEntryPromptRequestIdSchema,
+  type DEntryPromptReceipt,
   type DEntryDraftSkill,
 } from '@allrice/contracts';
 import type { AccountWorkbenchRoot } from '../../../apps/web/lib/d-entry/account-workbench';
@@ -40,6 +41,7 @@ import { Button, StatusNotice } from '@allrice/ui/workbench';
 import css from './employee-session-display.module.css';
 import { FirstPromptDisplay } from './employee-session-display';
 import { bindEmployeeTurnContinuation } from './employee-turn-continuation';
+import { accountRequestTabStorage } from './employee-draft-storage';
 
 const dock = 'conversation.input.dock';
 const noSubscribe = () => () => {};
@@ -117,9 +119,14 @@ type IndependentSend = {
   fingerprint: string;
   requestId?: string;
   unconfirmed?: boolean;
-  remember?(requestId: string): void;
+  storageUnavailable?: boolean;
+  remember?(requestId: string): boolean;
 };
-type BrowserReceiptScope = Parameters<typeof readAccountPromptReceipt>[0];
+type BrowserReceiptScope = Parameters<typeof readAccountPromptReceipt>[0] & {
+  employeeInstanceId: string;
+  dismissUnknownRequestId?: string;
+  onReceipt?(receipt: DEntryPromptReceipt): void;
+};
 const independentSends = new WeakMap<AbortSignal, IndependentSend>();
 const browserSubmissions = new WeakMap<SessionFace, IndependentSend>();
 
@@ -140,7 +147,9 @@ function isRejectedBrowserSend(result: unknown) {
 
 function pendingBrowserReceipt(key: string): IndependentSend | undefined {
   try {
-    const value: unknown = JSON.parse(sessionStorage.getItem(key) ?? 'null');
+    const value: unknown = JSON.parse(
+      accountRequestTabStorage()?.getItem(key) ?? 'null',
+    );
     if (
       !value ||
       typeof value !== 'object' ||
@@ -156,8 +165,7 @@ function pendingBrowserReceipt(key: string): IndependentSend | undefined {
         unconfirmed: true,
       };
   } catch {
-    // Storage can be unavailable in a restricted browser. The mounted
-    // session still retains any pending receipt in memory.
+    // A restricted browser can deny storage on this document.
   }
 }
 
@@ -167,9 +175,13 @@ function rememberBrowserReceipt(
   requestId: string,
 ) {
   try {
-    sessionStorage.setItem(key, JSON.stringify({ fingerprint, requestId }));
+    const storage = accountRequestTabStorage();
+    if (!storage) return false;
+    const value = JSON.stringify({ fingerprint, requestId });
+    storage.setItem(key, value);
+    return storage.getItem(key) === value;
   } catch {
-    // In-memory receipt tracking remains available.
+    return false;
   }
 }
 
@@ -177,7 +189,7 @@ function clearBrowserReceipt(key: string, requestId: string | undefined) {
   if (!requestId) return;
   try {
     if (pendingBrowserReceipt(key)?.requestId === requestId)
-      sessionStorage.removeItem(key);
+      accountRequestTabStorage()?.removeItem(key);
   } catch {
     // Do not change submit outcomes because storage is unavailable.
   }
@@ -189,29 +201,41 @@ async function checkBrowserRequest(
   originalFingerprint: string,
   submittedFingerprint: string,
   authority: AbortSignal,
-  retireIfAbsent: boolean,
+  options: { retrying?: boolean; canDismissFailed?: boolean } = {},
 ) {
   const signal = AbortSignal.any([authority, AbortSignal.timeout(5000)]);
   const current = await (async () => {
     const result = await readAccountPromptReceipt(scope, requestId, signal, {
-      includeTextDigest: true,
+      textProofEmployeeId: scope.employeeInstanceId,
     });
     // A new explicit submit may retire an absent ID. The existing queue
     // transaction prevents a delayed POST from admitting that ID afterwards.
-    return retireIfAbsent && result.empty
+    return options.retrying && !scope.dismissUnknownRequestId && result.empty
       ? readAccountPromptReceipt(scope, requestId, signal, {
           retireUnrecorded: true,
-          includeTextDigest: true,
+          textProofEmployeeId: scope.employeeInstanceId,
         })
       : result;
   })().catch(() => undefined);
   authority.throwIfAborted();
   const receipt = current?.receipt;
+  if (receipt) scope.onReceipt?.(receipt);
   if (receipt?.state === 'cancelled' || receipt?.nativeNotAccepted)
     return {
       kind: 'error' as const,
       text: '原打开请求已结束，可以重新提交网址。',
     };
+  if (
+    receipt?.state === 'failed' &&
+    !receipt.nativeAccepted &&
+    options.canDismissFailed
+  )
+    return scope.dismissUnknownRequestId === requestId
+      ? {
+          kind: 'error' as const,
+          text: '已结束核对。请确认要打开的网址后重新提交。',
+        }
+      : { kind: 'unconfirmed-failure' as const, requestId };
   if (!receipt?.nativeAccepted || !receipt.textDigest)
     return { kind: 'pending' as const, requestId };
   if (receipt.textDigest !== originalFingerprint)
@@ -253,6 +277,11 @@ export async function submitEmployeeSessionRequest(
   ]);
   const existing =
     browserSubmissions.get(session) ?? pendingBrowserReceipt(key);
+  if (
+    scope.dismissUnknownRequestId &&
+    scope.dismissUnknownRequestId !== existing?.requestId
+  )
+    return { kind: 'error' as const, text: '原打开请求已更新，请重新核对。' };
   if (existing) {
     if (!existing.unconfirmed || !existing.requestId)
       return { kind: 'error' as const, text: '正在提交打开请求，请稍候。' };
@@ -263,9 +292,12 @@ export async function submitEmployeeSessionRequest(
       existing.fingerprint,
       fingerprint,
       authority,
-      true,
+      {
+        retrying: true,
+        canDismissFailed: session.getSnapshot?.().blank === false,
+      },
     );
-    if (outcome.kind !== 'pending') {
+    if (outcome.kind === 'success' || outcome.kind === 'error') {
       if (browserSubmissions.get(session)?.requestId === requestId)
         browserSubmissions.delete(session);
       clearBrowserReceipt(key, requestId);
@@ -282,8 +314,13 @@ export async function submitEmployeeSessionRequest(
   };
   independentSends.set(signal, submission);
   browserSubmissions.set(session, submission);
+  const storageError = {
+    kind: 'error' as const,
+    text: '无法保存打开请求。请允许本站的会话存储后重试。',
+  };
   try {
     const result = await sender.sendSession(session, text, [], 'queue', signal);
+    if (submission.storageUnavailable) return storageError;
     const { requestId } = submission;
     if (result.kind === 'error')
       return submission.unconfirmed && requestId
@@ -297,11 +334,12 @@ export async function submitEmployeeSessionRequest(
       fingerprint,
       fingerprint,
       authority,
-      false,
     );
-    submission.unconfirmed = outcome.kind === 'pending';
+    submission.unconfirmed =
+      outcome.kind === 'pending' || outcome.kind === 'unconfirmed-failure';
     return outcome;
   } catch (error) {
+    if (submission.storageUnavailable) return storageError;
     if (submission.unconfirmed && submission.requestId)
       return { kind: 'pending' as const, requestId: submission.requestId };
     throw error;
@@ -743,6 +781,14 @@ export function bindCancelledQueuedPromptConvergence(
                 typeof promptArgs[3] === 'string'
                   ? promptArgs[3]
                   : submissionHandle?.requestId;
+              if (
+                independent &&
+                (!requestId || !independent.remember?.(requestId))
+              ) {
+                independent.storageUnavailable = true;
+                submissionHandle?.abandon();
+                throw Error('BROWSER_REQUEST_ID_UNAVAILABLE');
+              }
               if (sessionId && requestId && shouldBurst) {
                 burstRequestId = requestId;
                 refreshers?.get(sessionId)?.scheduleEnqueueBurst(requestId);
@@ -752,7 +798,6 @@ export function bindCancelledQueuedPromptConvergence(
                 independent.requestId = requestId;
                 // A cancelled HTTP wait can leave a committed queue ticket.
                 independent.unconfirmed = true;
-                independent.remember?.(requestId);
               }
               try {
                 const result: unknown = await target.prompt(...promptArgs);

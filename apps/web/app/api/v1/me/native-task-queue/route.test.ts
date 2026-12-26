@@ -1,13 +1,19 @@
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import type { RequestContext } from '@allrice/contracts';
 import * as database from '@allrice/database';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { DELETE, GET, PATCH, POST } from './route';
+import { handleDEntryLoginHttp } from '../../../../../server/login-publication.mjs';
 
 const ports = vi.hoisted(() => ({
   authenticate: vi.fn(),
   read: vi.fn(),
   readPromptReceipt: vi.fn(),
+  bindPublication: vi.fn(),
+  retireUnrecordedPrompt: vi.fn(),
   cancel: vi.fn(),
   editQueued: vi.fn(),
   skip: vi.fn(),
@@ -18,9 +24,11 @@ vi.mock('../../../../../lib/identity/session', () => ({
 }));
 vi.mock('@allrice/database', async (importOriginal) => ({
   ...(await importOriginal<typeof database>()),
+  bindDEntryResourceHttpPublication: ports.bindPublication,
   createDEntryTaskQueue: () => ({
     read: ports.read,
     readPromptReceipt: ports.readPromptReceipt,
+    retireUnrecordedPrompt: ports.retireUnrecordedPrompt,
     cancel: ports.cancel,
     editQueued: ports.editQueued,
     skipUncertain: ports.skip,
@@ -65,6 +73,7 @@ describe('current account queue HTTP adapter', () => {
   beforeEach(() => {
     vi.resetAllMocks();
     ports.authenticate.mockResolvedValue(context);
+    ports.bindPublication.mockReturnValue(true);
   });
 
   it('passes only the authenticated scope, cursor and thread to the read query', async () => {
@@ -142,7 +151,13 @@ describe('current account queue HTTP adapter', () => {
       {},
     );
     expect(await (await GET(request(query))).json()).toEqual({ receipt: null });
-    const proof = await GET(request(query + '&includeTextDigest=1'));
+    const employee = randomUUID();
+    expect((await GET(request(query + '&includeTextDigest=1'))).status).toBe(
+      400,
+    );
+    const proof = await GET(
+      request(query + '&includeTextDigest=1&employeeInstanceId=' + employee),
+    );
     expect(await proof.json()).toEqual({
       receipt: { ...receipt, textDigest: 'a'.repeat(64) },
     });
@@ -156,6 +171,82 @@ describe('current account queue HTTP adapter', () => {
     );
     expect(ports.read).not.toHaveBeenCalled();
   });
+
+  it.each(['GET', 'POST'] as const)(
+    'withholds the scoped browser receipt after authorization changes at the HTTP sink (%s)',
+    async (method) => {
+      const threadId = randomUUID();
+      const employeeInstanceId = randomUUID();
+      const requestId = 'original-prompt';
+      const query =
+        '?' +
+        new URLSearchParams({
+          threadId,
+          requestId,
+          employeeInstanceId,
+          includeTextDigest: '1',
+          ...(method === 'POST' && { action: 'retire-unrecorded' }),
+        });
+      const digest = 'b'.repeat(64);
+      const resource = {
+        workspaceId: context.workspaceId,
+        sources: [{ threadId, employeeInstanceId }],
+      };
+      let revoked = false;
+      const publish = vi.fn(async (_signal, write) => {
+        if (revoked) throw new database.DataAccessError('authorization_denied');
+        write();
+      });
+      ports.bindPublication.mockImplementation(
+        (_context, _resource, committedWrite) =>
+          database.bindDEntryLoginHttpPublication({
+            personId: context.actor.id,
+            loginSessionId: context.sessionId!,
+            publish,
+            committedWrite,
+          }),
+      );
+      ports.readPromptReceipt.mockImplementation(async () => {
+        revoked = true;
+        return {
+          requestId,
+          state: 'running',
+          nativeAccepted: true,
+          textDigest: digest,
+        };
+      });
+      const server = createServer((incoming, outgoing) => {
+        void handleDEntryLoginHttp(incoming, outgoing, async () => {
+          const api = method === 'GET' ? GET : POST;
+          const reply = await api(request(query, method));
+          outgoing.writeHead(reply.status, Object.fromEntries(reply.headers));
+          outgoing.end(Buffer.from(await reply.arrayBuffer()));
+        }).catch(() => outgoing.destroy());
+      });
+      server.listen(0, '127.0.0.1');
+      try {
+        await once(server, 'listening');
+        const { port } = server.address() as AddressInfo;
+        const reply = await fetch(
+          `http://127.0.0.1:${port}/api/v1/me/native-task-queue${query}`,
+          { method },
+        );
+        expect(reply.status).toBe(403);
+        expect(await reply.text()).not.toContain(digest);
+        expect(publish).toHaveBeenCalledOnce();
+        expect(ports.bindPublication).toHaveBeenCalledWith(
+          context,
+          resource,
+          method === 'POST' ? true : undefined,
+        );
+        expect(ports.retireUnrecordedPrompt).toHaveBeenCalledTimes(
+          method === 'POST' ? 1 : 0,
+        );
+      } finally {
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
 
   it('reports a lost cancel race without pretending the task was removed', async () => {
     const id = randomUUID();

@@ -82,8 +82,10 @@ export async function lockDEntryBrowserOpeningPolicies(
       order by a.id for share of a skip locked
     )
     select op.id,${dEntryBrowserOpeningPolicy(tx, tx`op`, true)} as allowed,
-      (not exists (select 1 from pinned_controls p
-        where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id)
+      (exists (select 1 from allrice_runtime_policy_controls p
+        where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id
+          and not exists (select 1 from pinned_controls locked
+            where locked.organization_id=p.organization_id and locked.workspace_id=p.workspace_id))
       or exists (
         select 1 from allrice_approval_requests a where a.resource_type='runtime_operation'
           and a.resource_id=op.id and a.organization_id=op.organization_id and a.workspace_id=op.workspace_id

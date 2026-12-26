@@ -324,15 +324,16 @@ export function createSidebarBrowserWorkerSocket() {
                 },
                 signal,
               );
-              if (signal.aborted) {
+              detach = viewer.detach;
+              const viewport = await owner.viewport();
+              if (signal.aborted || !owner.canView(target.fence)) {
                 await viewer.detach();
                 return;
               }
               connection = viewer;
-              detach = viewer.detach;
               const view = owner.view();
               address = view.address;
-              send({ kind: 'state', view, viewport: owner.viewport() });
+              send({ kind: 'state', view, viewport });
             } else if (!connection || !ready || !owner.canView(target.fence)) {
               close();
             } else if (message.kind === 'input' && message.seq > seq) {

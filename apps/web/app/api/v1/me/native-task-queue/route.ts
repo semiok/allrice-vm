@@ -3,9 +3,11 @@ import {
   DEntryPromptRequestIdSchema,
   DEntryTaskEditRequestSchema,
   DEntryTaskQueueCursorSchema,
+  type RequestContext,
   UuidSchema,
 } from '@allrice/contracts';
 import {
+  bindDEntryResourceHttpPublication,
   createDEntryTaskQueue,
   DataAccessError,
   IdentityError,
@@ -65,6 +67,26 @@ async function readEditBody(request: Request): Promise<unknown> {
   }
 }
 
+function protectPromptReceipt(
+  context: RequestContext,
+  workspaceId: string,
+  employeeInstanceId: string,
+  threadId: string,
+  committedWrite?: true,
+) {
+  if (
+    !bindDEntryResourceHttpPublication(
+      context,
+      {
+        workspaceId,
+        sources: [{ employeeInstanceId, threadId }],
+      },
+      committedWrite,
+    )
+  )
+    throw new DataAccessError('authorization_denied');
+}
+
 async function handle(
   request: Request,
   action: 'read' | 'cancel' | 'edit' | 'skip' | 'retire-unrecorded',
@@ -95,10 +117,13 @@ async function handle(
       signal: request.signal,
     };
     const params = new URL(request.url).searchParams;
-    const receiptOptions =
-      params.get('includeTextDigest') === '1'
-        ? { includeTextDigest: true }
-        : {};
+    const includeTextDigest = params.get('includeTextDigest') === '1';
+    const proofEmployee = includeTextDigest
+      ? UuidSchema.safeParse(params.get('employeeInstanceId')).data
+      : undefined;
+    if (includeTextDigest && (!proofEmployee || !context.workspaceId))
+      return errorResponse(400, 'invalid_prompt_receipt');
+    const receiptOptions = includeTextDigest ? { includeTextDigest: true } : {};
     if (action === 'retire-unrecorded') {
       const thread = UuidSchema.safeParse(params.get('threadId'));
       const prompt = DEntryPromptRequestIdSchema.safeParse(
@@ -106,6 +131,14 @@ async function handle(
       );
       if (!thread.success || !prompt.success)
         return errorResponse(400, 'invalid_prompt_receipt');
+      if (proofEmployee && context.workspaceId)
+        protectPromptReceipt(
+          context,
+          context.workspaceId,
+          proofEmployee,
+          thread.data,
+          true,
+        );
       const queue = createDEntryTaskQueue();
       await retryPgConcurrency(
         () => queue.retireUnrecordedPrompt(context, thread.data, prompt.data),
@@ -194,6 +227,13 @@ async function handle(
     const requestId = prompt.data;
     const threadId = thread.data;
     if (requestId && threadId) {
+      if (proofEmployee && context.workspaceId)
+        protectPromptReceipt(
+          context,
+          context.workspaceId,
+          proofEmployee,
+          threadId,
+        );
       const receipt = await retryPgConcurrency(
         () =>
           queue.readPromptReceipt(context, threadId, requestId, receiptOptions),

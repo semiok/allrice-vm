@@ -4684,7 +4684,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                       return JSON.parse(result.text);
                     };
                   },
-                  async call(arguments_: unknown) {
+                  async call(arguments_: unknown, lookupOnly = false) {
                     const callId = randomUUID();
                     const witnessId = randomUUID();
                     const witness = {
@@ -4704,7 +4704,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                       select ${witnessId},${organizationId},${workspaceId},${queued.id},max(sequence)+1,'harness.native',
                         ${db.json({ ...witness, source: claim.source, kind: 'witness' })}
                       from allrice_run_events where run_id=${queued.id}`;
-                    return prepare({
+                    const invocation = {
                       ...authority,
                       runId: queued.id,
                       arguments: arguments_,
@@ -4729,7 +4729,19 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                           callId,
                         ]),
                       },
-                    });
+                    };
+                    if (lookupOnly)
+                      return () =>
+                        db.begin((transaction) =>
+                          dEntryBrowserRuns.readDEntryContinuingBrowserWorkspace(
+                            {
+                              ...invocation,
+                              workerId,
+                              transaction,
+                            },
+                          ),
+                        );
+                    return prepare(invocation);
                   },
                 };
               }
@@ -4759,6 +4771,20 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   fence: returned.control_fence,
                 },
               });
+              for (const local of [
+                { location: 'local' },
+                { requireLocalInputs: true },
+              ]) {
+                const lookup = await followUp.call(
+                  {
+                    command: 'open',
+                    url: 'https://example.com/',
+                    ...local,
+                  },
+                  true,
+                );
+                await expect(lookup()).resolves.toBeNull();
+              }
               await expect(
                 followUp.call({
                   ...observe(returned.control_fence),

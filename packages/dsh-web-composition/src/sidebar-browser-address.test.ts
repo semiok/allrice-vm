@@ -18,6 +18,23 @@ it.each([
   ['https://user:pass@example.com', null],
   ['https://example.com:8443', null],
   ['example.com:8443/path', null],
+  ['127.0.0.1', null],
+  ['192.168.1.1', null],
+  ['169.254.169.254', null],
+  ['https://0x7f000001/', null],
+  ['https://localhost./', null],
+  ['https://[::1]/', null],
+  ['https://[fc00::8]/', null],
+  ['https://[fe80::2]/', null],
+  ['https://[::ffff:127.0.0.1]/', null],
+  ['https://[2001:db8::1]/', null],
+  ['https://[2001:4860::8888]/', 'https://[2001:4860::8888]/'],
+  ['https://app.local./', null],
+  ['app.localhost', null],
+  ['app.internal', null],
+  ['app.test', null],
+  ['app.invalid', null],
+  ['app.onion', null],
 ])('parses %s as %s', (input, expected) => {
   expect(sidebarBrowserAddress(input)).toBe(expected);
 });

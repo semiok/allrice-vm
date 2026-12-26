@@ -80,6 +80,8 @@ suite('installed employee topbar and native Start', () => {
   let browserView: SidebarBrowserView | undefined;
   let sidebarJpeg: Buffer | undefined;
   let sidebarSocket: WebSocketRoute | undefined;
+  let sidebarZoom = 1;
+  let failNextZoom = false;
   let dropNextReturn = false;
   let returnGate: Promise<void> | undefined;
   let wheelAckDelay = 0;
@@ -281,6 +283,8 @@ suite('installed employee topbar and native Start', () => {
     });
     sidebarJpeg = undefined;
     sidebarSocket = undefined;
+    sidebarZoom = 1;
+    failNextZoom = false;
     dropNextReturn = false;
     returnGate = undefined;
     wheelAckDelay = 0;
@@ -298,6 +302,7 @@ suite('installed employee topbar and native Start', () => {
             width: 1280,
             height: 720,
             viewportRevision: 1,
+            zoom: sidebarZoom,
           };
           function sendFrame(jpeg: Buffer) {
             const packet = Buffer.alloc(
@@ -320,6 +325,7 @@ suite('installed employee topbar and native Start', () => {
               viewport = {
                 ...message.size,
                 viewportRevision: viewport.viewportRevision + 1,
+                zoom: sidebarZoom,
               };
               const size = fitSidebarBrowserScreencast(viewport);
               const image = await sidebarImage(size.width, size.height);
@@ -334,6 +340,32 @@ suite('installed employee topbar and native Start', () => {
             } else if (message.kind === 'input') {
               expect(message.viewportRevision).toBe(viewport.viewportRevision);
               browserInput.push(message.input);
+              if (message.input.type === 'zoom') {
+                if (failNextZoom) {
+                  failNextZoom = false;
+                  socket.send(
+                    JSON.stringify({
+                      kind: 'ack',
+                      seq: message.seq,
+                      failed: true,
+                    }),
+                  );
+                  return;
+                }
+                sidebarZoom = message.input.scale;
+                viewport = {
+                  ...viewport,
+                  zoom: sidebarZoom,
+                  viewportRevision: viewport.viewportRevision + 1,
+                };
+                const size = fitSidebarBrowserScreencast(viewport);
+                const image = await sidebarImage(size.width, size.height);
+                socket.send(
+                  JSON.stringify({ kind: 'ack', seq: message.seq, viewport }),
+                );
+                sendFrame(image);
+                return;
+              }
               if (message.input.type === 'wheel') {
                 const gate = wheelAckGate;
                 if (wheelAckDelay)
@@ -690,6 +722,27 @@ suite('installed employee topbar and native Start', () => {
               2 * Math.max(node.clientWidth, node.clientHeight)
           );
         });
+      const menu = panel.getByRole('button', { name: '浏览器更多操作' });
+      const enlarge = page.getByRole('button', { name: '放大', exact: true });
+      await menu.click();
+      failNextZoom = true;
+      await enlarge.click();
+      await panel
+        .getByText('此次输入未确认，请核对页面。', { exact: true })
+        .waitFor();
+      await page.getByText('100%', { exact: true }).waitFor();
+      await enlarge.click();
+      await page.getByText('125%', { exact: true }).waitFor();
+      await page.keyboard.press('Escape');
+      const priorViewer = sidebarSocket!;
+      await priorViewer.close({ code: 1012 });
+      await expect
+        .poll(() => sidebarSocket !== priorViewer, { timeout: 7000 })
+        .toBe(true);
+      await expect.poll(() => giveBack.isEnabled()).toBe(true);
+      await menu.click();
+      await page.getByText('125%', { exact: true }).waitFor();
+      await page.keyboard.press('Escape');
       const inputSink = panel.getByRole('textbox', { name: '网页键盘输入' });
       await expect
         .poll(() => giveBack.isEnabled(), { timeout: 7000 })
