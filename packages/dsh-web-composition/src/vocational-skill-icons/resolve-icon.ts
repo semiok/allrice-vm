@@ -137,11 +137,17 @@ function semanticPool({
   return best;
 }
 
-const encoder = new TextEncoder();
-
 function fnv1a(text: string) {
+  // The module table can execute outside a DOM. URI escapes provide UTF-8
+  // bytes using language built-ins, with the same replacement for lone surrogates.
+  const utf8 = encodeURIComponent(text.replace(/[\uD800-\uDFFF]/gu, '\uFFFD'));
   let hash = 2166136261;
-  for (const byte of encoder.encode(text)) {
+  for (let index = 0; index < utf8.length; index++) {
+    let byte = utf8.charCodeAt(index);
+    if (utf8[index] === '%') {
+      byte = Number.parseInt(utf8.slice(index + 1, index + 3), 16);
+      index += 2;
+    }
     hash = Math.imul(hash ^ byte, 16777619);
   }
   return hash >>> 0;

@@ -411,6 +411,17 @@ describe('AllRice Icon Engine', () => {
         skillId: '66eee741-1665-4602-a2ac-2abb8921181a',
       }),
     ).toEqual({ glyph: '_branch', palette: 'rose', source: 'hash' });
+    for (const [skillId, glyph, palette] of [
+      ['a-Æ-β', 'skill-creator', 'rose'],
+      ['🚀-𠀀', '_gem', 'rose'],
+      ['未配对\uD800甲', '_pin', 'teal'],
+      ['未配对\uDC00甲', '_pin', 'teal'],
+    ]) {
+      expect(
+        resolveVocationalIcon({ kind: 'skill', title: '星屿', skillId }),
+        skillId,
+      ).toEqual({ glyph, palette, source: 'hash' });
+    }
     expect(
       resolveVocationalIcon({
         kind: 'mcp',
