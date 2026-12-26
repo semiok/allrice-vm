@@ -123,6 +123,8 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       instanceId: randomUUID(),
       leaseEpoch: 1,
     };
+    await db`insert into allrice_users(id,email,display_name,password_hash)
+      values(${binding.personId},${binding.personId + '@example.test'},'Fixture','not-a-real-password')`;
     await db`insert into person_virtual_machines
       (person_id,organization_id,vm_id,instance_id,lease_epoch,phase,disk_tier,native_created,egress_receipt)
       values (${binding.personId},${binding.organizationId},${binding.vmId},
@@ -241,8 +243,6 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
   ) {
     const { personId, organizationId, workspaceId } = f.origin;
     return db.begin(async (tx) => {
-      await tx`insert into allrice_users(id,email,display_name,password_hash)
-        values(${personId},${personId + '@example.test'},'Fixture','not-a-real-password')`;
       await tx`insert into allrice_organizations(id,slug,name)
         values(${organizationId},${organizationId},'Fixture')`;
       await tx`insert into allrice_workspaces(id,organization_id,slug,name)
@@ -284,13 +284,16 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
     });
   }
 
-  async function retainedFixture(maxResidentVms?: number) {
+  async function retainedFixture(
+    maxResidentVms?: number,
+    scheduledAt = '2035-11-03T07:00:00.000Z',
+  ) {
     const f = await fixture();
     const selected = f.addProfile([]);
     const unrelated = f.addProfile([]);
     await publishFixtureAuthority(f, [selected, unrelated]);
     const planId = randomUUID();
-    f.reviseTime('2035-11-03T07:00:00.000Z');
+    f.reviseTime(scheduledAt);
     expect(
       await f.module().prepareStopWithWake(f.binding, planId, signal),
     ).toMatchObject({ ok: true });
@@ -358,6 +361,305 @@ suite('scheduled wake host intent on real PostgreSQL', () => {
       )[0];
     return { f, h, vmStore, planId, store, user, makeDue, runDue, planStatus };
   }
+
+  function waitForBlockedBackend(blockerPid: number, query: string) {
+    return vi.waitFor(
+      async () => {
+        const [backend] = await db<{ pid: number }[]>`
+          select pid from pg_stat_activity
+          where datname=current_database() and query ilike ${query}
+            and ${blockerPid}::int=any(pg_blocking_pids(pid))`;
+        expect(backend).toBeDefined();
+        return backend!.pid;
+      },
+      { interval: 20, timeout: 5_000 },
+    );
+  }
+
+  it('preserves a stopped VM wake through freeze and requires a fresh claim after thaw', async () => {
+    const x = await retainedFixture();
+    await x.makeDue();
+    const claim = (await x.store.claim(30_000))!;
+    expect(claim.planId).toBe(x.planId);
+    await db`update allrice_users set status='disabled' where id=${x.f.binding.personId}`;
+    await expect(x.store.isCurrent(claim)).resolves.toBe(false);
+    await expect(x.store.claim(30_000)).resolves.toBeNull();
+    await db`update allrice_users set status='active' where id=${x.f.binding.personId}`;
+    await expect(x.store.readClaimStartup(claim)).resolves.toBeNull();
+    await expect(
+      x.store.settle(claim, {
+        state: 'blocked',
+        reason: 'CURRENT_AUTHORITY_DENIED',
+      }),
+    ).resolves.toBe(true);
+    expect(await x.planStatus()).toEqual({
+      state: 'waiting',
+      reason: 'ACCOUNT_DISABLED',
+    });
+    expect(await x.runDue()).toBe(true);
+    expect(await x.runDue()).toBe(false);
+    expect(await x.planStatus()).toEqual({ state: 'ready', reason: null });
+  }, 30_000);
+
+  it('orders account freeze after an uncommitted wake claim', async () => {
+    const x = await retainedFixture();
+    await x.makeDue();
+    const { personId } = x.f.binding;
+    const auditLocked = deferred<number>();
+    const releaseAudit = deferred();
+    const auditGate = db.begin(async (tx) => {
+      // A claim can read stop receipts, then waits to write its audit row
+      // with the new plan and account locks still held.
+      await tx`lock table person_vm_audit in share mode`;
+      const [backend] = await tx<
+        { pid: number }[]
+      >`select pg_backend_pid() as pid`;
+      auditLocked.resolve(backend!.pid);
+      await releaseAudit.promise;
+    });
+    void auditGate.catch(auditLocked.reject);
+    let claimAttempt: ReturnType<typeof x.store.claim> | undefined;
+    let freezeAttempt: Promise<void> | undefined;
+    try {
+      const auditPid = await auditLocked.promise;
+      claimAttempt = x.store.claim(30_000);
+      void claimAttempt.catch(() => {});
+      const claimPid = await waitForBlockedBackend(
+        auditPid,
+        '%insert into person_vm_audit%',
+      );
+      freezeAttempt = db.begin(async (tx) => {
+        await tx`set local lock_timeout = '8s'`;
+        await tx`select id from allrice_users where id=${personId} for update`;
+        await tx`update allrice_users set status='disabled' where id=${personId}`;
+      });
+      void freezeAttempt.catch(() => {});
+      await waitForBlockedBackend(claimPid, '%allrice_users%for update%');
+      releaseAudit.resolve();
+      const [claim] = await Promise.all([
+        claimAttempt,
+        freezeAttempt,
+        auditGate,
+      ]);
+      expect(claim).toMatchObject({ planId: x.planId, attempts: 1 });
+      expect(await x.planStatus()).toEqual({
+        state: 'claimed',
+        reason: 'ACCOUNT_DISABLED',
+      });
+      await expect(x.store.isCurrent(claim!)).resolves.toBe(false);
+      await db`update allrice_users set status='active' where id=${personId}`;
+      await expect(x.store.isCurrent(claim!)).resolves.toBe(false);
+      await expect(
+        x.store.settle(claim!, { state: 'blocked', reason: 'STALE_PLAN' }),
+      ).resolves.toBe(true);
+      expect(await x.planStatus()).toEqual({
+        state: 'waiting',
+        reason: 'ACCOUNT_DISABLED',
+      });
+      const resumed = await x.store.claim(30_000);
+      expect(resumed).toMatchObject({ planId: x.planId, attempts: 1 });
+      expect(resumed?.claimId).not.toBe(claim!.claimId);
+    } finally {
+      releaseAudit.resolve();
+      await Promise.allSettled([auditGate, claimAttempt, freezeAttempt]);
+    }
+  }, 30_000);
+
+  it('keeps a due frozen wake in the handoff without reserving a release window', async () => {
+    const x = await retainedFixture(
+      undefined,
+      new Date(Date.now() + 90_000).toISOString(),
+    );
+    await x.makeDue();
+    const before = await x.store.readUpgradeHandoff(signal);
+    expect(before.count).toBe(1);
+    await expect(
+      x.store.readUpgradeHandoff(signal, 120_000),
+    ).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+
+    await db`update allrice_users set status='disabled' where id=${x.f.binding.personId}`;
+    await expect(x.store.readUpgradeHandoff(signal, 120_000)).resolves.toEqual(
+      before,
+    );
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeNull();
+    await expect(x.store.claim(30_000)).resolves.toBeNull();
+    expect(await x.planStatus()).toEqual({ state: 'waiting', reason: null });
+
+    await db`update allrice_users set status='active' where id=${x.f.binding.personId}`;
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeInstanceOf(
+      Date,
+    );
+    await expect(
+      x.store.readUpgradeHandoff(signal, 120_000),
+    ).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await expect(x.runDue()).resolves.toBe(true);
+  }, 30_000);
+
+  it('hands off and recovers an expired frozen claim when its worker never settles', async () => {
+    const x = await retainedFixture();
+    await x.makeDue();
+    const waiting = await x.store.readUpgradeHandoff(signal);
+    const claim = (await x.store.claim(30_000))!;
+    expect(claim).toMatchObject({ planId: x.planId, attempts: 1 });
+    await db`update allrice_users set status='disabled' where id=${x.f.binding.personId}`;
+    expect(await x.planStatus()).toEqual({
+      state: 'claimed',
+      reason: 'ACCOUNT_DISABLED',
+    });
+    await expect(x.store.readUpgradeHandoff(signal)).rejects.toMatchObject({
+      code: 'ACTIVITY_UNKNOWN',
+    });
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeInstanceOf(
+      Date,
+    );
+    await expect(x.store.recordExpiredUnrecoverableClaim()).resolves.toBe(
+      false,
+    );
+
+    await db`update person_vm_scheduled_wakes set claim_until=now()-interval '1 second'
+      where plan_id=${x.planId}`;
+    await expect(x.store.readUpgradeHandoff(signal, 120_000)).resolves.toEqual(
+      waiting,
+    );
+    await expect(x.store.nextCommittedWakeAt(signal)).resolves.toBeNull();
+    await expect(x.store.recordExpiredUnrecoverableClaim()).resolves.toBe(true);
+    expect(
+      await db`select state,reason,attempts,claim_id,claim_until
+      from person_vm_scheduled_wakes where plan_id=${x.planId}`,
+    ).toEqual([
+      {
+        state: 'waiting',
+        reason: 'ACCOUNT_DISABLED',
+        attempts: 0,
+        claim_id: null,
+        claim_until: null,
+      },
+    ]);
+    await expect(x.store.readUpgradeHandoff(signal, 120_000)).resolves.toEqual(
+      waiting,
+    );
+    await expect(x.store.recordExpiredUnrecoverableClaim()).resolves.toBe(
+      false,
+    );
+
+    await db`update allrice_users set status='active' where id=${x.f.binding.personId}`;
+    const resumed = await x.store.claim(30_000);
+    expect(resumed).toMatchObject({ planId: x.planId, attempts: 1 });
+    expect(resumed?.claimId).not.toBe(claim.claimId);
+  }, 30_000);
+
+  it.each(['next epoch', 'deleted disk'] as const)(
+    'rechecks an expired frozen claim after the VM changes to %s before the person lock',
+    { timeout: 30_000 },
+    async (change) => {
+      const x = await retainedFixture();
+      await x.makeDue();
+      const { personId, vmId } = x.f.binding;
+      expect(await x.store.claim(30_000)).toMatchObject({ planId: x.planId });
+      await db`update allrice_users set status='disabled' where id=${personId}`;
+      await db`update person_vm_scheduled_wakes
+        set claim_until=now()-interval '1 second' where plan_id=${x.planId}`;
+      await expect(x.store.readUpgradeHandoff(signal)).resolves.toMatchObject({
+        count: 1,
+      });
+
+      // Only the recovery connection sees this test gate. It pauses after
+      // the candidate statement has a snapshot and before the real try-lock.
+      const [schema] = await db<
+        { name: string }[]
+      >`select current_schema() as name`;
+      const testSchema = db(schema!.name);
+      await db`create function ${testSchema}.pg_try_advisory_xact_lock(bigint)
+        returns boolean language plpgsql volatile as $$
+        begin
+          perform pg_catalog.pg_advisory_xact_lock(pg_catalog.hashtextextended(
+            current_setting('allrice.test_wake_recovery_gate'),0));
+          return pg_catalog.pg_try_advisory_xact_lock($1);
+        end $$`;
+      const recoveryDb = createDedicatedDatabase(db);
+      const gate = 'scheduled-wake-recovery:' + randomUUID();
+      const gateLocked = deferred<number>();
+      const releaseGate = deferred();
+      const gateHolder = db.begin(async (tx) => {
+        const [backend] = await tx<
+          { pid: number }[]
+        >`select pg_backend_pid() as pid,
+          pg_advisory_xact_lock(hashtextextended(${gate},0))`;
+        gateLocked.resolve(backend!.pid);
+        await releaseGate.promise;
+      });
+      void gateHolder.catch(gateLocked.reject);
+      const updated = deferred();
+      const commit = deferred();
+      const advanceEpoch = change === 'next epoch';
+      const vmWriter = db.begin(async (tx) => {
+        await tx`select pg_advisory_xact_lock(hashtextextended('person-vm:' || ${personId}::text,0))`;
+        await tx`update person_virtual_machines set
+          phase=${advanceEpoch ? 'starting' : 'deleted'},
+          instance_id=${advanceEpoch ? randomUUID() : null},
+          lease_epoch=lease_epoch+${advanceEpoch ? 1 : 0}::bigint,
+          disk_retained=${advanceEpoch}
+          where person_id=${personId} and vm_id=${vmId}`;
+        updated.resolve();
+        await commit.promise;
+      });
+      void vmWriter.catch(updated.reject);
+      let recovering: Promise<boolean> | undefined;
+      try {
+        const [gatePid] = await Promise.all([
+          gateLocked.promise,
+          updated.promise,
+        ]);
+        await recoveryDb`select
+          set_config('search_path',format('%I, pg_catalog',current_schema()),false),
+          set_config('allrice.test_wake_recovery_gate',${gate},false),
+          set_config('statement_timeout','15s',false)`;
+        recovering =
+          createPostgresPersonVmScheduledWakeStore(
+            recoveryDb,
+          ).recordExpiredUnrecoverableClaim();
+        void recovering.catch(() => {});
+        await waitForBlockedBackend(gatePid, '%person_vm_scheduled_wakes%');
+        await expect(
+          db.begin(
+            (tx) => tx`select plan_id from person_vm_scheduled_wakes
+              where plan_id=${x.planId} for update skip locked`,
+          ),
+        ).resolves.toEqual([]);
+        commit.resolve();
+        await vmWriter;
+        // Release the test gate only after the writer releases the real lock.
+        releaseGate.resolve();
+        await gateHolder;
+        await expect(recovering).resolves.toBe(true);
+        expect(
+          await db`select state,reason,attempts,claim_id,claim_until
+            from person_vm_scheduled_wakes where plan_id=${x.planId}`,
+        ).toEqual([
+          {
+            state: 'unknown',
+            reason: 'START_UNCONFIRMED',
+            attempts: 1,
+            claim_id: null,
+            claim_until: null,
+          },
+        ]);
+        await expect(x.store.readUpgradeHandoff(signal)).rejects.toMatchObject({
+          code: 'ACTIVITY_UNKNOWN',
+        });
+      } finally {
+        commit.resolve();
+        releaseGate.resolve();
+        await Promise.allSettled([vmWriter, gateHolder, recovering]);
+        await recoveryDb.end({ timeout: 5 });
+        await db`drop function ${testSchema}.pg_try_advisory_xact_lock(bigint)`;
+      }
+    },
+  );
 
   it.each(['running', 'scheduled-wake', 'compaction'] as const)(
     'meters an exact native reminder without a login in the %s VM',

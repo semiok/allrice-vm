@@ -1,4 +1,5 @@
 import {
+  accountEntrySessionHeader,
   DEntryNativeDiscoverySchema,
   DEntrySelectionInputSchema,
   sameDEntryIdentity,
@@ -34,7 +35,12 @@ export async function POST(request: Request) {
         controlReady: safe.controlReady,
       },
       {
-        headers: { 'cache-control': 'private, no-store' },
+        headers: {
+          'cache-control': 'private, no-store',
+          ...(context.sessionId && {
+            [accountEntrySessionHeader]: context.sessionId,
+          }),
+        },
       },
     );
   } catch (error) {

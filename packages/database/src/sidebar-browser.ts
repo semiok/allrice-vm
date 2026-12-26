@@ -7,6 +7,7 @@ import {
 } from '@allrice/contracts';
 import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
+import { DataAccessError } from './data-access-error.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
 import {
   hasVocationalBrowserSkillFromFacts,
@@ -255,6 +256,266 @@ export async function readDEntrySidebarBrowserStatus(
     availability: current?.availability ?? 'denied',
     view: current?.observed?.view ?? null,
   };
+}
+
+export type DEntrySidebarFrameTarget = Pick<
+  DEntryIdentity,
+  | 'organizationId'
+  | 'workspaceId'
+  | 'personId'
+  | 'threadId'
+  | 'employeeInstanceId'
+  | 'employeeVersionId'
+> & {
+  loginSessionId: string;
+  id: string;
+  fence: number;
+  grantId: string;
+  targetId: string;
+};
+
+export type DEntrySidebarFrameProof = {
+  allowed: ReadonlySet<number>;
+  pending: ReadonlySet<number>;
+};
+
+/** Pin the tenant parents before the batch locks users and sessions. */
+export async function lockDEntrySidebarFrameScopes(
+  tx: TransactionSql,
+  frames: readonly DEntrySidebarFrameTarget[],
+) {
+  const rows = await tx<{ id: string }[]>`
+    with scopes as materialized (
+      select distinct organization_id,workspace_id from unnest(
+        ${frames.map(({ organizationId }) => organizationId)}::uuid[],
+        ${frames.map(({ workspaceId }) => workspaceId)}::uuid[]
+      ) as scope(organization_id,workspace_id)
+    ), organizations as materialized (
+      select o.id from allrice_organizations o
+      where o.archived_at is null and o.slug<>'allrice-platform'
+        and exists(select 1 from scopes s where s.organization_id=o.id)
+      order by o.id for share of o skip locked
+    )
+    select ws.id from allrice_workspaces ws
+    join organizations o on o.id=ws.organization_id
+    where ws.archived_at is null and exists(
+      select 1 from scopes s where s.organization_id=o.id and s.workspace_id=ws.id)
+    order by ws.id for share of ws skip locked`;
+  return new Set(rows.map(({ id }) => id));
+}
+
+/** Pin every staged browser grant and active fence in the same transaction as
+ * the login witness. Viewers sharing an observation share its SQL budget. */
+export async function lockDEntrySidebarFrameTargets(
+  tx: TransactionSql,
+  frames: readonly DEntrySidebarFrameTarget[],
+  current: ReadonlySet<string>,
+  workspaces: ReadonlySet<string>,
+): Promise<DEntrySidebarFrameProof> {
+  const input = frames.flatMap((frame, position) =>
+    current.has(frame.loginSessionId)
+      ? [
+          {
+            position,
+            browser_id: frame.id,
+            grant_id: frame.grantId,
+            target_id: frame.targetId,
+            fence: frame.fence,
+            organization_id: frame.organizationId,
+            workspace_id: frame.workspaceId,
+            person_id: frame.personId,
+            thread_id: frame.threadId,
+            login_id: frame.loginSessionId,
+            employee_instance_id: frame.employeeInstanceId,
+            employee_version_id: frame.employeeVersionId,
+            scope_locked: workspaces.has(frame.workspaceId),
+          },
+        ]
+      : [],
+  );
+  const allowed = new Set<number>(),
+    pending = new Set<number>();
+  if (!input.length) return { allowed, pending };
+  const memberRows = (pin: boolean) => tx`
+      select m.id,m.organization_id,m.workspace_id,m.user_id
+      from allrice_memberships m
+      where m.active and m.role in ('admin','member')
+        and exists(select 1 from ${pin ? tx`scoped` : tx`missing`} f
+          where m.organization_id=f.organization_id and m.user_id=f.person_id
+          and (m.workspace_id is null or m.workspace_id=f.workspace_id))`;
+  const grantRows = (pin: boolean) => tx`
+      select g.id,g.target_id,g.organization_id,g.workspace_id,g.owner_id,g.version,g.profile
+      from allrice_browser_control_grants g
+      where exists(select 1 from ${pin ? tx`authorized_frames` : tx`missing`} f where f.grant_id=g.id)
+        and g.enabled and g.revoked_at is null and g.transport='cloud'
+        and g.profile->>'network' is distinct from 'local_sites'`;
+  const visible = (pin: boolean) => tx`
+    select f.position from ${pin ? tx`authorized_frames` : tx`missing`} f
+    join ${pin ? tx`grants` : tx`grant_candidates`} g
+      on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
+      and g.organization_id=f.organization_id and g.workspace_id=f.workspace_id
+    join allrice_browser_workspaces w on w.id=f.browser_id and w.grant_id=g.id
+      and w.grant_version=g.version and w.profile=g.profile and w.control_fence=f.fence
+      and w.owner_id=f.person_id and w.organization_id=f.organization_id
+      and w.workspace_id=f.workspace_id and w.session_id=f.thread_id
+    join allrice_execution_targets t on t.id=f.target_id and t.organization_id=f.organization_id
+      and t.workspace_id=f.workspace_id and t.state='online' and t.kind='cloud_sandbox'
+      and t.capabilities ? 'browser.navigate'
+      and (t.metadata->>'healthManaged' is distinct from 'true'
+        or t.last_heartbeat_at between clock_timestamp()-interval '120 seconds' and clock_timestamp())
+    join allrice_managed_browser_tasks task on task.id=w.task_id and task.target_id=t.id
+      and task.status='running' and task.cancel_requested_at is null
+    join allrice_runs r on r.id=w.run_id and r.owner_id=w.owner_id
+      and r.organization_id=w.organization_id and r.workspace_id=w.workspace_id and r.state='running'
+    join allrice_run_events opening on opening.id=w.a5_call_id and opening.run_id=w.run_id
+      and opening.payload->>'loginSessionId'=f.login_id::text
+      and opening.payload#>>'{session,employeeInstanceId}'=f.employee_instance_id::text
+      and opening.payload#>>'{session,preset,employeeVersionId}'=f.employee_version_id::text
+      and opening.payload#>>'{session,parentNativeSessionId}' is null
+    join allrice_d_entry_employee_sessions root
+      on root.vm_id=(opening.payload#>>'{session,vmId}')::uuid
+      and root.native_session_id=opening.payload#>>'{session,nativeSessionId}'
+      and root.parent_native_session_id is null
+      and root.organization_id=f.organization_id and root.workspace_id=f.workspace_id
+      and root.person_id=f.person_id and root.thread_id=f.thread_id
+      and root.employee_instance_id=f.employee_instance_id
+      and root.native_workspace_id=opening.payload#>>'{session,nativeWorkspaceId}'
+    join allrice_d_entry_employee_presets preset on preset.id=root.preset_id
+      and preset.id=opening.payload#>>'{session,preset,agentPreset}'
+      and preset.employee_revision::text=opening.payload#>>'{session,preset,employeeRevision}'
+      and preset.employee_version_id=f.employee_version_id
+    join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid and o.run_id=r.id
+      and o.organization_id=w.organization_id and o.workspace_id=w.workspace_id
+      and o.snapshot#>>'{binding,policy,snapshotId}'=opening.id::text
+      and o.snapshot->>'status'='running' and o.snapshot->>'cancelRequestId' is null
+      and o.lease_expires_at>clock_timestamp()
+    where w.state in ('agent','human','paused') and w.stopped_at is null
+      and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
+      and w.expires_at>clock_timestamp()
+      and coalesce(task.started_at,clock_timestamp())+t.timeout_seconds*interval '1 second'>clock_timestamp()
+      ${
+        pin
+          ? tx``
+          : tx`and exists(select 1 from member_candidates m where m.user_id=f.person_id
+        and m.organization_id=f.organization_id and (m.workspace_id is null or m.workspace_id=f.workspace_id))`
+      }
+    ${pin ? tx`order by w.id,t.id,task.id,r.id,o.id for share of w,t,task,r,o skip locked` : tx``}`;
+  // Only pinned rows permit a send. For the remaining positions, a positive
+  // snapshot just keeps their connection open for the next observation.
+  const rows = await tx<{ position: number; pinned: boolean }[]>`
+    with frames as materialized (
+      select * from jsonb_to_recordset(${tx.json(input)}) as f(
+        position int,browser_id uuid,grant_id uuid,target_id uuid,fence int,
+        organization_id uuid,workspace_id uuid,person_id uuid,thread_id uuid,login_id uuid,
+        employee_instance_id uuid,employee_version_id uuid,scope_locked boolean
+      )
+    ), candidates as materialized (
+      select f.*,i.assignment_id from frames f
+      join allrice_organizations org on org.id=f.organization_id
+        and org.archived_at is null and org.slug<>'allrice-platform'
+      join allrice_workspaces ws on ws.id=f.workspace_id and ws.organization_id=org.id
+        and ws.archived_at is null
+      join allrice_sessions login on login.id=f.login_id and login.user_id=f.person_id
+        and login.revoked_at is null and login.expires_at>clock_timestamp()
+      join allrice_employee_instances i on i.id=f.employee_instance_id and i.owner_id=f.person_id
+        and i.organization_id=f.organization_id and i.workspace_id=f.workspace_id
+        and i.archived_at is null
+      join allrice_employee_assignments a on a.id=i.assignment_id and a.active
+        and a.organization_id=f.organization_id and a.workspace_id=f.workspace_id
+        and a.user_id=f.person_id and a.employee_version_id=f.employee_version_id
+      join allrice_chat_sessions s on s.id=f.thread_id and s.employee_instance_id=i.id
+        and s.organization_id=f.organization_id and s.workspace_id=f.workspace_id
+        and s.owner_id=f.person_id and s.archived_at is null
+    ), scoped as materialized (
+      select f.* from candidates f where f.scope_locked
+    ), members as materialized (
+      ${memberRows(true)} order by m.id for share of m skip locked
+    ), member_frames as materialized (
+      select f.* from scoped f where exists(select 1 from members m
+        where m.user_id=f.person_id and m.organization_id=f.organization_id
+          and (m.workspace_id is null or m.workspace_id=f.workspace_id))
+    ), assignments as materialized (
+      select a.id,a.employee_version_id from allrice_employee_assignments a
+      where a.active and exists(select 1 from member_frames f where f.assignment_id=a.id
+        and f.organization_id=a.organization_id and f.workspace_id=a.workspace_id
+        and f.person_id=a.user_id and f.employee_version_id=a.employee_version_id)
+      order by a.id for share of a skip locked
+    ), assigned_frames as materialized (
+      select f.* from member_frames f join assignments a on a.id=f.assignment_id
+        and a.employee_version_id=f.employee_version_id
+    ), instances as materialized (
+      select i.id,i.assignment_id from allrice_employee_instances i
+      where i.archived_at is null and exists(select 1 from assigned_frames f
+        where f.employee_instance_id=i.id and f.assignment_id=i.assignment_id
+          and f.organization_id=i.organization_id and f.workspace_id=i.workspace_id
+          and f.person_id=i.owner_id)
+      order by i.id for share of i skip locked
+    ), employee_frames as materialized (
+      select f.* from assigned_frames f join instances i on i.id=f.employee_instance_id
+        and i.assignment_id=f.assignment_id
+    ), chats as materialized (
+      select s.id,s.employee_instance_id from allrice_chat_sessions s
+      where s.archived_at is null and exists(select 1 from employee_frames f
+        where f.thread_id=s.id and f.employee_instance_id=s.employee_instance_id
+          and f.organization_id=s.organization_id and f.workspace_id=s.workspace_id
+          and f.person_id=s.owner_id)
+      order by s.id for share of s skip locked
+    ), authorized_frames as materialized (
+      select f.* from employee_frames f join chats s on s.id=f.thread_id
+        and s.employee_instance_id=f.employee_instance_id
+    ), grants as materialized (
+      ${grantRows(true)} order by g.id for share of g skip locked
+    ), pinned as materialized (${visible(true)}), missing as materialized (
+      select f.* from candidates f where not exists(select 1 from pinned p where p.position=f.position)
+    ), member_candidates as materialized (${memberRows(false)}),
+      grant_candidates as materialized (${grantRows(false)})
+    select position,true pinned from pinned
+    union all select position,false pinned from (${visible(false)}) unresolved`;
+  for (const { position, pinned } of rows)
+    (pinned ? allowed : pending).add(position);
+  return { allowed, pending };
+}
+
+/** Same grant-before-workspace order as browser-control revocation. Pin the
+ * existing view's sources and compare the current public projection at send. */
+export async function lockDEntrySidebarBrowserView(
+  identity: DEntryIdentity,
+  loginSessionId: string,
+  view: ReturnType<typeof describeSidebarBrowser>['view'],
+  target: Pick<SidebarBrowserBinding, 'id' | 'fence'> | undefined,
+  tx: TransactionSql,
+) {
+  const [grant] = await tx<{ id: string }[]>`
+    select g.id from allrice_browser_control_grants g
+    join allrice_browser_workspaces w on w.grant_id=g.id
+    where w.id=${view.id} and w.session_id=${identity.threadId}
+      and w.owner_id=${identity.personId} and w.organization_id=${identity.organizationId}
+      and w.workspace_id=${identity.workspaceId}
+      and g.organization_id=w.organization_id and g.workspace_id=w.workspace_id and g.owner_id=w.owner_id
+      and g.version=w.grant_version and g.enabled and g.revoked_at is null
+    for share of g nowait`;
+  if (!grant) throw new DataAccessError('not_found');
+  const [current] = await tx`
+    select w.id from allrice_browser_workspaces w
+    join allrice_browser_control_grants g on g.id=w.grant_id
+    join allrice_execution_targets t on t.id=g.target_id
+    join allrice_managed_browser_tasks task on task.id=w.task_id
+    join allrice_runs r on r.id=w.run_id
+    join allrice_runtime_operations o on o.id=(w.execution_context->>'operationId')::uuid and o.run_id=r.id
+    where w.id=${view.id} and w.control_fence=${view.fence} and g.id=${grant.id}
+      and w.owner_id=${identity.personId} and w.workspace_id=${identity.workspaceId}
+      and w.organization_id=${identity.organizationId} and w.session_id=${identity.threadId}
+      and t.state<>'revoked'
+    for share of w, t, task, r, o nowait`;
+  if (!current) throw new DataAccessError('not_found');
+  const latest = await readCurrentSidebarBrowser(
+    identity,
+    loginSessionId,
+    target,
+    tx,
+  );
+  if (JSON.stringify(latest?.observed?.view) !== JSON.stringify(view))
+    throw new DataAccessError('not_found');
 }
 
 function describeSidebarBrowser(row: Row) {

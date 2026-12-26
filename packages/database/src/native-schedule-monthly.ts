@@ -173,6 +173,11 @@ export async function lockOrdinaryMonthlyAdmissions(
       tx,
       'update_user',
     );
+    const [account] = principal
+      ? []
+      : await tx<
+          { status: string }[]
+        >`select status from allrice_users where id=${scope.ownerId}`;
     const work = await readWorkAutomation(tx, {
       ...scope,
       userId: scope.ownerId,
@@ -227,6 +232,7 @@ export async function lockOrdinaryMonthlyAdmissions(
     result.set(c.controlId, {
       consumer: ordinaryMonthlyConsumer,
       allowed,
+      frozen: account?.status === 'disabled',
       currentRevision: Number(p.native_recurring_revision),
       revisionDigest: parsed.success ? nativeOnceDigest(parsed.data) : '',
       status: p.deleted_at ? 'deleted' : p.status,
@@ -408,6 +414,8 @@ export async function materializeOrdinaryMonthlyCalendar(
       }[]
     >`select c.snapshot,c.snapshot_version,p.plan,p.plan_digest from allrice_native_calendar_plans p
       join allrice_native_recurring_controls c on c.control_id=p.control_id and c.partition_id=p.partition_id
+      join allrice_automations a on a.id=c.automation_id
+      join allrice_users u on u.id=a.owner_id and u.status<>'disabled'
       where c.immutable_identity->'dispatch'->>'consumer'=${ordinaryMonthlyConsumer}
         and p.closed_decision_id is null
         and (not exists(select 1 from allrice_native_calendar_periods np where np.period_id=p.period_id)
@@ -423,6 +431,7 @@ export async function materializeOrdinaryMonthlyCalendar(
       const fact = (await lockOrdinaryMonthlyAdmissions(tx, [discovered])).get(
         discovered.controlId,
       );
+      if (fact?.frozen) return false;
       const fresh = await readCurrentCalendarPlanInTransaction(tx, {
         control: discovered,
         plan: selectedPlan,

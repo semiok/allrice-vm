@@ -52,7 +52,11 @@ import {
   matchesSkillDispatchFence,
   SkillAuthorityError,
 } from './d-entry-skill-fence.ts';
-import { hashOpaqueToken } from './identity.ts';
+import {
+  hashOpaqueToken,
+  IdentityError,
+  readAccountDisabledLogin,
+} from './identity.ts';
 import { isPlatformAdmin } from './platform-authority.ts';
 import { readEmployeeMaterialsSciencePackAuthority } from './science-citation-gate.ts';
 import { ScienceReviewBoardError } from './science-review-board-error.ts';
@@ -371,7 +375,7 @@ async function lockBrowser(
     DEntryAccountPublication,
     'organizationId' | 'workspaceId' | 'personId' | 'loginSessionId'
   >,
-  token: string,
+  token: string | undefined,
   workspaceIds = [scope.workspaceId],
   requireWritableMembership = true,
 ) {
@@ -402,7 +406,8 @@ async function lockBrowser(
     ), login as materialized (
       select authenticated.expires_at from person u left join lateral (
         select s.expires_at from allrice_sessions s
-        where s.user_id=u.id and s.id=${loginSessionId} and s.token_hash=${hashOpaqueToken(token)}
+        where s.user_id=u.id and s.id=${loginSessionId}
+          ${token === undefined ? tx`` : tx`and s.token_hash=${hashOpaqueToken(token)}`}
           and s.revoked_at is null and s.expires_at>clock_timestamp() for share of s
       ) authenticated on true
     ), member as materialized (
@@ -421,6 +426,14 @@ async function lockBrowser(
       ))=${workspaceIds.length} as all_workspaces`;
   const received = performance.now();
   if (!authorized) throw Error('D_ENTRY_ACCOUNT_LOGIN_DEADLINE_UNAVAILABLE');
+  if (!authorized.person_live || authorized.remaining === null) {
+    const disabled = await readAccountDisabledLogin(
+      token === undefined ? { loginSessionId, personId } : { token, personId },
+      tx,
+    );
+    if (disabled === loginSessionId)
+      throw new IdentityError('account_disabled', loginSessionId);
+  }
   if (!authorized.person_live) throw new DEntryAccountAuthorityRevoked();
   const { remaining, all_workspaces } = authorized;
   const bound = authorized.workspace_live && authorized.workspace_member;
@@ -460,7 +473,7 @@ export class DEntryAccountPublicationSourceDenied extends DataAccessError {
   }
 }
 
-async function lockBrowserRelease(
+export async function lockDEntryAccountBrowserRelease(
   tx: TransactionSql,
   scope: Pick<
     DEntryAccountPublication,
@@ -513,11 +526,15 @@ export async function explainDEntryAccountBrowserDenial(
       const login = await lockBrowser(tx, identity, token);
       if (performance.now() >= login.confirmedExpiredAt || portalExpired())
         throw new DataAccessError('authentication_required');
-      await lockBrowserRelease(tx, identity, publication.signal);
+      await lockDEntryAccountBrowserRelease(tx, identity, publication.signal);
       return login;
     },
   ).catch((error: unknown) => {
-    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
+    if (
+      error instanceof DEntryAccountAuthorityRevoked ||
+      (error instanceof IdentityError && error.code === 'account_disabled')
+    )
+      throw error;
     if (portalExpired()) throw new DataAccessError('authentication_required');
     throw error;
   });
@@ -820,9 +837,14 @@ export async function authorizeDEntryAccountPreviewTransaction(
   return { sources, ...(artifact && { object: artifact.object }) };
 }
 
-async function lockSources(
+type AccountPublicationSourceScope = Pick<
+  DEntryAccountPublication,
+  'organizationId' | 'workspaceId' | 'personId' | 'owner'
+> & { sources: readonly DEntryAccountPublicationSource[] };
+
+export async function lockDEntryAccountPublicationSources(
   tx: TransactionSql,
-  scope: DEntryAccountPublication,
+  scope: AccountPublicationSourceScope,
   pageHistory = false,
 ) {
   const { organizationId, workspaceId, personId, sources, owner } = scope;
@@ -1075,7 +1097,7 @@ type NativeSourceRow = {
 
 function readLockedNativeSources(
   tx: TransactionSql,
-  { organizationId, workspaceId, personId }: DEntryAccountPublication,
+  { organizationId, workspaceId, personId }: AccountPublicationSourceScope,
   vmId: string,
   roots: DEntryAccountPublicationSource[],
   afterThreads = tx``,
@@ -1474,7 +1496,7 @@ export async function publishDEntryAccountOutput(
           throw new DEntryAccountPublicationSourceDenied();
         }
       }
-      await lockBrowserRelease(tx, scope, active);
+      await lockDEntryAccountBrowserRelease(tx, scope, active);
       if (
         portalExpired() ||
         performance.now() >=
@@ -1493,7 +1515,7 @@ export async function publishDEntryAccountOutput(
       if (citation) {
         // Catalog NOWAIT locks serialize assignment and deployment changes
         // without waiting on a writer while the pack and instance are pinned.
-        await lockSources(tx, {
+        await lockDEntryAccountPublicationSources(tx, {
           ...scope,
           sources: [{ employeeInstanceId: citation.employeeInstanceId }],
         }).catch((error: unknown) => {
@@ -1541,7 +1563,11 @@ export async function publishDEntryAccountOutput(
               workspaceIds,
               checkFreeze,
             )
-          : lockSources(tx, scope, pageHistory !== undefined);
+          : lockDEntryAccountPublicationSources(
+              tx,
+              scope,
+              pageHistory !== undefined,
+            );
       const issue = await pins.catch((error: unknown) => {
         if (error instanceof DEntryAccountPublicationSourceDenied) throw error;
         if (isDenial(error)) throw new DEntryAccountPublicationSourceDenied();
@@ -1854,7 +1880,11 @@ export async function publishDEntryAccountOutput(
     // facts already established for this frame to decide its close reason.
     if (confirmedDenial instanceof DEntryAccountAuthorityRevoked)
       throw confirmedDenial;
-    if (error instanceof DEntryAccountAuthorityRevoked) throw error;
+    if (
+      error instanceof DEntryAccountAuthorityRevoked ||
+      (error instanceof IdentityError && error.code === 'account_disabled')
+    )
+      throw error;
     if (
       portalExpired() ||
       performance.now() >=

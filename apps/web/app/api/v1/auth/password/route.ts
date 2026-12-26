@@ -7,7 +7,10 @@ import {
 } from '../../../../../lib/identity/session';
 import { identityErrorResponse } from '../../../../../lib/identity/responses';
 import { authenticationRequiredProblem } from '../../../../../lib/api-error-response';
-import { revokedLoginSessionHeader } from '../../../../../lib/d-entry/auth-authority-broadcast';
+import {
+  browserLoginReceiptCookie,
+  revokedLoginSessionHeader,
+} from '../../../../../lib/d-entry/auth-authority-broadcast';
 import {
   portalSessionCookieName,
   portalSessionCookieOptions,
@@ -37,6 +40,11 @@ export async function POST(request: Request) {
     const store = await cookies();
     store.set(sessionCookieName(), '', {
       ...sessionCookieOptions(),
+      expires: new Date(0),
+    });
+    store.set(browserLoginReceiptCookie, '', {
+      ...sessionCookieOptions(),
+      httpOnly: false,
       expires: new Date(0),
     });
     store.set(portalSessionCookieName, '', {

@@ -1,3 +1,4 @@
+import { IdentityError } from '@allrice/database';
 import { headers } from 'next/headers';
 import { redirect } from 'next/navigation';
 import {
@@ -31,6 +32,9 @@ export default async function EmployeeNativeEntryPage({
   try {
     const context = await getRequestContext(
       new Request('http://localhost' + path, { headers: await headers() }),
+      undefined,
+      undefined,
+      true,
     );
     if (context) {
       // The account endpoint checks authority again at HTTP publication. The
@@ -43,6 +47,8 @@ export default async function EmployeeNativeEntryPage({
       );
     }
   } catch (error) {
+    if (error instanceof IdentityError && error.code === 'account_disabled')
+      return <EmployeeAccountEntry />;
     const status = accountEntryFailureStatus(error);
     if (status === 'failed') return <EmployeeAccountEntry initiallyFailed />;
     if (status === 'denied')

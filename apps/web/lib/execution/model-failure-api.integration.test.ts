@@ -1,7 +1,17 @@
 /** Real HTTP handlers and isolated PostgreSQL; provider failures are synthetic. */
 import { randomUUID } from 'node:crypto';
+import { once } from 'node:events';
+import { createServer } from 'node:http';
+import { handleDEntryLoginHttp } from '../../server/login-publication.mjs';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
-import type { RequestContext } from '@allrice/contracts';
+import {
+  withheldWriteReceiptHeader,
+  type RequestContext,
+} from '@allrice/contracts';
+import {
+  bindDEntryLoginHttpPublication,
+  DataAccessError,
+} from '@allrice/database';
 import {
   createSession,
   authenticateSession,
@@ -77,7 +87,7 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
   const secret = 'sk-synthetic-private';
   const overload = 'Our servers are currently overloaded';
   async function seed(code: string | null, message: string, receipt = false) {
-    const f = await createCompletedRunFixture(db.db);
+    const f = await createCompletedRunFixture(db.db, { authenticated: true });
     const idempotencyKey = randomUUID();
     await db.db`insert into allrice_jobs(id,organization_id,workspace_id,owner_id,run_id,status,idempotency_key,timeout_at,payload,last_error_code,last_error_message)
       values(${randomUUID()},${f.org},${f.workspace},${f.user},${f.run},${code ? 'failed' : 'succeeded'},${idempotencyKey},now()+interval '1 hour',
@@ -181,6 +191,244 @@ suite('real model-failure API boundaries, isolated database / no model', () => {
     for (const item of sensitive) expect(body).not.toContain(item);
     return body;
   }
+  it('drops staged protected SSE bytes when the account freeze commits before publication', async () => {
+    const f = await seed(null, 'fixture');
+    const login = await createSession(f.user);
+    const context = (await authenticateSession(login.token, {
+      organizationId: f.org,
+      workspaceId: f.workspace,
+    }))!;
+    auth.context = context;
+    await db.db`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+    values(${f.org},${f.workspace},${f.run},100,'run.succeeded',
+      ${json({ text: 'protected-queued-sse-marker' })})`;
+    let locked!: () => void;
+    let publishObserved!: () => void;
+    let commit!: () => void;
+    const writerReady = new Promise<void>((resolve) => {
+      locked = resolve;
+    });
+    const atPublication = new Promise<void>((resolve) => {
+      publishObserved = resolve;
+    });
+    const allowCommit = new Promise<void>((resolve) => {
+      commit = resolve;
+    });
+    const debug = db.db.options.debug;
+    const request = new AbortController();
+    const writer = db.db.begin(async (tx) => {
+      await tx`select id from allrice_users where id=${f.user} for update`;
+      locked();
+      await allowCommit;
+      await tx`update allrice_sessions set revoked_at=clock_timestamp(),
+      revocation_reason='account_disabled' where id=${login.id}`;
+      await tx`update allrice_users set status='disabled' where id=${f.user}`;
+    });
+    void writer.catch(() => {});
+    try {
+      await Promise.race([writerReady, writer]);
+      db.db.options.debug = (_, sql) => {
+        if (sql.includes('principal(session_id,user_id)')) publishObserved();
+      };
+      const response = await eventsGet(
+        new Request(
+          `http://localhost/api/v1/runs/${f.run}/events?workspaceId=${f.workspace}`,
+          {
+            headers: {
+              accept: 'text/event-stream',
+              'last-event-id': `${f.run}:99`,
+            },
+            signal: request.signal,
+          },
+        ),
+        { params: Promise.resolve({ id: f.run }) },
+      );
+      expect(response.status).toBe(200);
+      const body = response.text();
+      void body.catch(() => {});
+      await Promise.race([
+        atPublication,
+        body.then(() => {
+          throw Error('The stream finished before hitting its login gate');
+        }),
+      ]);
+      commit();
+      await writer;
+      const result = await body;
+      expect(result).toContain('event: account-disabled');
+      expect(result).toContain('ACCOUNT_DISABLED');
+      expect(result).not.toContain('protected-queued-sse-marker');
+    } finally {
+      commit();
+      request.abort();
+      db.db.options.debug = debug;
+      await writer.catch(() => {});
+    }
+  });
+
+  it.each(['json', 'sse', 'sse already open', 'json workspace revoked'])(
+    'suppresses %s events staged behind backpressure after authority changes',
+    async (format) => {
+      const f = await seed(null, 'fixture');
+      const membershipRevoked = format === 'json workspace revoked';
+      const jsonReply = format.startsWith('json');
+      const login = await createSession(f.user);
+      auth.context = (await authenticateSession(login.token, {
+        organizationId: f.org,
+        workspaceId: f.workspace,
+      }))!;
+      await db.db`insert into allrice_run_events(organization_id,workspace_id,run_id,sequence,event_type,payload)
+        values(${f.org},${f.workspace},${f.run},100,'run.succeeded',
+          ${json({ text: 'protected-final-sink-marker' })})`;
+      let noteQueued!: () => void;
+      let setupFailed!: (cause: unknown) => void;
+      let allowWrite!: () => void;
+      const queued = new Promise<void>((resolve, reject) => {
+        noteQueued = resolve;
+        setupFailed = reject;
+      });
+      const release = new Promise<void>((resolve) => {
+        allowWrite = resolve;
+      });
+      const aborted = new AbortController();
+      const server = createServer((incoming, response) => {
+        void handleDEntryLoginHttp(incoming, response, async () => {
+          const reply = await eventsGet(
+            new Request(new URL(incoming.url!, 'http://127.0.0.1'), {
+              headers: { 'last-event-id': `${f.run}:99` },
+              signal: aborted.signal,
+            }),
+            { params: Promise.resolve({ id: f.run }) },
+          );
+          response.writeHead(reply.status, Object.fromEntries(reply.headers));
+          if (format === 'sse already open') {
+            const drain = once(response, 'drain');
+            response.write(': stream opened\n\n');
+            await drain;
+          }
+          let blocked = true;
+          Object.defineProperty(response, 'writableNeedDrain', {
+            configurable: true,
+            get() {
+              if (blocked) noteQueued();
+              return blocked;
+            },
+          });
+          const reader = reply.body!.getReader();
+          try {
+            const chunk = await reader.read();
+            expect(chunk.done).toBe(false);
+            response.once(
+              'close',
+              () => void reply.body?.cancel().catch(() => {}),
+            );
+            if (jsonReply) response.end(chunk.value);
+            else response.write(chunk.value);
+            void release.then(() => {
+              blocked = false;
+              response.emit('drain');
+            });
+          } finally {
+            reader.releaseLock();
+          }
+        }).catch((error: unknown) => {
+          setupFailed(error);
+          response.destroy();
+        });
+      });
+      server.listen(0, '127.0.0.1');
+      await once(server, 'listening');
+      const address = server.address();
+      if (!address || typeof address === 'string')
+        throw Error('fixture_address');
+      const url = new URL(
+        `http://127.0.0.1:${address.port}/api/v1/runs/${f.run}/events`,
+      );
+      url.searchParams.set('workspaceId', f.workspace);
+      if (jsonReply) url.searchParams.set('format', 'json');
+      const pending = fetch(url, { signal: aborted.signal });
+      void pending.catch(() => {});
+      try {
+        await queued;
+        if (membershipRevoked) {
+          await db.db`update allrice_memberships set active=false
+            where user_id=${f.user} and organization_id=${f.org}`;
+        } else {
+          await db.db.begin(async (tx) => {
+            await tx`update allrice_users set status='disabled' where id=${f.user}`;
+            await tx`update allrice_sessions set revoked_at=clock_timestamp(),
+              revocation_reason='account_disabled' where id=${login.id}`;
+          });
+        }
+        allowWrite();
+        const reply = await pending;
+        const body = await reply.text();
+        expect(body).not.toContain('protected-final-sink-marker');
+        if (membershipRevoked) {
+          expect(reply.status).toBe(403);
+          expect(body).toContain('AUTHORIZATION_DENIED');
+          expect(body).not.toContain('ACCOUNT_DISABLED');
+          expect(
+            await db.db`select revoked_at from allrice_sessions where id=${login.id}`,
+          ).toEqual([{ revoked_at: null }]);
+          return;
+        }
+        expect(body).toContain('ACCOUNT_DISABLED');
+        if (format === 'sse already open') {
+          expect(reply.status).toBe(200);
+          expect(body).toContain(': stream opened');
+          expect(body).toContain('event: account-disabled');
+        } else {
+          expect(reply.status).toBe(403);
+          expect(reply.headers.get('x-allrice-session-revocation-reason')).toBe(
+            'ACCOUNT_DISABLED',
+          );
+        }
+      } finally {
+        allowWrite();
+        aborted.abort();
+        server.closeAllConnections();
+        await new Promise<void>((resolve) => server.close(() => resolve()));
+      }
+    },
+  );
+
+  it('withholds a whole committed JSON receipt and reports that its mutation was committed', async () => {
+    const server = createServer((incoming, response) => {
+      void handleDEntryLoginHttp(incoming, response, async () => {
+        bindDEntryLoginHttpPublication({
+          personId: randomUUID(),
+          loginSessionId: randomUUID(),
+          committedWrite: true,
+          async publish() {
+            throw new DataAccessError('authentication_required');
+          },
+        });
+        response.writeHead(201, { 'content-type': 'application/json' });
+        response.write('{"instance":');
+        response.end('"protected-receipt"}');
+      });
+    });
+    server.listen(0, '127.0.0.1');
+    await once(server, 'listening');
+    const address = server.address();
+    if (!address || typeof address === 'string') throw Error('fixture_address');
+    try {
+      const reply = await fetch(
+        `http://127.0.0.1:${address.port}/api/v1/employee-instances`,
+        { method: 'POST' },
+      );
+      expect(reply.status).toBe(401);
+      expect(reply.headers.get(withheldWriteReceiptHeader)).toBe('1');
+      const body = await reply.text();
+      expect(body).toContain('AUTHENTICATION_REQUIRED');
+      expect(body).not.toContain('protected-receipt');
+    } finally {
+      server.closeAllConnections();
+      await new Promise<void>((resolve) => server.close(() => resolve()));
+    }
+  });
+
   for (const kind of ['legacy', 'unknown', 'unproven'] as const) {
     const fixture = () => ({ legacy, unknown, unproven })[kind];
     it(`${kind}: public Run GET returns safe advice with the unchanged code`, async () => {

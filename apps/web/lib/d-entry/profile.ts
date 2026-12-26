@@ -87,7 +87,7 @@ export async function profileInput(
   request: Request,
   selection: DEntrySelectionInput,
 ) {
-  const context = await requireRequestContext(request);
+  const context = await requireRequestContext(request, true);
   return currentNativeRequest(request, selection, context, 'history');
 }
 export async function profileAddress(
@@ -119,7 +119,7 @@ export async function profileGet(
   type: 'bootstrap' | 'assets' | 'events',
 ) {
   try {
-    const context = await requireRequestContext(request);
+    const context = await requireRequestContext(request, true);
     const contract =
       type === 'bootstrap'
         ? DEntryPageBorrowSchema

@@ -9,10 +9,13 @@ import {
 } from '@allrice/contracts';
 import {
   accountPublicationHeader,
+  IdentityError,
+  readAccountDisabledLogin,
   accountPublicationKindHeader,
   type DEntryAccountPublication,
 } from '@allrice/database';
 import { DEntryDependencyUnavailable } from './release-policy';
+import { accountDisabledLoginId } from '../api-problem';
 
 const prewarmHttpTimeoutMs = 15_000;
 // Worker preparation endpoints long-poll up to 8s before returning 'preparing'.
@@ -112,7 +115,11 @@ export async function requestDEntryWorker(
         selection: input.selection,
       }),
     },
-    { short: prewarm, allowExpired: prewarm },
+    {
+      short: prewarm,
+      allowExpired: prewarm,
+      loginSessionId: input.context.sessionId,
+    },
   );
   return response;
 }
@@ -135,7 +142,7 @@ export function requestScienceCitationRecheck(
         organizationId: input.context.organizationId,
       }),
     },
-    { timeoutMs: 32_000 },
+    { timeoutMs: 32_000, loginSessionId: input.context.sessionId },
   );
 }
 
@@ -157,7 +164,11 @@ export function requestDEntryPrewarmStatus(
     input.signal,
     target,
     { method, headers: { authorization: `Bearer ${input.token}` } },
-    { short: true, allowExpired: true },
+    {
+      short: true,
+      allowExpired: true,
+      loginSessionId: input.context.sessionId,
+    },
   );
 }
 
@@ -230,6 +241,15 @@ export function requestAccountWorkbench(
         }),
     }),
   };
+  const onUnauthorized = async () => {
+    const loginSessionId = input.context.sessionId;
+    if (!loginSessionId || input.context.actor.type !== 'user') return;
+    const frozen = await readAccountDisabledLogin({
+      loginSessionId,
+      personId: input.context.actor.id,
+    }).catch(() => undefined);
+    if (frozen) throw new IdentityError('account_disabled', frozen);
+  };
   if (preparation) {
     // Once the Web entry has sent the admitted request, a tab disconnect or a
     // short status deadline (such as SSR primeAccountEntry's 800 ms abort) ends
@@ -242,6 +262,7 @@ export function requestAccountWorkbench(
       AbortSignal.timeout(prewarmHttpTimeoutMs),
       target,
       init,
+      { onUnauthorized, loginSessionId: input.context.sessionId },
     );
     const observing = AbortSignal.any([
       input.signal,
@@ -277,6 +298,8 @@ export function requestAccountWorkbench(
     });
   }
   return requestWorker(input.signal, target, init, {
+    onUnauthorized,
+    loginSessionId: input.context.sessionId,
     timeoutMs:
       operation === 'bootstrap'
         ? accountBootstrapHttpTimeoutMs
@@ -319,7 +342,9 @@ export function requestAccountAttachment(
     body,
     duplex: 'half',
   };
-  return requestWorker(input.signal, url, init);
+  return requestWorker(input.signal, url, init, {
+    loginSessionId: input.context.sessionId,
+  });
 }
 
 export function requestDEntryProfile(
@@ -340,13 +365,18 @@ export function requestDEntryProfile(
     ...input.selection,
     organizationId: input.context.organizationId,
   }).toString();
-  return requestWorker(input.signal, target, {
-    method: type === 'switch' ? 'POST' : 'GET',
-    headers: {
-      authorization: `Bearer ${input.token}`,
-      ...(request && { 'x-allrice-profile-request': request }),
+  return requestWorker(
+    input.signal,
+    target,
+    {
+      method: type === 'switch' ? 'POST' : 'GET',
+      headers: {
+        authorization: `Bearer ${input.token}`,
+        ...(request && { 'x-allrice-profile-request': request }),
+      },
     },
-  });
+    { loginSessionId: input.context.sessionId },
+  );
 }
 
 export function accountRenewal(response: Response) {
@@ -367,6 +397,8 @@ async function requestWorker(
     allowAccountRenewal?: boolean;
     allowAuthorityRejection?: boolean;
     allowSteerErrors?: boolean;
+    loginSessionId?: string | null | undefined;
+    onUnauthorized?: () => Promise<void>;
   } = {},
 ) {
   const timeoutMs =
@@ -382,6 +414,19 @@ async function requestWorker(
     signal.throwIfAborted();
     throw new DEntryWorkerTransportUnavailable(error);
   });
+  const frozen = accountDisabledLoginId(response);
+  if (frozen && frozen === options.loginSessionId) {
+    await response.body?.cancel().catch(() => undefined);
+    throw new IdentityError('account_disabled', frozen);
+  }
+  if (response.status === 401 && options.onUnauthorized) {
+    try {
+      await options.onUnauthorized();
+    } catch (error) {
+      await response.body?.cancel().catch(() => undefined);
+      throw error;
+    }
+  }
   if (
     !response.ok &&
     !(options.allowExpired && response.status === 410) &&

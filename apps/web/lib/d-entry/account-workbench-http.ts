@@ -49,6 +49,7 @@ import {
   DEntryAccountPublicationSchema,
   EmployeeInstanceError,
   IdentityError,
+  readAccountDisabledLogin,
   requireDEntryAccountStartupIdentity,
   requireDEntryNativeIdentity,
   findExistingDEntryAccountThread,
@@ -117,7 +118,7 @@ import { loginLandingScript } from '../portal/login-landing';
 import { dEntryErrorResponse, identityDenialResponse } from './responses';
 
 async function currentAccountRequest(request: Request) {
-  const context = await requireRequestContext(request);
+  const context = await requireRequestContext(request, true);
   const token = (await cookies()).get(sessionCookieName())?.value;
   if (!token || context.actor.type !== 'user')
     throw new DataAccessError('authentication_required');
@@ -425,6 +426,9 @@ export async function probeAccountWorkbench(request: Request) {
       new Response(null, {
         status: 204,
         headers: {
+          ...(context.sessionId && {
+            [accountEntrySessionHeader]: context.sessionId,
+          }),
           ...(portalExpiresAt !== undefined && {
             [accountPortalDeadlineHeader]: String(portalExpiresAt),
           }),
@@ -650,13 +654,21 @@ async function renderAccountEntry(request: Request, input: BrowserRequest) {
     selectors,
   } = parsed;
   const identity = { organizationId, sessionId };
-  function entryFailure(status: ReturnType<typeof accountEntryFailureStatus>) {
+  async function entryFailure(
+    status: ReturnType<typeof accountEntryFailureStatus>,
+  ) {
+    const frozen = await readAccountDisabledLogin({
+      token,
+      personId: context.actor.id,
+    }).catch(() => undefined);
+    if (frozen && frozen === sessionId)
+      return reply(
+        dEntryErrorResponse(new IdentityError('account_disabled', frozen)),
+      );
     return reply(
       new Response(null, {
         status: status === 'sign-in' ? 401 : status === 'denied' ? 403 : 503,
-        ...(status === 'sign-in' && {
-          headers: { [accountEntrySessionHeader]: sessionId },
-        }),
+        headers: { [accountEntrySessionHeader]: sessionId },
       }),
     );
   }
@@ -1863,6 +1875,12 @@ export async function renderAccountWorkbenchDocument(request: Request) {
   } catch (error) {
     if (request.signal.aborted)
       return reply(new Response(null, { status: 499 }));
+    if (error instanceof IdentityError && error.code === 'account_disabled') {
+      // Resolve the denial on the entry page, which owns the browser handoff.
+      return reply(
+        new Response(null, { status: 307, headers: { location: '/' } }),
+      );
+    }
     const response = dEntryErrorResponse(error);
     if (stage && response.status >= 500) {
       console.warn('[d-entry] account document unavailable', {

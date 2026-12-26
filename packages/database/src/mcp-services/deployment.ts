@@ -9,10 +9,13 @@ import {
 import { encryptionKey } from '../mcp-credentials.ts';
 import { mcpDeploymentEnabled } from '../mcp-installation.ts';
 
+export function feishuMcpDeploymentEnabled() {
+  return mcpDeploymentEnabled() && installationAllows('feishu');
+}
+
 export function mcpServicesDeploymentConfiguration() {
-  const enabled = mcpDeploymentEnabled();
-  const feishu = enabled && installationAllows('feishu');
-  const composio = enabled && installationAllows('composio');
+  const feishu = feishuMcpDeploymentEnabled();
+  const composio = mcpDeploymentEnabled() && installationAllows('composio');
   const candidateKey = feishu
     ? process.env.ALLRICE_MCP_CREDENTIALS_KEY
     : undefined;

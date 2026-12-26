@@ -10,6 +10,10 @@ const receipt = `${receipts}/c34698b2-45c6-4bc6-849e-ce24e5e7b4c6`;
 
 it.each([
   ['GET', '/api/v1/mcp/oauth/feishu/callback'],
+  [
+    'GET',
+    '/api/v1/admin/organizations/391fc62f-0174-407c-9ff2-9fbf493614f7/feishu-app',
+  ],
   ['GET', receipts],
   ['GET', receipt],
   ['POST', receipt],

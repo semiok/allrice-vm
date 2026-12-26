@@ -1145,7 +1145,7 @@ it('renders a retryable entry shell when the server cannot read the current logi
 it('redirects a bare account navigation to discovery after authenticating', async () => {
   const original = new Request('https://allrice.test/chatflow/4.0/account');
   const response = await account(original);
-  expect(authenticated).toHaveBeenCalledExactlyOnceWith(original);
+  expect(authenticated).toHaveBeenCalledExactlyOnceWith(original, true);
   expect(response.status).toBe(307);
   expect(response.headers.get('location')).toBe('/');
   expect(response.headers.get('cache-control')).toContain('no-store');

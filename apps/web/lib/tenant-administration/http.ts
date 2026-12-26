@@ -16,7 +16,10 @@ const headers = {
   'Cache-Control': 'private, no-store',
   'X-Content-Type-Options': 'nosniff',
 };
-export async function readAdminJson(request: Request, maximumBytes = 8000) {
+export async function readAdminJson(
+  request: Pick<Request, 'headers' | 'body'>,
+  maximumBytes = 8000,
+) {
   if (request.headers.get('content-type')?.split(';')[0] !== 'application/json')
     throw new SyntaxError();
   const reader = request.body?.getReader();

@@ -1088,8 +1088,9 @@ export async function readDEntryBusinessFileMentions(
   return files;
 }
 
+type RetainedSchedule = 'current' | 'unknown' | 'paused';
 class ScheduleRetirementSuperseded extends Error {
-  constructor(readonly kind: 'current' | 'unknown') {
+  constructor(readonly kind: RetainedSchedule) {
     super('D_ENTRY_SCHEDULE_RETIREMENT_SUPERSEDED');
   }
 }
@@ -1106,7 +1107,7 @@ export async function withDEntryScheduleRetirement<T>(
     beforeDelete: () => Promise<void>,
   ) => Promise<T>,
   sql = getDatabase(),
-): Promise<{ kind: 'retired'; value: T } | { kind: 'current' | 'unknown' }> {
+): Promise<{ kind: 'retired'; value: T } | { kind: RetainedSchedule }> {
   if (
     address.organizationId !== host.organizationId ||
     address.personId !== host.personId ||
@@ -1118,6 +1119,12 @@ export async function withDEntryScheduleRetirement<T>(
     timeoutMs: 5_000,
   });
   const active = activeLink.signal;
+
+  async function ownerFrozen(tx: TransactionSql) {
+    const [owner] = await tx<{ status: string }[]>`
+      select status from allrice_users where id=${host.personId} for share nowait`;
+    return owner?.status === 'disabled';
+  }
 
   async function evaluateRetirement(tx: TransactionSql) {
     active.throwIfAborted();
@@ -1145,6 +1152,7 @@ export async function withDEntryScheduleRetirement<T>(
       workspaceId,
     };
     const account = await readContentPrincipal(principal, tx, true);
+    if (!account && (await ownerFrozen(tx))) return { kind: 'paused' } as const;
     const [employee] = await tx<
       {
         revision: number;
@@ -1220,6 +1228,7 @@ export async function withDEntryScheduleRetirement<T>(
     await tx`set local statement_timeout = '1500ms'`;
     if ('generation' in host)
       await assertDEntryAccountHostWriter(tx, host, true);
+    if (await ownerFrozen(tx)) throw new ScheduleRetirementSuperseded('paused');
     const [vm] = await tx`select vm_id from person_virtual_machines
       where vm_id=${host.vmId} and organization_id=${host.organizationId}
         and person_id=${host.personId} and instance_id=${host.instanceId}

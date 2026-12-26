@@ -2052,7 +2052,8 @@ suite(
             const [wait] =
               await fixture.db`select exists(select 1 from pg_stat_activity a
             where ${blocker}::integer=any(pg_blocking_pids(a.pid))
-              and a.query like '%for share of s,u%') blocked`;
+              and a.query like '%with person as materialized%'
+              and a.query like '%for share of s%') blocked`;
             return wait!.blocked;
           })
           .toBe(true);
@@ -3438,23 +3439,22 @@ suite(
       active: boolean,
       expectedVersion: string,
     ) {
-      return changeOrganizationAccount(
-        rosterWrite(
-          admin,
-          'POST',
-          `admin/organizations/${person.org}/people/${person.user}/status`,
-          {
-            active,
-            expectedVersion,
-          },
-        ),
+      const request = rosterWrite(
+        admin,
+        'POST',
+        `admin/organizations/${person.org}/people/${person.user}/status`,
         {
-          params: Promise.resolve({
-            organizationId: person.org,
-            userId: person.user,
-          }),
+          active,
+          expectedVersion,
         },
       );
+      request.headers.set('x-allrice-expected-session-id', admin.login.id);
+      return changeOrganizationAccount(request, {
+        params: Promise.resolve({
+          organizationId: person.org,
+          userId: person.user,
+        }),
+      });
     }
 
     async function organizationAccount(admin: Fixture, person: Fixture) {

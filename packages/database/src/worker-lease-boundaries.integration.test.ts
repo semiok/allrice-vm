@@ -14,6 +14,15 @@ import {
 import { createRuntimeFixtureDatabase } from './runtime.fixture.ts';
 import { createRunAuthorityFixture } from './run-authority.fixture.ts';
 import {
+  authenticateSession,
+  createSession,
+  ensureBootstrapPortalPrincipal,
+} from './identity.ts';
+import {
+  listOrganizationPeople,
+  setOrganizationAccountStatus,
+} from './organization-administration.ts';
+import {
   RuntimeOperationSnapshotSchema,
   type RuntimeUsageObservation,
 } from '@allrice/contracts';
@@ -24,6 +33,7 @@ import {
   claimNextJob,
   completeJob,
   failJob,
+  finishJobDrain,
   heartbeatJob,
   maintainQueue,
   requestEmployeeAccessCancellationTransaction,
@@ -459,6 +469,68 @@ suite('MET-210 supplemental lease boundaries', () => {
       }
     },
   );
+
+  it('cancels queued legacy work and drains the running lease when its account freezes', async () => {
+    const f = await setup();
+    const admin = await ensureBootstrapPortalPrincipal({
+      organizationSlug: 'freeze-test-admin',
+      organizationName: 'Freeze test',
+      workspaceSlug: 'default',
+      workspaceName: 'Default',
+      email: 'legacy-freeze-admin@fixture.invalid',
+      displayName: 'Freeze test administrator',
+      role: 'admin',
+    });
+    const context = (await authenticateSession(
+      (await createSession(admin.user.id)).token,
+    ))!;
+    const saved = process.env.ALLRICE_PLATFORM_ADMIN_EMAILS;
+    vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', admin.user.email);
+    try {
+      const queuedRun = randomUUID(),
+        queuedJob = randomUUID();
+      await f.db`insert into allrice_runs(id,organization_id,workspace_id,owner_id,state)
+        values(${queuedRun},${f.org},${f.workspace},${f.user},'queued')`;
+      await f.db`insert into allrice_jobs(id,organization_id,workspace_id,owner_id,run_id,status,idempotency_key,timeout_at,payload)
+        values(${queuedJob},${f.org},${f.workspace},${f.user},${queuedRun},'queued',
+          ${queuedRun},clock_timestamp()+interval '10 minutes','{}')`;
+      const {
+        people: [person],
+      } = await listOrganizationPeople(context, f.org);
+      await setOrganizationAccountStatus(context, f.org, f.user, {
+        active: false,
+        expectedVersion: person!.version,
+      });
+      expect(
+        await f.db`select cancel_reason,cancel_requested_at is not null as cancelled
+        from allrice_jobs where id in (${queuedJob},${f.worker.jobId})`,
+      ).toEqual(
+        Array(2).fill({ cancel_reason: 'account_disabled', cancelled: true }),
+      );
+      expect((await claimNextJob(randomUUID(), 30_000))?.id).not.toBe(
+        queuedJob,
+      );
+      await expect(beat(f)).resolves.toMatchObject({
+        active: false,
+        canceled: true,
+        draining: true,
+      });
+      await expect(finishJobDrain(f.worker)).resolves.toEqual({
+        finalized: true,
+      });
+      await maintainQueue();
+      expect(
+        await f.db`select status,cancel_reason from allrice_jobs where id in (${queuedJob},${f.worker.jobId})`,
+      ).toEqual(
+        Array(2).fill({
+          status: 'canceled',
+          cancel_reason: 'account_disabled',
+        }),
+      );
+    } finally {
+      vi.stubEnv('ALLRICE_PLATFORM_ADMIN_EMAILS', saved);
+    }
+  }, 30_000);
 
   it('an ordinary heartbeat refreshes the task clock exactly once', async () => {
     const f = await setup();

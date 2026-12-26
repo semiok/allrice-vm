@@ -32,6 +32,21 @@ export const writingGetCalls: readonly {
   owner: string;
   reason: string;
 }[] = [
+  {
+    route: 'apps/web/app/api/v1/runs/[id]/events/route.ts',
+    file: 'packages/database/src/d-entry-authority.ts',
+    owner: 'publishCurrentDEntryLogins',
+    reason:
+      'Ops-PR2 orders the final in-memory SSE enqueue against account freeze. No upstream read or transport wait is held in this transaction.',
+  },
+  {
+    route:
+      'apps/web/app/api/v1/admin/organizations/[organizationId]/feishu-app/route.ts',
+    file: 'packages/database/src/mcp-services/organization-app-administration.ts',
+    owner: 'publishOrganizationFeishuApp',
+    reason:
+      'Ops-PR2 final Feishu response publication holds company, administrator and current login in that order through the synchronous response write. Preflight and provider verification use unlocked reads.',
+  },
   ...[MCP_DIRECTORY, MCP_EMPLOYEES, MCP_OAUTH_CALLBACK].map((route) => ({
     route,
     file: 'packages/database/src/mcp-services/http-publication.ts',

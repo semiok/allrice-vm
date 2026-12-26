@@ -1,4 +1,12 @@
 import {
+  accountDisabledEvent,
+  accountDisabledSocketCode,
+} from '@allrice/contracts';
+import {
+  accountDisabledLoginId,
+  retireAccountDisabledLogin,
+} from './auth-revocation-boundary';
+import {
   brandMediaPluginPublished,
   isDEntryBrowserRead,
 } from '@allrice/contracts';
@@ -2760,11 +2768,39 @@ export function createAccountWorkbenchBrowser(
     },
     { once: true },
   );
+  let accountRevocation: Promise<boolean> | undefined;
+  function retireFrozenLogin(
+    proven = true,
+    reason: 'denied' | 'sign-in' = 'denied',
+  ) {
+    accountRevocation = retireAccountDisabledLogin(loginSessionId, {
+      sourceId: authSourceId,
+      onRetire: clearRetiredLoginDrafts,
+    });
+    cancel(reason);
+    if (proven) clearRetiredLoginDrafts();
+  }
+
+  if (
+    typeof window !== 'undefined' &&
+    typeof window.addEventListener === 'function'
+  ) {
+    window.addEventListener(
+      accountDisabledEvent,
+      (event) => {
+        if ((event as CustomEvent<unknown>).detail === loginSessionId)
+          retireFrozenLogin();
+      },
+      { signal: authLifetime.signal },
+    );
+  }
+
   subscribeAuthEpoch({
     sourceId: authSourceId,
     signal: authLifetime.signal,
     onAuthEpochChanged(message) {
       if (!authEpochRetiresDocument(message, loginSessionId)) return;
+      if (message.kind === 'account-disabled') return retireFrozenLogin();
       if (signal.aborted) {
         if (message.revokedLoginSessionId === loginSessionId) {
           clearRetiredLoginDrafts();
@@ -2892,6 +2928,7 @@ export function createAccountWorkbenchBrowser(
     active.throwIfAborted();
     // A forbidden operation is distinct from a withdrawn account. The Host
     // sends the withdrawn account receipt on the account socket.
+    if (accountDisabledLoginId(reply) === loginSessionId) retireFrozenLogin();
     if (reply.status === 401) cancel('sign-in');
     if (reply.status === 410) cancel('denied');
     if (
@@ -3373,6 +3410,8 @@ export function createAccountWorkbenchBrowser(
               });
               active.throwIfAborted();
               if (!response || response.status >= 500) return;
+              if (accountDisabledLoginId(response) === loginSessionId)
+                retireFrozenLogin();
               if (response.status === 401) cancel('sign-in');
               if ([403, 404, 410].includes(response.status)) cancel('denied');
               active.throwIfAborted();
@@ -8219,7 +8258,8 @@ export function createAccountWorkbenchBrowser(
             const frame = accountFrameSchema.parse(
               JSON.parse(event.data.slice(accountFramePrefix.length)),
             );
-            if (frame.type === 'revoked') return cancel('denied');
+            // Hosts can signal authority withdrawal without the reason.
+            if (frame.type === 'revoked') return retireFrozenLogin(false);
             const ticket = frame.brandMediaConnectionId;
             if (!ticket || (peer.connectionId && peer.connectionId !== ticket))
               throw Error('Account connection unavailable');
@@ -8287,8 +8327,11 @@ export function createAccountWorkbenchBrowser(
                 notifyMuxBudget();
                 peer.controller.abort();
                 if (connectingAccount === accountId) {
-                  if (event.code === 4401) cancel('sign-in');
-                  else if (event.code === 4403) cancel('denied');
+                  if (event.code === accountDisabledSocketCode)
+                    retireFrozenLogin(event.reason === loginSessionId);
+                  else if (event.code === 4401)
+                    retireFrozenLogin(false, 'sign-in');
+                  else if (event.code === 4403) retireFrozenLogin(false);
                   else void revalidate(event.code === 1012, draft);
                 }
               }
@@ -8385,6 +8428,7 @@ export function createAccountWorkbenchBrowser(
   function retire() {
     authLifetime.abort();
     cancel();
+    if (accountRevocation) return;
     void fetch(controls + 'retire', {
       method: 'POST',
       credentials: 'same-origin',
@@ -8404,6 +8448,7 @@ export function createAccountWorkbenchBrowser(
     workbench,
     profileTransport,
     retire,
+    accountRevocation: () => accountRevocation,
     async draftCleanup() {
       await waitForPreparedBlankCleanup();
       for (;;) {

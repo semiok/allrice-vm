@@ -30,6 +30,8 @@ import {
   CompanyAssetDirectorySchema,
   CompanyAssetRevisionSchema,
   CompanyAssetSchema,
+  accountEntrySessionHeader,
+  withheldWriteReceiptHeader,
 } from '@allrice/contracts';
 import { tenantValidationFixture } from '../../../../packages/database/src/tenant-validation.fixture.ts';
 import { organizationActivityHttp } from '../../lib/organization-administration/activity-http';
@@ -37,6 +39,8 @@ import { companyDeliverablesHttp } from '../../lib/organization-administration/d
 import { companyAssetsHttp } from '../../lib/organization-administration/company-assets-http';
 import { tenantValidationHttp } from '../../lib/tenant-administration/validation-http';
 import { sciencePackHandlers } from '../../lib/d-entry/science-pack-http';
+import { organizationFeishuAppHttp } from '../../lib/organization-administration/feishu-app-http';
+import { feishuMcpDeploymentEnabled } from '@allrice/database/mcp-services';
 import { organizationAdministrationHttp } from '../../lib/organization-administration/http';
 import { organizationAssignmentsHttp } from '../../lib/organization-administration/assignments-http';
 import { organizationAiDirectoryHttp } from '../../lib/organization-administration/ai-directory-http';
@@ -45,6 +49,15 @@ import { changeReference } from '../../../../packages/database/src/reference-lib
 import { createEmployeeAdministrationFixture } from '../../../../packages/database/src/employee-administration.fixture.ts';
 
 const ports = vi.hoisted(() => ({ context: vi.fn(), storage: vi.fn() }));
+
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>((done) => {
+    resolve = done;
+  });
+  return { promise, resolve };
+}
+
 vi.mock('../../lib/identity/session', () => ({
   getRequestContext: ports.context,
 }));
@@ -62,8 +75,14 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     server: Server,
     origin: string,
     adminToken: string;
+  let feishuCredentialChecks = 0;
   const failures: string[] = [];
+  const fixtureReplies = new Map<
+    string,
+    (response: Response) => Promise<Response>
+  >();
   beforeAll(async () => {
+    vi.stubEnv('ALLRICE_MCP_CREDENTIALS_KEY', 'ab'.repeat(32));
     vi.stubEnv('ALLRICE_NATIVE_RECURRING_ENABLED', '1');
     vi.stubEnv('ALLRICE_NATIVE_CALENDAR_ENABLED', '1');
     fixture = await createRuntimeFixtureDatabase();
@@ -134,6 +153,35 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
                     : parts[6] === 'people' && !parts[7]
                       ? 'people'
                       : undefined;
+          if (parts[6] === 'feishu-app') {
+            const response = await organizationFeishuAppHttp(
+              request,
+              parts[5]!,
+              async (_url, init) => {
+                feishuCredentialChecks++;
+                const { app_secret } = JSON.parse(String(init?.body));
+                if (app_secret === 'bad-fixture-secret')
+                  return Response.json({ code: 10014 }, { status: 400 });
+                if (app_secret === 'bad-disabled-fixture-secret')
+                  return Response.json({ code: 10015 });
+                if (app_secret === 'oversize-fixture-secret')
+                  return Response.json({
+                    code: 0,
+                    tenant_access_token: 'x'.repeat(17_000),
+                  });
+                return Response.json({
+                  code: 0,
+                  tenant_access_token: 'fixture-tenant-token',
+                });
+              },
+            );
+            res.writeHead(
+              response.status,
+              Object.fromEntries(response.headers),
+            );
+            res.end(await response.text());
+            return;
+          }
           const response =
             parts[6] === 'ai-directory' || parts[8] === 'ai-instances'
               ? await organizationAiDirectoryHttp(
@@ -196,8 +244,11 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
                                     parts[7],
                                     action,
                                   );
-          res.writeHead(response.status, Object.fromEntries(response.headers));
-          res.end(Buffer.from(await response.arrayBuffer()));
+          const outgoing = await (fixtureReplies.get(url.pathname)?.(
+            response,
+          ) ?? response);
+          res.writeHead(outgoing.status, Object.fromEntries(outgoing.headers));
+          res.end(Buffer.from(await outgoing.arrayBuffer()));
           return;
         }
         const asset = assets.get(url.pathname);
@@ -210,7 +261,7 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
         });
         res.end(
           asset ??
-            '<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/organization-administration-page.css"></head><body style="margin:0;background:#101216"><div id="root"></div><script type="module" src="/organization-administration-page.js"></script></body></html>',
+            `<!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"><link rel="stylesheet" href="/organization-administration-page.css"></head><body style="margin:0;background:#101216"><div id="root" data-feishu-app-enabled="${feishuMcpDeploymentEnabled()}"></div><script type="module" src="/organization-administration-page.js"></script></body></html>`,
         );
       } catch (e) {
         failures.push(String(e));
@@ -245,6 +296,513 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
     vi.unstubAllEnvs();
     if (fixture) await fixture.close();
   }, 30000);
+
+  it.each([
+    ['cloud MCP disabled', 'dev', '0', undefined],
+    ['Feishu absent from the installation', 'onprem', '1', 'cloudMcp,composio'],
+  ] as const)(
+    'hides and rejects company Feishu when %s',
+    async (_reason, profile, enabled, capabilities) => {
+      const admin = (await authenticateSession(adminToken))!;
+      const company = await createManagedOrganization(admin, {
+        name: '受限飞书公司 ' + profile,
+      });
+      const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+      const context = await browser.newContext();
+      await context.addCookies([
+        { name: 'fixture_session', value: adminToken, url: origin },
+      ]);
+      const environment = {
+        ALLRICE_DEPLOYMENT_PROFILE: profile,
+        ALLRICE_CLOUD_MCP_ENABLED: enabled,
+        ALLRICE_INSTALLATION_CAPABILITIES: capabilities,
+      };
+      const previous = Object.keys(environment).map(
+        (key) => [key, process.env[key]] as const,
+      );
+      const before = feishuCredentialChecks;
+      try {
+        for (const [key, value] of Object.entries(environment))
+          vi.stubEnv(key, value);
+        const page = await context.newPage();
+        await page.goto(origin);
+        await page.getByLabel('管理公司').selectOption(company.organizationId);
+        await page.getByRole('tab', { name: '应用与电脑' }).click();
+        expect(
+          await page.getByRole('region', { name: '企业飞书应用' }).count(),
+        ).toBe(0);
+        const read = await context.request.get(endpoint);
+        const write = await context.request.put(endpoint, {
+          headers: {
+            origin,
+            'x-allrice-expected-session-id': admin.sessionId!,
+          },
+          data: {
+            action: 'credentials',
+            expectedRevision: 0,
+            appId: 'cli_sealedfixture',
+            appSecret: 'synthetic-unavailable-secret',
+          },
+        });
+        for (const reply of [read, write]) {
+          expect(reply.status()).toBe(403);
+          expect(await reply.json()).toEqual({ code: 'AUTHORIZATION_DENIED' });
+        }
+        expect(feishuCredentialChecks).toBe(before);
+        expect(
+          await fixture.db`select revision from allrice_organization_oauth_apps
+        where organization_id=${company.organizationId} and provider='feishu'`,
+        ).toEqual([]);
+      } finally {
+        for (const [key, value] of previous) vi.stubEnv(key, value);
+        await context.close();
+      }
+    },
+    30_000,
+  );
+
+  it.each([1440, 390])(
+    'validates, enables, rotates and reloads company Feishu at %i px',
+    async (width) => {
+      const admin = (await authenticateSession(adminToken))!;
+      const company = await createManagedOrganization(admin, {
+        name: `飞书公司 ${width}`,
+      });
+      const another = await createManagedOrganization(admin, {
+        name: `另一公司 ${width}`,
+      });
+      const context = await browser.newContext({
+        viewport: { width, height: 900 },
+      });
+      await context.addCookies([
+        { name: 'fixture_session', value: adminToken, url: origin },
+      ]);
+      const page = await context.newPage();
+      const select = async (id: string) => {
+        await page.getByLabel('管理公司').selectOption(id);
+        await page.getByRole('tab', { name: '应用与电脑' }).click();
+      };
+      const section = page.getByRole('region', { name: '企业飞书应用' });
+      const secret = section.getByLabel('App Secret');
+      const toggle = section.getByRole('switch', { name: '启用企业飞书' });
+      try {
+        await page.goto(origin);
+        await select(company.organizationId);
+        await section.getByText('未配置', { exact: true }).waitFor();
+        await section.getByLabel('App ID').fill('cli_firstfixture');
+        expect(await secret.getAttribute('type')).toBe('password');
+        await secret.fill('bad-fixture-secret');
+        await section.getByRole('button', { name: '校验并保存' }).click();
+        await section
+          .getByRole('alert')
+          .filter({ hasText: /飞书未通过校验/ })
+          .waitFor();
+        const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+        const checksBeforeHead = feishuCredentialChecks;
+        const unsupported = await context.request.head(endpoint, {
+          headers: { 'x-allrice-expected-session-id': admin.sessionId! },
+        });
+        expect(unsupported.status()).toBe(405);
+        expect(unsupported.headers().allow).toBe('GET, PUT');
+        expect(feishuCredentialChecks).toBe(checksBeforeHead);
+        for (const [appSecret, status, code] of [
+          ['bad-disabled-fixture-secret', 400, 'FEISHU_CREDENTIALS_INVALID'],
+          ['oversize-fixture-secret', 503, 'FEISHU_VALIDATION_UNAVAILABLE'],
+        ] as const) {
+          const invalid = await context.request.put(endpoint, {
+            headers: {
+              origin,
+              'x-allrice-expected-session-id': admin.sessionId!,
+            },
+            data: {
+              action: 'credentials',
+              expectedRevision: 0,
+              appId: 'cli_firstfixture',
+              appSecret,
+            },
+          });
+          expect(invalid.status()).toBe(status);
+          expect(await invalid.json()).toEqual({ code });
+        }
+        expect(await (await context.request.get(endpoint)).json()).toEqual({
+          appId: null,
+          enabled: false,
+          revision: 0,
+        });
+        await secret.fill('valid-first-fixture-secret');
+        await section.getByRole('button', { name: '校验并保存' }).click();
+        await section.getByText('已停用', { exact: true }).waitFor();
+        expect(await secret.count()).toBe(0);
+        expect(await toggle.getAttribute('aria-checked')).toBe('false');
+        await toggle.click();
+        await section.getByText('已启用', { exact: true }).waitFor();
+        expect(await toggle.getAttribute('aria-checked')).toBe('true');
+
+        await section.getByRole('button', { name: '更换凭据' }).click();
+        expect(await secret.inputValue()).toBe('');
+        await section.getByLabel('App ID').fill('cli_rotatedfixture');
+        await secret.fill('valid-rotated-fixture-secret');
+        await section.getByRole('button', { name: '保存新凭据' }).click();
+        await section
+          .getByText('cli_rotatedfixture', { exact: true })
+          .waitFor();
+        const reply = await context.request.get(
+          origin +
+            '/api/v1/admin/organizations/' +
+            company.organizationId +
+            '/feishu-app',
+        );
+        expect(await reply.json()).toEqual({
+          appId: 'cli_rotatedfixture',
+          enabled: true,
+          revision: 3,
+        });
+        expect(
+          await section.evaluate(
+            (node) => node.scrollWidth <= node.clientWidth,
+          ),
+        ).toBe(true);
+
+        await select(another.organizationId);
+        await section.getByText('未配置', { exact: true }).waitFor();
+        expect(await secret.inputValue()).toBe('');
+        await page.reload();
+        await select(company.organizationId);
+        await section
+          .getByText('cli_rotatedfixture', { exact: true })
+          .waitFor();
+        expect(await toggle.getAttribute('aria-checked')).toBe('true');
+        await toggle.click();
+        await section.getByText('已停用', { exact: true }).waitFor();
+      } finally {
+        await context.close();
+      }
+    },
+    30_000,
+  );
+
+  it('clears the old Feishu form without accepting a replacement administrator login', async () => {
+    const admin = (await authenticateSession(adminToken))!;
+    const replacement = await createSession(admin.actor.id);
+    const company = await createManagedOrganization(admin, {
+      name: '飞书表单会话隔离',
+    });
+    const context = await browser.newContext();
+    await context.addCookies([
+      { name: 'fixture_session', value: adminToken, url: origin },
+    ]);
+    const page = await context.newPage();
+    try {
+      await page.goto(origin);
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await page.getByRole('tab', { name: '应用与电脑' }).click();
+      const section = page.getByRole('region', { name: '企业飞书应用' });
+      await section.getByLabel('App ID').fill('cli_oldeditor');
+      await section
+        .getByLabel('App Secret')
+        .fill('stale-editor-fixture-secret');
+      await context.addCookies([
+        { name: 'fixture_session', value: replacement.token, url: origin },
+      ]);
+      const refused = page.waitForResponse(
+        (response) =>
+          response.url().endsWith('/feishu-app') &&
+          response.request().method() === 'PUT',
+      );
+      await section.getByRole('button', { name: '校验并保存' }).click();
+      expect((await refused).status()).toBe(401);
+      await section
+        .getByRole('alert')
+        .filter({ hasText: '登录已过期' })
+        .waitFor();
+      expect(await section.getByLabel('App Secret').count()).toBe(0);
+      const view = await context.request.get(
+        origin +
+          '/api/v1/admin/organizations/' +
+          company.organizationId +
+          '/feishu-app',
+      );
+      expect(await view.json()).toEqual({
+        appId: null,
+        enabled: false,
+        revision: 0,
+      });
+    } finally {
+      await context.close();
+    }
+  });
+
+  it('shows the committed Feishu receipt after the editor retires during PUT', async () => {
+    const admin = (await authenticateSession(adminToken))!;
+    const company = await createManagedOrganization(admin, {
+      name: '飞书写回执会话隔离',
+    });
+    const endpoint = `${origin}/api/v1/admin/organizations/${company.organizationId}/feishu-app`;
+    const context = await browser.newContext();
+    await context.addCookies([
+      { name: 'fixture_session', value: adminToken, url: origin },
+    ]);
+    const page = await context.newPage();
+    const staged = deferred(),
+      release = deferred();
+    try {
+      await page.goto(origin);
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await page.getByRole('tab', { name: '应用与电脑' }).click();
+      const section = page.getByRole('region', { name: '企业飞书应用' });
+      await section.getByText('未配置', { exact: true }).waitFor();
+      await page.route(endpoint, async (route) => {
+        if (route.request().method() !== 'PUT') return route.continue();
+        const saved = await route.fetch();
+        expect(saved.status()).toBe(200);
+        staged.resolve();
+        await release.promise;
+        await route.fulfill({
+          status: 503,
+          headers: { [withheldWriteReceiptHeader]: '1' },
+          json: { error: { code: 'DEPENDENCY_UNAVAILABLE' } },
+        });
+      });
+      await section.getByLabel('App ID').fill('cli_receiptfixture');
+      await section.getByLabel('App Secret').fill('synthetic-rotating-secret');
+      await section.getByRole('button', { name: '校验并保存' }).click();
+      await staged.promise;
+      const replacement = await createSession(admin.actor.id);
+      await context.addCookies([
+        { name: 'fixture_session', value: replacement.token, url: origin },
+        { name: 'allrice_login_receipt', value: replacement.id, url: origin },
+      ]);
+      await page.evaluate(() => window.dispatchEvent(new Event('focus')));
+      await section
+        .getByRole('alert')
+        .filter({ hasText: '管理员登录已变更' })
+        .waitFor();
+      expect(await section.getByLabel('App Secret').count()).toBe(0);
+      release.resolve();
+      await section
+        .getByRole('status')
+        .filter({ hasText: '飞书应用配置已提交' })
+        .waitFor();
+      const current = await context.request.get(endpoint);
+      expect(current.headers()[accountEntrySessionHeader]).toBe(replacement.id);
+      expect(await current.json()).toEqual({
+        appId: 'cli_receiptfixture',
+        enabled: false,
+        revision: 1,
+      });
+    } finally {
+      release.resolve();
+      await context.close();
+    }
+  }, 30_000);
+
+  it('keeps a committed reset and retires stale people responses', async () => {
+    const admin = (await authenticateSession(adminToken))!;
+    const company = await createManagedOrganization(admin, {
+      name: '员工回执会话隔离',
+    });
+    const username = `receipt-${randomUUID().slice(0, 8)}`;
+    await importOrganizationPeople(admin, company.organizationId, {
+      people: [{ username, displayName: '回执员工' }],
+    });
+    const employee = await login({ username, password: `${username}@123` });
+    const employeePath = `/api/v1/admin/organizations/${company.organizationId}`;
+    const context = await browser.newContext();
+    await context.addCookies([
+      { name: 'fixture_session', value: adminToken, url: origin },
+    ]);
+    const page = await context.newPage();
+    const readStaged = deferred();
+    const finishRead = deferred();
+    const readFinished = deferred();
+    const section = page.getByRole('region', { name: '公司员工' });
+    const row = section.getByRole('row').filter({ hasText: username });
+    const refresh = section.getByRole('button', { name: '刷新员工' });
+    let resets = 0;
+    try {
+      await page.goto(origin);
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await row.waitFor();
+      await page.route(
+        '**' + employeePath + '/departments',
+        async (route) => {
+          const response = await route.fetch();
+          readStaged.resolve();
+          await finishRead.promise;
+          try {
+            await route.fulfill({ response });
+          } catch {
+            // Retiring the page aborts this held request.
+          } finally {
+            readFinished.resolve();
+          }
+        },
+        { times: 1 },
+      );
+      await page.route(
+        '**' + employeePath + '/people/*/password',
+        async (route) => {
+          const written = await route.fetch();
+          expect(written.ok()).toBe(true);
+          resets++;
+          await route.fulfill({
+            status: 503,
+            headers: { [withheldWriteReceiptHeader]: '1' },
+            json: { error: { code: 'DEPENDENCY_UNAVAILABLE' } },
+          });
+        },
+      );
+      await refresh.click();
+      await readStaged.promise;
+      await row.locator('summary').click();
+      await row.getByRole('button', { name: '重置密码', exact: true }).click();
+      await section
+        .getByRole('status')
+        .filter({ hasText: '员工密码已重置，旧登录已退出。请刷新页面。' })
+        .waitFor();
+      expect(resets).toBe(1);
+      expect(await authenticateSession(employee.session.token)).toBeNull();
+      finishRead.resolve();
+      await readFinished.promise;
+      expect(await row.count()).toBe(0);
+      expect(await refresh.count()).toBe(0);
+
+      await page.reload();
+      await page.getByLabel('管理公司').selectOption(company.organizationId);
+      await row.waitFor();
+      const replacement = await createSession(admin.actor.id);
+      await context.addCookies([
+        { name: 'fixture_session', value: replacement.token, url: origin },
+      ]);
+      await refresh.click();
+      await section
+        .getByRole('alert')
+        .filter({ hasText: '登录已过期' })
+        .waitFor();
+      expect(await row.count()).toBe(0);
+      expect(await section.getByRole('checkbox').count()).toBe(0);
+    } finally {
+      finishRead.resolve();
+      await context.close();
+    }
+  });
+
+  it.each(['read-first', 'write-first'])(
+    'shows a redacted committed reset after concurrent authorization loss (%s)',
+    async (order) => {
+      const admin = (await authenticateSession(adminToken))!;
+      const company = await createManagedOrganization(admin, {
+        name: `改密回执顺序 ${order}`,
+      });
+      const username = `order-${randomUUID().slice(0, 8)}`;
+      await importOrganizationPeople(admin, company.organizationId, {
+        people: [{ username, displayName: '并发改密员工' }],
+      });
+      const employee = await login({ username, password: `${username}@123` });
+      const scope = `/api/v1/admin/organizations/${company.organizationId}`;
+      const peoplePath = `${scope}/people`;
+      const departmentPath = `${scope}/departments`;
+      const passwordPath = `${scope}/people/${employee.user.id}/password`;
+      const context = await browser.newContext();
+      await context.addCookies([
+        { name: 'fixture_session', value: adminToken, url: origin },
+      ]);
+      const page = await context.newPage();
+      const peopleRead = deferred();
+      const denyPeople = deferred();
+      const resetCommitted = deferred();
+      const deliverReceipt = deferred();
+      const panel = page.getByRole('region', { name: '公司员工' });
+      const row = panel.getByRole('row').filter({ hasText: username });
+      const appsTab = page.getByRole('tab', { name: '应用与电脑' });
+      const step = { timeout: 4_000 };
+      let writes = 0;
+      try {
+        await page.goto(origin);
+        await page.getByLabel('管理公司').selectOption(company.organizationId);
+        await row.waitFor(step);
+        fixtureReplies.set(peoplePath, async (response) => {
+          expect(response.ok).toBe(true);
+          peopleRead.resolve();
+          await denyPeople.promise;
+          return Response.json(
+            { error: { code: 'AUTHENTICATION_REQUIRED' } },
+            { status: 401 },
+          );
+        });
+        fixtureReplies.set(passwordPath, async (response) => {
+          expect(response.ok).toBe(true);
+          writes++;
+          resetCommitted.resolve();
+          if (order === 'write-first') return response;
+          await deliverReceipt.promise;
+          return Response.json(
+            { error: { code: 'AUTHENTICATION_REQUIRED' } },
+            {
+              status: 401,
+              headers: { [withheldWriteReceiptHeader]: '1' },
+            },
+          );
+        });
+        if (order === 'read-first') {
+          fixtureReplies.set(departmentPath, async () =>
+            Response.json({ code: 'DEPENDENCY_UNAVAILABLE' }, { status: 503 }),
+          );
+          await panel.getByRole('button', { name: '刷新员工' }).click(step);
+          await peopleRead.promise;
+          await panel
+            .getByRole('alert')
+            .filter({ hasText: '暂时无法读取员工列表' })
+            .waitFor(step);
+        }
+        await row.locator('summary').click(step);
+        await row
+          .getByRole('button', { name: '重置密码', exact: true })
+          .click(step);
+        await resetCommitted.promise;
+        expect(await authenticateSession(employee.session.token)).toBeNull();
+        if (order === 'write-first') {
+          await peopleRead.promise;
+          await panel
+            .getByRole('status')
+            .filter({ hasText: '并发改密员工 的密码已重置' })
+            .waitFor(step);
+        }
+        denyPeople.resolve();
+        await panel
+          .getByRole('alert')
+          .filter({ hasText: '登录已过期' })
+          .waitFor(step);
+        expect(await row.count()).toBe(0);
+        if (order === 'read-first') {
+          expect(await appsTab.isDisabled()).toBe(true);
+          await appsTab.evaluate((tab) => (tab as HTMLButtonElement).click());
+          await panel
+            .getByRole('status')
+            .filter({ hasText: '正在核对员工变更结果' })
+            .waitFor(step);
+        }
+        deliverReceipt.resolve();
+        await panel
+          .getByRole('status')
+          .filter({ hasText: '员工密码已重置，旧登录已退出。请刷新页面。' })
+          .waitFor(step);
+        expect(
+          await panel.getByText('并发改密员工', { exact: false }).count(),
+        ).toBe(0);
+        expect(writes).toBe(1);
+        await expect.poll(() => appsTab.isDisabled()).toBe(false);
+      } finally {
+        fixtureReplies.delete(peoplePath);
+        fixtureReplies.delete(departmentPath);
+        fixtureReplies.delete(passwordPath);
+        denyPeople.resolve();
+        deliverReceipt.resolve();
+        await context.close();
+      }
+    },
+    15_000,
+  );
 
   it.each([1440, 390])(
     'shows organization AI instances and exact shared detail/file boundaries (%i)',
@@ -1589,6 +2147,9 @@ integration('company administration UI -> HTTP -> isolated PostgreSQL', () => {
       await row.getByText('已停用', { exact: true }).waitFor();
       await expect(
         login({ username, password: `${username}@123` }),
+      ).rejects.toMatchObject({ code: 'account_disabled' });
+      await expect(
+        login({ username, password: 'incorrect-fixture-password' }),
       ).rejects.toMatchObject({ code: 'authentication_failed' });
       await row.locator('summary').click();
       await row.getByRole('button', { name: '启用账号', exact: true }).click();

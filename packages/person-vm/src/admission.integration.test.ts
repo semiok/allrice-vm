@@ -2984,6 +2984,10 @@ suite(
           },
         });
         const { rc, binding } = await running({ ...h, service });
+        // The service authority is synthetic, but the wake store checks the
+        // retained VM owner's account directly.
+        await db`insert into allrice_users(id,email,display_name,password_hash,status)
+          values (${binding.personId},${`${binding.personId}@example.test`},'Idle wake fixture','not-login','active')`;
         let attempt = { ...rc, requestId: randomUUID() };
         const scheduled = outcome.startsWith('system-');
         const scheduledRoster = {

@@ -13,9 +13,17 @@ import {
   type RequestContext,
 } from '@allrice/contracts';
 import { getDatabase } from './core/client.ts';
+import {
+  requireDEntryA2RevocationDrain,
+  withDEntryA2RevocationDrain,
+} from './d-entry-a2-write-revocation.ts';
+import { activeDEntryA2Write } from './d-entry-a2-write-activity.ts';
 import { DataAccessError } from './data.ts';
 import { hashOrganizationInitialPassword, hashPassword } from './identity.ts';
-import { isPlatformAdmin } from './platform-authority.ts';
+import {
+  isPlatformAdmin,
+  requireCurrentPlatformAdmin,
+} from './platform-authority.ts';
 import {
   listAdminTenants,
   requireTenantAdministrationAuthority,
@@ -301,6 +309,9 @@ async function lockPerson(
     throw new DataAccessError('authorization_denied');
   if (version && row.version !== version)
     throw new OrganizationAdministrationError('account_conflict');
+  // A platform admin cannot be this operation's target. Pin the issuer
+  // before A2 fences and target sessions, after any wait for the target.
+  await requireCurrentPlatformAdmin(context, tx);
   return row;
 }
 
@@ -316,6 +327,7 @@ export async function updateOrganizationPerson(
   checkUsername(value.username);
   return uniqueAccount(() =>
     getDatabase().begin(async (tx) => {
+      await tx`set local lock_timeout = '500ms'`;
       const previous = await lockPerson(
         tx,
         context,
@@ -356,31 +368,76 @@ export async function setOrganizationAccountStatus(
   const id = UuidSchema.parse(idInput),
     userId = UuidSchema.parse(userInput),
     value = OrganizationAccountStatusSchema.parse(input);
-  return getDatabase().begin(async (tx) => {
-    const previous = await lockPerson(
-      tx,
-      context,
-      id,
-      userId,
-      value.expectedVersion,
-    );
-    const checkRoster =
-      value.active && previous.status !== 'active'
-        ? await captureNativeWebRosterChange(
-            tx,
-            { personId: userId },
-            { enrolling: false },
-          )
-        : undefined;
-    await tx`update allrice_users set status=${value.active ? 'active' : 'disabled'},updated_at=now() where id=${userId}`;
-    if (!value.active)
-      await tx`update allrice_sessions set revoked_at=now() where user_id=${userId} and revoked_at is null`;
-    await checkRoster?.();
-    await audit(tx, context, id, 'organization.employee.status', userId, {
-      active: value.active,
-    });
-    return { person: person((await peopleRows(tx, id, { userId }))[0]!) };
-  });
+  const database = getDatabase();
+  return withDEntryA2RevocationDrain(
+    (run) => database.begin(run),
+    async (tx) => {
+      await tx`set local lock_timeout = '500ms'`;
+      const previous = await lockPerson(
+        tx,
+        context,
+        id,
+        userId,
+        value.expectedVersion,
+      );
+      const checkRoster =
+        value.active && previous.status !== 'active'
+          ? await captureNativeWebRosterChange(
+              tx,
+              { personId: userId },
+              { enrolling: false },
+            )
+          : undefined;
+      if (!value.active) {
+        // The account lock blocks fresh A2 registration across organizations.
+        // Cover active memberships and all unfinished writes, even when a
+        // previous workspace or Host is no longer an active membership.
+        const organizations = await tx<{ organization_id: string }[]>`
+        select organization_id from allrice_memberships where user_id=${userId} and active
+        union select organization_id from allrice_d_entry_a2_write_operations w
+          where w.person_id=${userId} and ${activeDEntryA2Write(tx, 'w')}
+        union select organization_id from allrice_d_entry_a2_revocation_freezes
+          where subject_id=${userId}
+            and scope_kind='member' and workspace_id is null
+        union select ${id}::uuid`;
+        await requireDEntryA2RevocationDrain(
+          tx,
+          organizations.map(({ organization_id }) => ({
+            kind: 'member',
+            organizationId: organization_id,
+            workspaceId: null,
+            personId: userId,
+          })),
+        );
+        await tx`with live as materialized (
+        select id from allrice_sessions where user_id=${userId} and revoked_at is null
+        order by id for no key update
+      ), revocation_time as materialized (select clock_timestamp() as at)
+      update allrice_sessions s set revoked_at=revocation_time.at,
+        revocation_reason=case when expires_at>revocation_time.at then 'account_disabled' end
+      from live, revocation_time where s.id=live.id`;
+        // Device revocation expires its connection and notifies every Web
+        // listener in this same commit, including devices in other tenants.
+        await tx`with devices as materialized (
+          select id from allrice_bridge_devices where owner_id=${userId} and revoked_at is null
+          order by id for no key update
+        ) update allrice_bridge_devices d set revoked_at=clock_timestamp()
+          from devices where d.id=devices.id`;
+        await tx`with jobs as materialized (
+          select id from allrice_jobs where owner_id=${userId} and cancel_requested_at is null
+            and status in ('queued','claimed','running','retry_wait','waiting_approval')
+          order by id for no key update nowait
+        ) update allrice_jobs j set cancel_requested_at=clock_timestamp(),cancel_reason='account_disabled',
+          updated_at=clock_timestamp() from jobs where j.id=jobs.id`;
+      }
+      await tx`update allrice_users set status=${value.active ? 'active' : 'disabled'},updated_at=now() where id=${userId}`;
+      await checkRoster?.();
+      await audit(tx, context, id, 'organization.employee.status', userId, {
+        active: value.active,
+      });
+      return { person: person((await peopleRows(tx, id, { userId }))[0]!) };
+    },
+  );
 }
 
 export async function resetOrganizationPassword(
@@ -392,16 +449,26 @@ export async function resetOrganizationPassword(
   const id = UuidSchema.parse(idInput),
     userId = UuidSchema.parse(userInput),
     value = OrganizationPasswordResetSchema.parse(input);
-  await requireTenantAdministrationAuthority(context, getDatabase());
-  await getDatabase().begin(async (tx) => {
+  const sql = getDatabase();
+  await requireTenantAdministrationAuthority(context, sql);
+  const [snapshot] = value.password
+    ? []
+    : await peopleRows(sql, id, { userId });
+  const hash = value.password
+    ? await hashPassword(value.password)
+    : snapshot?.username
+      ? await hashOrganizationInitialPassword(String(snapshot.username))
+      : undefined;
+  await sql.begin(async (tx) => {
+    await tx`set local lock_timeout = '500ms'`;
     const row = await lockPerson(tx, context, id, userId);
-    if (!value.password && !row.username)
+    if (!hash || (!value.password && row.username !== snapshot?.username))
       throw new OrganizationAdministrationError('account_conflict');
-    const hash = value.password
-      ? await hashPassword(value.password)
-      : await hashOrganizationInitialPassword(String(row.username));
     await tx`update allrice_users set password_hash=${hash},updated_at=now() where id=${userId}`;
-    await tx`update allrice_sessions set revoked_at=now() where user_id=${userId} and revoked_at is null`;
+    await tx`with live as materialized (
+      select id from allrice_sessions where user_id=${userId} and revoked_at is null
+      order by id for no key update
+    ) update allrice_sessions s set revoked_at=now() from live where s.id=live.id`;
     await audit(
       tx,
       context,

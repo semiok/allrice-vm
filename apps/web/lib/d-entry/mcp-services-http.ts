@@ -1,5 +1,6 @@
 import { randomBytes } from 'node:crypto';
 import { z } from 'zod';
+import { accountDisabledCode } from '@allrice/contracts';
 import {
   McpServiceAppKeySchema,
   McpServiceConnectRequestSchema,
@@ -10,7 +11,6 @@ import {
   McpServiceOAuthPopupMessageSchema,
   mcpServiceScopeHeaders,
   type McpServiceAppKey,
-  type McpServiceErrorCode,
 } from '@allrice/contracts/mcp-services';
 import { isPlatformAdmin, withQueuedDatabaseRead } from '@allrice/database';
 import {
@@ -35,6 +35,7 @@ import {
   type McpServiceReadTransaction,
 } from '@allrice/database/mcp-services';
 import { sameOriginBrowserWrite } from '../identity/request-origin';
+import { accountDisabledReply } from '../api-problem';
 import { bindRequestContext } from '../identity/session';
 import {
   isEmployeePortalHost,
@@ -93,14 +94,29 @@ async function bodyJson(request: Request, emptyAllowed = false) {
 }
 
 function problem(error: unknown) {
-  const { status, code } = mcpServiceProblem(error);
-  return Response.json({ code }, { status, headers: privateHeaders });
+  const { status, body, headers } = problemReply(error);
+  return Response.json(body, {
+    status,
+    headers: { ...privateHeaders, ...headers },
+  });
+}
+function problemReply(error: unknown): {
+  status: number;
+  body: unknown;
+  headers?: Record<string, string>;
+} {
+  const { status, code, loginSessionId } = mcpServiceProblem(error);
+  if (code === accountDisabledCode) {
+    const reply = accountDisabledReply(loginSessionId);
+    return { ...reply, headers: { ...privateHeaders, ...reply.headers } };
+  }
+  return { status, body: { code } };
 }
 async function authority(
   request: Request,
   target?: Parameters<ReturnType<typeof bindRequestContext>>[0],
 ) {
-  const authenticate = bindRequestContext(request);
+  const authenticate = bindRequestContext(request, true);
   const context = await withQueuedDatabaseRead(request.signal, () =>
     authenticate(target),
   );
@@ -208,8 +224,8 @@ function publishResource(
       );
     } catch (error) {
       if (sent) return;
-      const { status, code } = mcpServiceProblem(error);
-      send({ status, body: JSON.stringify({ code }) });
+      const { status, body, headers } = problemReply(error);
+      send({ status, body: JSON.stringify(body), ...(headers && { headers }) });
     }
   };
   return finalizeHttpReply(write);
@@ -345,8 +361,9 @@ const callbackReply = z.strictObject({
 function popup(
   result: PopupResult,
   origin: string | undefined,
-  failure?: { status: number; code: McpServiceErrorCode },
+  failure?: ReturnType<typeof mcpServiceProblem>,
 ) {
+  if (failure?.code === accountDisabledCode) result = 'failed';
   const message = McpServiceOAuthPopupMessageSchema.parse({
     type: 'allrice:mcp-services:oauth-completed',
     result,
@@ -369,6 +386,8 @@ function popup(
       status: failure?.status ?? 200,
       headers: {
         ...privateHeaders,
+        ...(failure?.code === accountDisabledCode &&
+          accountDisabledReply(failure.loginSessionId).headers),
         ...(failure && { 'X-AllRice-MCP-Error-Code': failure.code }),
         'Content-Type': 'text/html; charset=utf-8',
         'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${nonce}'; base-uri 'none'; frame-ancestors 'none'`,
@@ -541,7 +560,14 @@ export async function getMcpOAuthCallback(request: Request, route: OAuthRoute) {
         );
       } catch (error) {
         if (sent) return;
-        const issue = mcpServiceProblem(error);
+        const classified = mcpServiceProblem(error);
+        const issue =
+          classified.code === accountDisabledCode &&
+          classified.loginSessionId !== saved.login_session_id
+            ? mcpServiceProblem(
+                new McpServiceError('MCP_OAUTH_ATTEMPT_INVALID'),
+              )
+            : classified;
         const failed = popup(
           (completed || outcomeUnconfirmed) && issue.status === 503
             ? 'pending'

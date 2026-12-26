@@ -1,12 +1,22 @@
 import { once } from 'node:events';
 import { URL } from 'node:url';
 import { WebSocket } from 'ws';
+import {
+  accountDisabledSocketCode,
+  accountEntrySessionHeader,
+  nativeFollowPersonHeader,
+} from '@allrice/contracts';
+import { IdentityError } from '@allrice/database';
 import { afterEach, expect, it, vi } from 'vitest';
 import { AllRiceHttpServer } from '../server.mjs';
 import { createNativeSubagentFollowGateway } from './native-subagent-follow.mjs';
 import { createWebRuntimeClose } from './close-runtime.mjs';
 import { createProjectPreviewGateway } from './project-preview.mjs';
 const cleanups = [];
+const login = {
+  loginSessionId: '88888888-8888-4888-8888-888888888888',
+  personId: '99999999-9999-4999-8999-999999999999',
+};
 afterEach(async () => {
   for (const close of cleanups.splice(0).reverse()) await close();
 });
@@ -14,6 +24,7 @@ async function fixture({
   hold = false,
   status = 200,
   type = 'text/event-stream',
+  sendLoginFrame = async (_login, _signal, send) => send(),
 } = {}) {
   const server = new AllRiceHttpServer(),
     reads = [],
@@ -30,13 +41,18 @@ async function fixture({
     });
     if (!hold)
       res
-        .writeHead(status, { 'content-type': type })
+        .writeHead(status, {
+          'content-type': type,
+          [accountEntrySessionHeader]: login.loginSessionId,
+          [nativeFollowPersonHeader]: login.personId,
+        })
         .write('data: {"type":"clear","reason":"resync"}\n\n');
   });
   await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
   const origin = `http://127.0.0.1:${server.address().port}`;
   server.nativeFollowGateway = createNativeSubagentFollowGateway({
     port: server.address().port,
+    sendLoginFrame,
   });
   cleanups.push(async () => {
     for (const peer of clients) peer.terminate();
@@ -102,6 +118,36 @@ it('intercepts Next upgrade, forwards only the fixed authorized scope, and cance
   await once(peer, 'close');
   await vi.waitFor(() => expect(f.closed()).toBe(1));
 });
+it('drops a pending native follow frame and closes with its frozen login', async () => {
+  const waiting = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const f = await fixture({
+    sendLoginFrame: async (scope) => {
+      waiting.resolve(scope);
+      await release.promise;
+      throw new IdentityError('account_disabled', scope.loginSessionId);
+    },
+  });
+  const peer = f.connect();
+  const data = [];
+  peer.on('message', (frame) => data.push(frame));
+  const closed = once(peer, 'close');
+  try {
+    expect(await waiting.promise).toEqual({
+      ...login,
+      organizationId: 'org',
+      workspaceId: 'workspace',
+      sessionId: 'parent',
+    });
+  } finally {
+    release.resolve();
+  }
+  const [code, reason] = await closed;
+  expect(code).toBe(accountDisabledSocketCode);
+  expect(reason.toString()).toBe(login.loginSessionId);
+  expect(data).toEqual([]);
+});
+
 it('keeps the same path on a preview host owned by preview, and follows native on the ordinary host', async () => {
   const f = await fixture(),
     id = '11111111-1111-4111-8111-111111111111',

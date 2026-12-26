@@ -10,12 +10,15 @@ import {
   DataAccessError,
   IdentityError,
   browserControlEnabled,
+  bindDEntryResourceHttpPublication,
   readDEntrySidebarBrowserStatus,
   clearSidebarBrowserLogins,
   listSidebarBrowserLogins,
+  lockDEntrySidebarBrowserView,
   readDEntrySidebarBrowser,
   requireDEntryNativeIdentity,
 } from '@allrice/database';
+import { accountDisabledProblem } from '../../../../../lib/api-problem';
 import { bindRequestContext } from '../../../../../lib/identity/session';
 import { sameOriginBrowserWrite } from '../../../../../lib/identity/request-origin';
 import {
@@ -46,7 +49,10 @@ async function selected(
     employeeInstanceId: params.get('employeeInstanceId'),
     threadId: params.get('threadId'),
   });
-  const context = await bindRequestContext(request)({
+  const context = await bindRequestContext(
+    request,
+    true,
+  )({
     organizationId,
     workspaceId: selection.workspaceId,
   });
@@ -56,6 +62,8 @@ async function selected(
 }
 
 function problem(error: unknown) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledProblem(error.loginSessionId);
   const status =
     error instanceof DataAccessError || error instanceof IdentityError
       ? error.code === 'authentication_required'
@@ -110,6 +118,7 @@ export async function GET(request: Request) {
       throw new DataAccessError('not_found');
     const { context, identity, target } = await selected(request, params);
     if (readingLogins) {
+      bindDEntryResourceHttpPublication(context, sidebarPublication(identity));
       return Response.json(
         { logins: await listSidebarBrowserLogins(context) },
         { headers },
@@ -126,6 +135,19 @@ export async function GET(request: Request) {
           { error: 'BROWSER_UNAVAILABLE' },
           { status: 503, headers },
         );
+      bindDEntryResourceHttpPublication(context, {
+        ...sidebarPublication(identity),
+        ...(view && {
+          lockResource: (tx) =>
+            lockDEntrySidebarBrowserView(
+              identity,
+              context.sessionId,
+              view,
+              undefined,
+              tx,
+            ),
+        }),
+      });
       return Response.json({ view }, { headers });
     }
     const observed = await readDEntrySidebarBrowser(
@@ -134,10 +156,38 @@ export async function GET(request: Request) {
       target,
     );
     if (!observed) throw new DataAccessError('not_found');
+    bindDEntryResourceHttpPublication(context, {
+      ...sidebarPublication(identity),
+      lockResource: (tx) =>
+        lockDEntrySidebarBrowserView(
+          identity,
+          context.sessionId,
+          observed.view,
+          target,
+          tx,
+        ),
+    });
     return Response.json({ view: observed.view }, { headers });
   } catch (error) {
     return problem(error);
   }
+}
+
+function sidebarPublication(
+  identity: Awaited<ReturnType<typeof selected>>['identity'],
+) {
+  return {
+    workspaceId: identity.workspaceId,
+    requireExecution: true as const,
+    sources: [
+      {
+        employeeInstanceId: identity.employeeInstanceId,
+        employeeRevision: identity.employeeRevision,
+        employeeVersionId: identity.employeeVersionId,
+        ...(identity.threadId && { threadId: identity.threadId }),
+      },
+    ],
+  };
 }
 
 const loginBodyBytes = 1024;
@@ -188,12 +238,15 @@ export async function POST(request: Request) {
   try {
     if (!sameOriginBrowserWrite(request))
       throw new DataAccessError('authorization_denied');
-    const { context } = await selected(request);
+    const { context, identity } = await selected(request);
     const { origin } = await readLoginBody(request);
-    return Response.json(
-      { logins: await clearSidebarBrowserLogins(context, origin) },
-      { headers },
+    const logins = await clearSidebarBrowserLogins(context, origin);
+    bindDEntryResourceHttpPublication(
+      context,
+      sidebarPublication(identity),
+      true,
     );
+    return Response.json({ logins }, { headers });
   } catch (error) {
     return problem(error);
   }

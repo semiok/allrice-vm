@@ -1,6 +1,10 @@
 import type { IncomingMessage, ServerResponse } from 'node:http';
 import { z } from 'zod';
-import { UuidSchema } from '@allrice/contracts';
+import {
+  accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
+  UuidSchema,
+} from '@allrice/contracts';
 import {
   McpServiceAppKeySchema,
   McpServiceDisconnectRequestSchema,
@@ -94,6 +98,7 @@ export function createMcpServicesManagementHttp(
             workspaceId: input.workspaceId,
           },
           'employee',
+          { reportAccountDisabled: true },
         ),
       );
       if (
@@ -135,12 +140,20 @@ export function createMcpServicesManagementHttp(
       if (!response.destroyed)
         response.writeHead(200, headers).end(JSON.stringify(body));
     } catch (error) {
-      const { status, code } = mcpServiceProblem(error);
+      const { status, code, loginSessionId } = mcpServiceProblem(error);
       if (status >= 500 && !response.destroyed) {
         console.warn('[mcp-services] management request failed', { code });
       }
       if (!response.destroyed)
-        response.writeHead(status, headers).end(JSON.stringify({ code }));
+        response
+          .writeHead(status, {
+            ...headers,
+            ...(loginSessionId && {
+              [accountEntrySessionHeader]: loginSessionId,
+              [sessionRevocationReasonHeader]: code,
+            }),
+          })
+          .end(JSON.stringify({ code }));
     } finally {
       response.off('close', onClose);
     }

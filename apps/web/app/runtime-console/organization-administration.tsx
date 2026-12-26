@@ -21,7 +21,9 @@ import {
 } from '@allrice/contracts';
 import {
   organizationApi,
+  OrganizationApiError,
   organizationErrorMessage as errorMessage,
+  watchOrganizationAdminLogin,
 } from './organization-api';
 export { organizationApi } from './organization-api';
 import {
@@ -29,6 +31,7 @@ import {
   loadOrganizationDepartmentOptions,
 } from './organization-departments';
 import { OrganizationAiAssignments } from './organization-ai-assignments';
+import { OrganizationFeishuAppSettings } from './organization-feishu-app';
 import { OrganizationAiDirectory } from './organization-ai-directory';
 import { TenantIndustryPacks } from './tenant-industry-packs';
 import { TenantResourceEditor } from './tenant-resource-editor';
@@ -61,10 +64,12 @@ const companyTabs: { id: OrganizationView; label: string }[] = [
 
 export function OrganizationAdministration({
   employeeHost,
+  feishuAppEnabled = false,
   materialsScienceEnabled = true,
   onNavigationStateChange,
 }: {
   employeeHost?: string;
+  feishuAppEnabled?: boolean;
   materialsScienceEnabled?: boolean;
   onNavigationStateChange?: (state: { busy: boolean; dirty: boolean }) => void;
 } = {}) {
@@ -425,6 +430,7 @@ export function OrganizationAdministration({
                     key={`config-${selected.id}-${tab.id}`}
                     organization={selected}
                     view={tab.id}
+                    feishuAppEnabled={feishuAppEnabled}
                     onBusy={setConfigurationBusy}
                     onDirty={setConfigurationDirty}
                   />
@@ -462,8 +468,9 @@ export function OrganizationPeople({
   const [query, setQuery] = useState('');
   const [loading, setLoading] = useState(false),
     [busy, setBusy] = useState(false);
-  const [error, setError] = useState(''),
-    [notice, setNotice] = useState('');
+  const [retired, setRetired] = useState(false);
+  const [error, setError] = useState('');
+  const [notice, setNotice] = useState<{ text: string; retiredText: string }>();
   const [editor, setEditor] = useState<
     'new' | 'bulk' | OrganizationPerson | null
   >(null);
@@ -481,10 +488,47 @@ export function OrganizationPeople({
     title: string;
   } | null>(null);
   const editing = !!editor || !!aiTarget || managingDepartments;
+  const lifetime = useRef<AbortController | null>(null);
   const controller = useRef<AbortController | null>(null);
+  const adminLogin = useRef<string | undefined>(undefined);
+  const checkLogin = useRef<(() => boolean) | null>(null);
+  const retire = useCallback((message: string) => {
+    lifetime.current?.abort();
+    controller.current?.abort();
+    setRetired(true);
+    setLoading(false);
+    setPeople([]);
+    setDepartments([]);
+    setNext(null);
+    setSelectedPeople([]);
+    setEditor(null);
+    setAiTarget(null);
+    setManagingDepartments(false);
+    setInitialUsername('');
+    setCustomPassword(null);
+    setNotice(
+      (current) =>
+        current && {
+          text: current.retiredText,
+          retiredText: current.retiredText,
+        },
+    );
+    setError(message);
+  }, []);
+  useEffect(() => {
+    const owner = new AbortController();
+    lifetime.current = owner;
+    checkLogin.current = watchOrganizationAdminLogin(
+      owner.signal,
+      () => adminLogin.current,
+      () => retire('管理员登录已变更，请刷新页面。'),
+    );
+    return () => owner.abort();
+  }, [retire]);
   const base = `/api/v1/admin/organizations/${organization.id}/people`;
   const load = useCallback(
     async (after?: string) => {
+      if (!checkLogin.current?.()) return;
       controller.current?.abort();
       const request = new AbortController();
       controller.current = request;
@@ -492,15 +536,32 @@ export function OrganizationPeople({
       setError('');
       const params = new URLSearchParams({ search: query });
       if (after) params.set('after', after);
+      const readFailed = (cause: unknown) => {
+        if (
+          !request.signal.aborted &&
+          cause instanceof OrganizationApiError &&
+          cause.authorityLost
+        )
+          retire(cause.message);
+        throw cause;
+      };
       try {
         const [result, departmentOptions] = await Promise.all([
           organizationApi<{
             people: OrganizationPerson[];
             nextCursor: string | null;
-          }>(`${base}?${params}`, 'GET', undefined, request.signal),
-          loadOrganizationDepartmentOptions(organization.id, request.signal),
+          }>(`${base}?${params}`, 'GET', undefined, request.signal, {
+            ...(adminLogin.current && { expected: adminLogin.current }),
+            received: (id) => {
+              if (!request.signal.aborted) adminLogin.current = id;
+            },
+          }).catch(readFailed),
+          loadOrganizationDepartmentOptions(
+            organization.id,
+            request.signal,
+          ).catch(readFailed),
         ]);
-        if (request.signal.aborted) return;
+        if (request.signal.aborted || !checkLogin.current?.()) return;
         setDepartments(departmentOptions);
         setPeople((old) =>
           after
@@ -514,12 +575,17 @@ export function OrganizationPeople({
         );
         setNext(result.nextCursor);
       } catch (e) {
-        if (!request.signal.aborted) setError(errorMessage(e));
+        if (!request.signal.aborted)
+          setError(
+            e instanceof OrganizationApiError && e.status < 500
+              ? e.message
+              : '暂时无法读取员工列表，请刷新查看。',
+          );
       } finally {
         if (!request.signal.aborted) setLoading(false);
       }
     },
-    [base, query, organization.id],
+    [base, query, organization.id, retire],
   );
   useEffect(() => {
     void load();
@@ -531,17 +597,55 @@ export function OrganizationPeople({
     input: unknown,
     message: string,
   ) {
+    if (!checkLogin.current?.()) return;
+    const bound = url.startsWith(base + '/');
+    const committed = url.endsWith('/password')
+      ? '员工密码已重置，旧登录已退出。请刷新页面。'
+      : '员工变更已提交，请刷新页面查看当前状态。';
     setBusy(true);
     setError('');
-    setNotice('');
+    setNotice(undefined);
     try {
-      await organizationApi(url, method, input);
+      const expected = bound ? adminLogin.current : undefined;
+      if (bound && !expected)
+        throw new OrganizationApiError(401, 'AUTHENTICATION_REQUIRED');
+      // Once sent, collect the write outcome even if a concurrent read retires
+      // this panel. The server still checks the original administrator login.
+      await organizationApi(
+        url,
+        method,
+        input,
+        undefined,
+        expected ? { expected, received: () => {} } : undefined,
+      );
+      const current = checkLogin.current?.();
+      setNotice({
+        text: current ? message : committed,
+        retiredText: committed,
+      });
+      if (!current) return;
       setEditor(null);
-      setNotice(message);
       await load();
-      onChanged();
+      if (checkLogin.current?.()) onChanged();
     } catch (e) {
-      setError(errorMessage(e));
+      const current = checkLogin.current?.();
+      if (e instanceof OrganizationApiError && e.receiptWithheld) {
+        if (current) retire('');
+        setNotice({ text: committed, retiredText: committed });
+      } else if (
+        current &&
+        e instanceof OrganizationApiError &&
+        e.authorityLost
+      )
+        retire(e.message);
+      else if (
+        bound &&
+        (!(e instanceof OrganizationApiError) || e.status >= 500)
+      ) {
+        if (current) retire('');
+        const uncertain = '员工变更结果待核对，请暂缓重复提交。';
+        setNotice({ text: uncertain, retiredText: uncertain });
+      } else if (current) setError(errorMessage(e));
     } finally {
       setBusy(false);
     }
@@ -582,6 +686,24 @@ export function OrganizationPeople({
     );
   }
   const edited = typeof editor === 'object' ? editor : null;
+  if (retired)
+    return (
+      <section aria-label="公司员工">
+        <div className={styles.sectionHeader}>
+          <h3>员工列表</h3>
+        </div>
+        {error && (
+          <p className={styles.error} role="alert">
+            {error}
+          </p>
+        )}
+        {(notice || busy) && (
+          <p className={styles.notice} role="status">
+            {notice?.retiredText ?? '正在核对员工变更结果…'}
+          </p>
+        )}
+      </section>
+    );
   return (
     <section aria-label="公司员工">
       <div className={styles.sectionHeader}>
@@ -713,7 +835,7 @@ export function OrganizationPeople({
       )}
       {notice && (
         <p className={styles.notice} role="status">
-          {notice}
+          {notice.text}
         </p>
       )}
       {!!selectedPeople.length && (
@@ -1255,11 +1377,13 @@ function BulkPeopleImport({
 function CompanyConfiguration({
   organization,
   view,
+  feishuAppEnabled,
   onBusy,
   onDirty,
 }: {
   organization: ManagedOrganization;
   view: Exclude<OrganizationView, 'people' | 'directory'>;
+  feishuAppEnabled: boolean;
   onBusy: (busy: boolean) => void;
   onDirty: (dirty: boolean) => void;
 }) {
@@ -1270,25 +1394,34 @@ function CompanyConfiguration({
       organization.workspaces[0]?.id ??
       '',
   );
-  const [dirty, setDirty] = useState(false),
-    [busy, setBusy] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [feishuDirty, setFeishuDirty] = useState(false);
+  const [feishuBusy, setFeishuBusy] = useState(false);
   useEffect(() => {
-    onBusy(busy);
+    onBusy(busy || feishuBusy);
     return () => onBusy(false);
-  }, [busy, onBusy]);
+  }, [busy, feishuBusy, onBusy]);
   useEffect(() => {
-    onDirty(dirty);
+    onDirty(dirty || feishuDirty);
     return () => onDirty(false);
-  }, [dirty, onDirty]);
+  }, [dirty, feishuDirty, onDirty]);
   return (
     <div className={styles.configuration}>
+      {view === 'environments' && feishuAppEnabled && (
+        <OrganizationFeishuAppSettings
+          organizationId={organization.id}
+          onBusy={setFeishuBusy}
+          onDirty={setFeishuDirty}
+        />
+      )}
       {organization.workspaces.length > 1 && view !== 'industry-packs' && (
         <label className={styles.workspaceSelector}>
           历史工作区
           <SelectField
             aria-label="历史工作区"
             value={workspaceId}
-            disabled={busy}
+            disabled={busy || feishuBusy}
             onChange={(event) => {
               if (!dirty || window.confirm('放弃尚未保存的修改？')) {
                 setWorkspaceId(event.target.value);

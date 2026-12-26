@@ -1,4 +1,12 @@
-import type { ChatFlowEventEnvelope } from '@allrice/contracts';
+import {
+  accountDisabledCode,
+  UuidSchema,
+  type ChatFlowEventEnvelope,
+} from '@allrice/contracts';
+import {
+  accountDisabledLoginId,
+  retireAccountDisabledLogin,
+} from '../../lib/d-entry/auth-revocation-boundary';
 
 import { mergeChatFlowEvents } from '../../lib/chatflow/run-event-buffer';
 
@@ -75,6 +83,11 @@ export function createSessionRunStream({
     loadedTraceIds.clear();
     publish({ runViews: {}, runTraces: {} });
   };
+  function frozen(loginSessionId: string) {
+    void retireAccountDisabledLogin(loginSessionId, {
+      onRetire: resetRunState,
+    });
+  }
   const streamRun = async (runId: string, sourceSessionId = sessionId) => {
     if (
       !active ||
@@ -114,6 +127,8 @@ export function createSessionRunStream({
             { cache: 'no-store', headers, signal: controller.signal },
           );
           if (!current()) return;
+          const disabled = accountDisabledLoginId(response);
+          if (disabled) return frozen(disabled);
           if (!response.ok || !response.body) await readJson(response);
           if (!current()) return;
           const reader = response.body!.getReader();
@@ -134,7 +149,15 @@ export function createSessionRunStream({
               if (chunk.done) break;
               for (const data of consumeData(chunk.value)) {
                 if (!current()) return;
-                const event = JSON.parse(data) as ChatFlowEventEnvelope;
+                const decoded = JSON.parse(data);
+                if (decoded?.code === accountDisabledCode) {
+                  const login = UuidSchema.safeParse(
+                    decoded.loginSessionId,
+                  ).data;
+                  if (login) return frozen(login);
+                  throw Error('Invalid login authority event');
+                }
+                const event = decoded as ChatFlowEventEnvelope;
                 cursor = event.cursor;
                 accumulated = mergeChatFlowEvents(accumulated, [event]);
                 runEventBuffers.set(runId, accumulated);
@@ -261,6 +284,8 @@ export function createSessionRunStream({
         },
       );
       if (!current()) return;
+      const disabled = accountDisabledLoginId(response);
+      if (disabled) return frozen(disabled);
       const result = await readJson<{ events: ChatFlowEventEnvelope[] }>(
         response,
       );

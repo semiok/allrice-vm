@@ -6,8 +6,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { renderToString } from 'react-dom/server';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
+  accountDisabledCode,
   accountEntrySessionHeader,
+  sessionRevocationReasonHeader,
   loginLandingSessionParam,
+  withheldWriteReceiptHeader,
 } from '@allrice/contracts';
 import type * as Database from '@allrice/database';
 import type {
@@ -1297,6 +1300,110 @@ suite('4.1 single-document workbench entry', () => {
     15_000,
   );
 
+  it.each(['entry', 'prepare', 'first-prepare', 'first-create'] as const)(
+    'hands one frozen login intent through %s to the login document',
+    async (phase) => {
+      const page = await browser.newPage();
+      const origin = 'http://entry.test';
+      const login = coldContext.sessionId;
+      const disabled = {
+        status: 403,
+        headers: {
+          [accountEntrySessionHeader]: login,
+          [sessionRevocationReasonHeader]: accountDisabledCode,
+        },
+        json: { error: { code: accountDisabledCode } },
+      };
+      const navigations: string[] = [];
+      let confirmations = 0;
+      const requests: string[] = [];
+      page.on('framenavigated', (frame) => {
+        if (frame === page.mainFrame())
+          navigations.push(new URL(frame.url()).pathname);
+      });
+      try {
+        await page.route(origin + '/**', (route) => {
+          const request = route.request();
+          const path = new URL(request.url()).pathname;
+          if (path === '/entry.js')
+            return route.fulfill({
+              body: entryScript,
+              contentType: 'text/javascript',
+            });
+          if (path.endsWith('/account/entry'))
+            return route.fulfill(
+              phase === 'entry'
+                ? disabled
+                : {
+                    json:
+                      phase === 'prepare'
+                        ? {
+                            kind: 'opening',
+                            ...coldContext,
+                            selection: coldSelection,
+                            href: '/workbench',
+                          }
+                        : {
+                            kind: 'initial-setup',
+                            ...coldContext,
+                            startupAssets: [],
+                          },
+                  },
+            );
+          if (path.endsWith('/account/prepare')) {
+            requests.push('prepare');
+            return route.fulfill(disabled);
+          }
+          if (path.endsWith('/account/first-entry')) {
+            const operation = request.postDataJSON().phase;
+            requests.push(operation);
+            if (operation === 'prepare' && phase === 'first-create')
+              return route.fulfill({
+                json: { state: 'ready', proofId: crypto.randomUUID() },
+              });
+            return route.fulfill(disabled);
+          }
+          if (path === '/api/v1/auth/session') {
+            expect(request.headers()['x-allrice-expected-session-id']).toBe(
+              login,
+            );
+            confirmations++;
+            return route.fulfill(disabled);
+          }
+          if (path === '/api/v1/auth/logout')
+            throw Error('Frozen sessions are already revoked');
+          if (path === '/login')
+            return route.fulfill({
+              body: '<h1>登录</h1>',
+              contentType: 'text/html',
+            });
+          return route.fulfill({
+            body: '<div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
+            contentType: 'text/html',
+          });
+        });
+        await page.goto(origin);
+        await page.waitForURL(origin + '/login');
+        expect(navigations).toEqual(['/', '/login']);
+        expect(confirmations).toBe(1);
+        expect(requests).toEqual(
+          phase === 'entry'
+            ? []
+            : phase === 'first-create'
+              ? ['prepare', 'create']
+              : ['prepare'],
+        );
+        expect(
+          await page.evaluate(() =>
+            sessionStorage.getItem('allrice:account-disabled-login'),
+          ),
+        ).toBe(login);
+      } finally {
+        await page.close();
+      }
+    },
+  );
+
   it('consumes the login landing marker and binds denied logout despite a sibling login', async () => {
     const page = await browser.newPage();
     page.setDefaultTimeout(5_000);
@@ -1323,12 +1430,12 @@ suite('4.1 single-document workbench entry', () => {
             });
           case '/api/v1/d-entry/account/entry':
             sent.push(request.headers()['x-allrice-expected-session-id']);
-            return route.fulfill({ status: 403 });
-          case '/api/v1/auth/session':
             return route.fulfill({
               status: 403,
               headers: { [accountEntrySessionHeader]: old },
             });
+          case '/api/v1/auth/session':
+            throw Error('A denied entry must use its own login proof');
           case '/api/v1/auth/logout': {
             expect(request.method()).toBe('POST');
             const bound = request.headers()['x-allrice-expected-session-id'];
@@ -1404,6 +1511,115 @@ suite('4.1 single-document workbench entry', () => {
           [oldDraft, currentDraft] as const,
         ),
       ).toEqual([null, 'new draft']);
+    } finally {
+      await page.close();
+    }
+  }, 15_000);
+
+  it('does not acquire a replacement login on behalf of an unbound denied page', async () => {
+    const page = await browser.newPage();
+    const origin = 'http://entry.test';
+    const logoutCalls: string[] = [];
+    let visited = 0;
+    try {
+      await page.route(origin + '/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (path === '/api/v1/auth/logout' || path === '/api/v1/auth/session')
+          logoutCalls.push(path);
+        if (path.startsWith('/api/')) return route.fulfill({ status: 403 });
+        visited++;
+        return route.fulfill({
+          contentType: 'text/html',
+          body: '<div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
+        });
+      });
+      await page.goto(origin);
+      const replacement = crypto.randomUUID();
+      await page.context().addCookies([
+        {
+          name: 'allrice_session',
+          value: replacement,
+          url: origin,
+          httpOnly: true,
+        },
+      ]);
+      await page.getByRole('button', { name: '退出登录' }).click();
+      await expect.poll(() => visited).toBe(2);
+      expect(logoutCalls).toEqual([]);
+      expect(await page.context().cookies(origin)).toContainEqual(
+        expect.objectContaining({
+          name: 'allrice_session',
+          value: replacement,
+        }),
+      );
+    } finally {
+      await page.close();
+    }
+  });
+
+  it('rediscovers the employee after an authoritative withheld create reply', async () => {
+    const page = await browser.newPage();
+    const origin = 'http://127.0.0.1';
+    page.setDefaultTimeout(5_000);
+    const posted: string[] = [];
+    try {
+      await page.route(origin + '/**', (route) => {
+        const path = new URL(route.request().url()).pathname;
+        if (path === '/entry.js')
+          return route.fulfill({
+            contentType: 'text/javascript',
+            body: entryScript,
+          });
+        if (path === '/api/v1/d-entry/account/entry') {
+          return route.fulfill({
+            json: {
+              kind: 'first-employee',
+              ...coldContext,
+              viewerId: coldContext.actor.id,
+            },
+          });
+        }
+        if (path === '/api/v1/employee-instances') {
+          posted.push(route.request().postDataJSON().requestId);
+          return route.fulfill({
+            status: 503,
+            headers: { [withheldWriteReceiptHeader]: '1' },
+            json: { error: { code: 'DEPENDENCY_UNAVAILABLE' } },
+          });
+        }
+        return route.fulfill({
+          contentType: 'text/html; charset=utf-8',
+          body: posted.length
+            ? '<h1>已创建员工</h1>'
+            : '<!doctype html><div id="root"></div><script>window.resolveEntry=true</script><script type="module" src="/entry.js"></script>',
+        });
+      });
+      await page.goto(origin + '/');
+      await page
+        .getByRole('button', { name: '创建 AI 员工', exact: true })
+        .click();
+      const dialog = page.getByRole('dialog');
+      await dialog
+        .getByPlaceholder('例如：文案专家、财务专员')
+        .fill('验收员工');
+      await dialog
+        .getByLabel('使命')
+        .fill('验证账号撤权时核对已提交的员工创建回执');
+      const receipt = page.waitForResponse(
+        (reply) =>
+          new URL(reply.url()).pathname === '/api/v1/employee-instances',
+      );
+      await dialog.getByRole('button', { name: '确认创建' }).press('Enter');
+      expect((await receipt).headers()[withheldWriteReceiptHeader]).toBe('1');
+      expect(posted).toHaveLength(1);
+      await page.getByRole('heading', { name: '已创建员工' }).waitFor();
+      expect(posted).toHaveLength(1);
+      expect(await dialog.count()).toBe(0);
     } finally {
       await page.close();
     }

@@ -1,4 +1,5 @@
 import {
+  accountDisabledCode,
   formatSseCursor,
   ChatFlowEventEnvelopeSchema,
   isTerminalRunStatus,
@@ -7,12 +8,18 @@ import {
   type RunEvent,
 } from '@allrice/contracts';
 import {
+  bindDEntryResourceHttpPublication,
   DataAccessError,
+  type DEntryAccountPublicationSource,
+  IdentityError,
+  publishCurrentDEntryLogins,
+  readAccountDisabledLogin,
   QueueError,
   getRunForRead,
   getDatabase,
   listRunEvents,
   subscribeChatFlowWakeups,
+  subscribeDEntryAccountRouteChanges,
 } from '@allrice/database';
 
 import { executionErrorResponse } from '../../../../../../lib/execution/responses';
@@ -105,6 +112,7 @@ async function streamEvents(input: {
   workspaceId: string;
   runId: string;
   initialEvents: RunEvent[];
+  publishAtHttpSink: boolean;
   afterSequence: number;
   preferNotify: boolean;
   reauthorize: () => Promise<RequestContext | null>;
@@ -113,10 +121,32 @@ async function streamEvents(input: {
   let sequence = input.afterSequence;
   let pending = input.initialEvents;
   let lastHeartbeat = Date.now();
+  const loginSessionId = input.context.sessionId!;
+  const login = { loginSessionId, personId: input.context.actor.id };
   const waiter = createChatFlowWaiter();
   let unsubscribe: (() => void) | null = null;
+  let unsubscribeAuthority: (() => void) | undefined;
+  let checkAuthority = false;
   let notifyActive = false;
   try {
+    const recheck = () => {
+      checkAuthority = true;
+      waiter.signal();
+    };
+    const authority = await subscribeDEntryAccountRouteChanges(
+      input.request.signal,
+      (change) => {
+        if (
+          (change.table === 'allrice_users' && change.id === login.personId) ||
+          (change.table === 'allrice_sessions' && change.id === loginSessionId)
+        )
+          recheck();
+      },
+      recheck,
+    ).catch(() => undefined);
+    unsubscribeAuthority = authority?.close;
+    // Cover a commit after GET authenticated and before the listener attached.
+    checkAuthority = true;
     if (input.preferNotify) {
       try {
         unsubscribe = await subscribeChatFlowWakeups(
@@ -142,18 +172,38 @@ async function streamEvents(input: {
     }
     if (!notifyActive) incrementChatFlowMetric('pollingConnections');
     while (!input.request.signal.aborted) {
-      const context = pending.length
-        ? await input.reauthorize()
-        : input.context;
+      const reauthorize = checkAuthority || pending.length > 0;
+      checkAuthority = false;
+      const context = reauthorize ? await input.reauthorize() : input.context;
       if (!context) break;
       const run = await getRunForRead(context, input.workspaceId, input.runId);
       if (input.request.signal.aborted) break;
-      for (const event of pending) {
-        input.controller.enqueue(
-          encoder.encode(encodedEvent(event, context, input.workspaceId)),
+      if (pending.length) {
+        const batch = encoder.encode(
+          pending
+            .map((event) => encodedEvent(event, context, input.workspaceId))
+            .join(''),
         );
-        sequence = event.sequence;
-        incrementChatFlowMetric('eventsDelivered');
+        if (input.publishAtHttpSink) input.controller.enqueue(batch);
+        else {
+          let delivered = false;
+          await publishCurrentDEntryLogins(
+            [login],
+            input.request.signal,
+            (current) => {
+              if (!current.has(loginSessionId)) return;
+              input.controller.enqueue(batch);
+              delivered = true;
+            },
+          );
+          if (!delivered) {
+            if (await readAccountDisabledLogin(login))
+              throw new IdentityError('account_disabled', loginSessionId);
+            break;
+          }
+        }
+        sequence = pending.at(-1)!.sequence;
+        incrementChatFlowMetric('eventsDelivered', pending.length);
       }
       const nextEvents = await listRunEvents(
         context,
@@ -188,10 +238,27 @@ async function streamEvents(input: {
     input.controller.close();
   } catch (error) {
     if (!input.request.signal.aborted) {
-      input.controller.error(error);
+      const disabled =
+        error instanceof IdentityError && error.code === 'account_disabled'
+          ? error.loginSessionId
+          : error instanceof DataAccessError
+            ? await readAccountDisabledLogin(login).catch(() => undefined)
+            : undefined;
+      if (input.request.signal.aborted) return;
+      if (disabled === loginSessionId) {
+        input.controller.enqueue(
+          encoder.encode(
+            'event: account-disabled\ndata: ' +
+              JSON.stringify({ code: accountDisabledCode, loginSessionId }) +
+              '\n\n',
+          ),
+        );
+        input.controller.close();
+      } else input.controller.error(error);
     }
   } finally {
     unsubscribe?.();
+    unsubscribeAuthority?.();
   }
 }
 
@@ -200,13 +267,29 @@ export async function GET(
   route: { params: Promise<{ id: string }> },
 ) {
   try {
-    const authenticate = bindRequestContext(request);
+    const authenticate = bindRequestContext(request, true);
     const context = await authenticate();
-    if (!context) throw new DataAccessError('authentication_required');
+    if (!context?.sessionId || context.actor.type !== 'user')
+      throw new DataAccessError('authentication_required');
     const workspaceId = new URL(request.url).searchParams.get('workspaceId');
     if (!workspaceId) throw new DataAccessError('not_found');
     const { id } = await route.params;
-    await getRunForRead(context, workspaceId, id);
+    const sources: DEntryAccountPublicationSource[] = [];
+    const run = await getRunForRead(context, workspaceId, id, (source) =>
+      sources.push(source),
+    );
+    const login = {
+      loginSessionId: context.sessionId,
+      personId: context.actor.id,
+    };
+    const publishAtHttpSink = bindDEntryResourceHttpPublication(context, {
+      workspaceId,
+      runId: id,
+      ...('generation' in run && {
+        requireExecution: true as const,
+        sources,
+      }),
+    });
     const lastEventId = request.headers.get('last-event-id');
     let afterSequence = -1;
     if (lastEventId) {
@@ -241,11 +324,26 @@ export async function GET(
       new URL(request.url).searchParams.get('format') === 'json' ||
       request.headers.get('accept')?.includes('application/json')
     ) {
-      return Response.json({
-        events: initialEvents.map((event) =>
-          chatFlowEnvelope({ event, context, workspaceId }),
-        ),
-      });
+      const events = initialEvents.map((event) =>
+        chatFlowEnvelope({ event, context, workspaceId }),
+      );
+      if (!publishAtHttpSink) {
+        let live = false;
+        await publishCurrentDEntryLogins([login], request.signal, (current) => {
+          live = current.has(login.loginSessionId);
+        });
+        if (!live) {
+          if (await readAccountDisabledLogin(login))
+            throw new IdentityError('account_disabled', login.loginSessionId);
+          throw new DataAccessError('authentication_required');
+        }
+      }
+      return Response.json(
+        { events },
+        {
+          headers: { 'cache-control': 'private, no-store, no-transform' },
+        },
+      );
     }
     const stream = new ReadableStream<Uint8Array>({
       start(controller) {
@@ -256,6 +354,7 @@ export async function GET(
           workspaceId,
           runId: id,
           initialEvents,
+          publishAtHttpSink,
           afterSequence,
           preferNotify,
           async reauthorize() {

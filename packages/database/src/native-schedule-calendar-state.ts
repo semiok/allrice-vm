@@ -164,6 +164,7 @@ type CalendarAdmissionBase = {
 export type NativeCalendarAdmission = CalendarAdmissionBase & {
   consumer: 'ordinary-monthly-v1';
   revisionDigest: string;
+  frozen?: boolean;
 };
 const SessionMutation = z
   .object({
@@ -413,6 +414,7 @@ export function calendarAdmissionReason(
   v: NativeCalendarRevision,
   admission: NativeCalendarAdmission | undefined,
 ) {
+  if (admission?.frozen) return 'account_disabled';
   return !admission?.allowed
     ? 'current_authority_changed'
     : admission.status !== 'enabled'
@@ -551,13 +553,16 @@ export function prepareNativeCalendarTaskPut(input: {
             receipt: structuredClone(receipt),
           };
           const reason = calendarAdmissionReason(p, v, input.admission);
+          // The native delivery can still be recorded during a freeze. Only
+          // a new, authorized outbox dispatch may turn it into business work.
+          const blocked = reason === 'account_disabled' ? null : reason;
           return [
             {
               ...identity,
               payload,
               payloadDigest: nativeOnceDigest(payload),
-              state: reason ? ('blocked' as const) : ('pending' as const),
-              reason,
+              state: blocked ? ('blocked' as const) : ('pending' as const),
+              reason: blocked,
             },
           ];
         })()

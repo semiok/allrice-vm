@@ -2,6 +2,10 @@ import { employeeChoice, sessionEmployeeKey } from './employee-instances';
 import { assistantStreamText } from '../../lib/execution/assistant-stream';
 import type { ChatFlowEventEnvelope } from '@allrice/contracts';
 
+import {
+  accountDisabledLoginId,
+  retireAccountDisabledLogin,
+} from '../../lib/d-entry/auth-revocation-boundary';
 import { requestFailureMessage } from '../../lib/chatflow/request-failure';
 import type { Session, Workspace } from './chatflow-types';
 
@@ -24,6 +28,11 @@ export async function readJson<T>(
   response: Response,
   options: { read?: boolean; onAuthenticationRequired?: () => void } = {},
 ): Promise<T> {
+  const frozen = accountDisabledLoginId(response);
+  if (frozen && typeof window !== 'undefined' && window === window.parent) {
+    await retireAccountDisabledLogin(frozen);
+    throw new Error(requestFailureMessage({ status: 403 }));
+  }
   if (response.status === 401) {
     (options.onAuthenticationRequired ?? requireChatflowSignIn)();
     throw new Error(requestFailureMessage({ status: 401 }));

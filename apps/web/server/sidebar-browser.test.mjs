@@ -6,7 +6,10 @@ import { createServer } from 'node:http';
 import { URL, URLSearchParams } from 'node:url';
 import { WebSocket, WebSocketServer } from 'ws';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { sidebarBrowserViewerReplaced } from '@allrice/contracts';
+import {
+  accountDisabledSocketCode,
+  sidebarBrowserViewerReplaced,
+} from '@allrice/contracts';
 import { createSidebarBrowserGateway } from './sidebar-browser.mjs';
 import { HEAD } from '../app/api/v1/d-entry/sidebar-browser/route.ts';
 import { resolvePortal } from '../lib/portal/config.ts';
@@ -23,6 +26,11 @@ const fixture = vi.hoisted(() => ({
   expiresAt: Infinity,
   observe: undefined,
   accountKind: undefined,
+  publish: undefined,
+  pendingTarget: undefined,
+  frozenLogin: undefined,
+  loginSessionId: '9f60f147-c09c-49da-8d5f-934bd7fc6c08',
+  denialBatches: [],
 }));
 vi.mock('@allrice/contracts', async (original) => ({
   ...(await original()),
@@ -33,13 +41,34 @@ vi.mock('@allrice/database', async (original) => {
   return {
     ...(await original()),
     browserControlEnabled: () => true,
+    readAccountDisabledLogin: async () => fixture.frozenLogin,
+    readAccountDisabledLogins: async (logins) => {
+      fixture.denialBatches.push(logins);
+      return new Set(
+        logins
+          .map(({ loginSessionId }) => loginSessionId)
+          .filter((id) => id === fixture.frozenLogin),
+      );
+    },
+    publishDEntrySidebarFrames: async (frames, _signal, enqueue) => {
+      const current =
+        fixture.publish?.(frames) ??
+        new Set(frames.map(({ loginSessionId }) => loginSessionId));
+      const allowed = new Set(),
+        pending = new Set();
+      for (const [index, { id, loginSessionId }] of frames.entries()) {
+        if (!current.has(loginSessionId)) continue;
+        (id === fixture.pendingTarget ? pending : allowed).add(index);
+      }
+      enqueue(current, { allowed, pending }, () => {});
+    },
     readAuthenticatedStreamSession: async (_token, scope, kind) => {
       fixture.accountKind = kind;
       return scope.organizationId === fixture.tenant
         ? {
             context: {
               ...scope,
-              sessionId: 'login',
+              sessionId: fixture.loginSessionId,
               actor: { type: 'user', id: 'owner' },
             },
             expiresAt: new Date(fixture.expiresAt),
@@ -69,7 +98,11 @@ const listening = async (server) => {
 const closeServer = (server) => new Promise((resolve) => server.close(resolve));
 
 describe('sidebar browser Web host transport', () => {
-  afterEach(() => vi.unstubAllEnvs());
+  afterEach(() => {
+    fixture.publish = fixture.frozenLogin = undefined;
+    fixture.pendingTarget = undefined;
+    vi.unstubAllEnvs();
+  });
 
   it.each([
     ['allrice.bplabs.xyz', 'employee'],
@@ -297,6 +330,45 @@ describe('sidebar browser Web host transport', () => {
           fixture.observe = undefined;
         }
 
+        const frozen = connect();
+        await once(frozen, 'open');
+        const queued = Promise.withResolvers();
+        const allowEgress = Promise.withResolvers();
+        fixture.observe = async () => {
+          queued.resolve();
+          await allowEgress.promise;
+        };
+        const deliveredAfterFreeze = [];
+        frozen.on('message', (message) => deliveredAfterFreeze.push(message));
+        try {
+          frozen.send(JSON.stringify({ kind: 'both' }));
+          await queued.promise;
+          fixture.frozenLogin = fixture.loginSessionId;
+          fixture.publish = () => new Set();
+          const closed = once(frozen, 'close');
+          allowEgress.resolve();
+          const [code, reason] = await closed;
+          expect(code).toBe(accountDisabledSocketCode);
+          expect(reason.toString()).toBe(fixture.frozenLogin);
+          expect(deliveredAfterFreeze).toEqual([]);
+        } finally {
+          fixture.publish = fixture.frozenLogin = fixture.observe = undefined;
+          allowEgress.resolve();
+        }
+
+        const interrupted = connect();
+        const frozenWorker = once(carrier, 'connection');
+        await once(interrupted, 'open');
+        const [frozenPeer] = await frozenWorker;
+        fixture.frozenLogin = fixture.loginSessionId;
+        const interruptedClose = once(interrupted, 'close');
+        // Worker sees the freeze first and terminates before Web's listener.
+        frozenPeer.terminate();
+        const [freezeCode, freezeLogin] = await interruptedClose;
+        expect(freezeCode).toBe(accountDisabledSocketCode);
+        expect(freezeLogin.toString()).toBe(fixture.loginSessionId);
+        fixture.frozenLogin = undefined;
+
         const replaced = connect();
         const workerConnection = once(carrier, 'connection');
         await once(replaced, 'open');
@@ -323,8 +395,45 @@ describe('sidebar browser Web host transport', () => {
         for (const peer of pair) peer.send(JSON.stringify({ kind: 'ready' }));
         await Promise.all(replies);
         expect(witnesses).toBe(1);
-        for (const peer of pair) peer.terminate();
-        fixture.observe = undefined;
+        try {
+          fixture.pendingTarget = settings.id;
+          const receivedWhilePending = [];
+          pair[0].on('message', (value) => receivedWhilePending.push(value));
+          const unaffected = once(pair[1], 'message');
+          pair[0].send(JSON.stringify({ kind: 'both' }));
+          pair[1].send(JSON.stringify({ kind: 'ready' }));
+          expect((await unaffected)[1]).toBe(true);
+          expect(receivedWhilePending).toEqual([]);
+          expect(pair[0].readyState).toBe(WebSocket.OPEN);
+          const unwound = once(pair[0], 'message');
+          fixture.pendingTarget = undefined;
+          expect(JSON.parse((await unwound)[0].toString())).toEqual({
+            kind: 'state',
+            view: 'protected',
+          });
+
+          fixture.frozenLogin = fixture.loginSessionId;
+          fixture.publish = () => new Set();
+          fixture.denialBatches.length = 0;
+          const closes = pair.map((peer) => once(peer, 'close'));
+          for (const peer of pair) peer.send(JSON.stringify({ kind: 'ready' }));
+          expect((await Promise.all(closes)).map(([code]) => code)).toEqual([
+            accountDisabledSocketCode,
+            accountDisabledSocketCode,
+          ]);
+          expect(fixture.denialBatches).toEqual([
+            [
+              {
+                loginSessionId: fixture.loginSessionId,
+                personId: 'owner',
+              },
+            ],
+          ]);
+        } finally {
+          for (const peer of pair) peer.terminate();
+          fixture.publish = fixture.frozenLogin = fixture.observe = undefined;
+          fixture.pendingTarget = undefined;
+        }
 
         for (const expiry of ['login', 'portal']) {
           const deadline = Date.now() + 1200;
@@ -354,7 +463,7 @@ describe('sidebar browser Web host transport', () => {
             expiring.terminate();
           }
         }
-        expect(portalMethods).toEqual(Array(9).fill('HEAD'));
+        expect(portalMethods).toEqual(Array(11).fill('HEAD'));
       } finally {
         await gateway.close();
         for (const socket of carrier.clients) socket.terminate();

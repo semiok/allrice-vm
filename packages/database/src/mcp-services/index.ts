@@ -14,11 +14,13 @@ export {
 } from './common.ts';
 export {
   configuredMcpServiceApps,
+  feishuMcpDeploymentEnabled,
   mcpServicesDeploymentConfiguration,
 } from './deployment.ts';
 export {
   bplabsFeishuOrganizationId,
   readOrganizationFeishuSettings,
+  organizationFeishuSecretAAD,
   isBplabsFeishuOrganization,
   type OrganizationFeishuSettings,
 } from './organization-apps.ts';
@@ -79,3 +81,9 @@ export {
   type McpRuntimePrincipal,
 } from './runtime.ts';
 export { withMcpServiceTransaction } from './common.ts';
+export {
+  OrganizationFeishuAdministrationError,
+  publishOrganizationFeishuApp,
+  readOrganizationFeishuApp,
+  updateOrganizationFeishuApp,
+} from './organization-app-administration.ts';

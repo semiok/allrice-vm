@@ -1,8 +1,11 @@
 import {
+  accountDisabledSocketCode,
   NativeSubagentFollowEventSchema,
+  UuidSchema,
   type NativeSubagentFollowEvent,
 } from '@allrice/contracts';
 import { createSseDataConsumer } from './sse-data-consumer';
+import { retireAccountDisabledLogin } from '../../lib/d-entry/auth-revocation-boundary';
 
 export type NativeSubagentSnapshot = Extract<
   NativeSubagentFollowEvent,
@@ -55,9 +58,14 @@ export async function followNativeSubagents(
       }
     };
     socket.onerror = () => finish(Error('native follow unavailable'));
-    socket.onclose = (event) =>
+    socket.onclose = (event) => {
+      if (event.code === accountDisabledSocketCode) {
+        const loginSessionId = UuidSchema.safeParse(event.reason).data;
+        if (loginSessionId) void retireAccountDisabledLogin(loginSessionId);
+      }
       finish(
         event.code === 1000 ? undefined : Error('native follow unavailable'),
       );
+    };
   });
 }

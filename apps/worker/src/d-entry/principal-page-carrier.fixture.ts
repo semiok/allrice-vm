@@ -31,6 +31,7 @@ import { createDEntryPageMux } from './principal-profile-mux.js';
 import { createDEntryPageRequests } from './principal-requests.js';
 import { createDEntryProfile } from './profile.js';
 import {
+  accountEntrySessionHeader,
   dEntryPageReconnectHeader,
   DEntryProfileGraphSchema,
   DEntrySelectionInputSchema,
@@ -581,22 +582,51 @@ export async function fixture(
   const origin = await listen(web);
   const probe = vi.fn<
     (target: string | URL, init: RequestInit) => Promise<Response>
-  >(async (target) => {
+  >(async (target, init) => {
     const requested = new URL(target);
     expect(requested.pathname).toBe('/api/v1/d-entry/identity');
+    const cookie = new Headers(init.headers).get('cookie');
+    const token = cookie?.match(/(?:^|;\s*)allrice_session=([^;]+)/)?.[1];
+    // Authentication is exercised independently at the Worker, even for a
+    // caller presenting an unrecognized browser token after this mock probe.
+    const context = token === otherToken ? otherSession : f.context;
     const selection = DEntrySelectionInputSchema.parse(
       Object.fromEntries(requested.searchParams),
     );
-    return Response.json({
-      identity: {
-        ...selectionIdentity(selection),
-        threadId: selection.threadId ?? null,
+    return Response.json(
+      {
+        identity: {
+          ...selectionIdentity(selection),
+          threadId: selection.threadId ?? null,
+        },
       },
-    });
+      { headers: { [accountEntrySessionHeader]: context.sessionId! } },
+    );
   });
   const gateway = createDEntryNativeGateway({
     port: (web.address() as AddressInfo).port,
     probe,
+    async sendLoginFrame(
+      login: {
+        loginSessionId: string;
+        personId: string;
+        organizationId: string;
+        workspaceId: string;
+      },
+      signal: AbortSignal,
+      send: () => Promise<void>,
+    ) {
+      signal.throwIfAborted();
+      expect([f.context.sessionId, otherSession.sessionId]).toContain(
+        login.loginSessionId,
+      );
+      expect(login).toMatchObject({
+        personId: f.identity.personId,
+        organizationId: f.identity.organizationId,
+        workspaceId: f.identity.workspaceId,
+      });
+      return send();
+    },
     ...(legacyWorker && {
       connect(url: URL, options: ClientOptions) {
         // Older Workers do not acknowledge the internal reconnect header.

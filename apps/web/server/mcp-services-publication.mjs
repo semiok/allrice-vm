@@ -7,6 +7,8 @@ const connect = /^\/api\/v1\/me\/mcp-services\/[^/]+\/connect$/u;
 const oauthCallback = /^\/api\/v1\/mcp\/oauth\/(?:feishu|composio)\/callback$/u;
 const employeeMatrix = /^\/api\/v1\/me\/mcp-services\/[^/]+\/employees$/u;
 const pendingReceipt = /^\/api\/v1\/me\/mcp-services\/[^/]+\/receipts$/u;
+const organizationFeishu =
+  /^\/api\/v1\/admin\/organizations\/[^/]+\/feishu-app$/u;
 const operationReceipt =
   /^\/api\/v1\/me\/mcp-services\/[^/]+\/receipts\/[^/]+$/u;
 
@@ -27,7 +29,8 @@ export function handleMcpServicesHttpPublication(request, response, handle) {
         oauthCallback.test(path) ||
         pendingReceipt.test(path))) ||
     (['GET', 'POST'].includes(request.method) && operationReceipt.test(path)) ||
-    (['GET', 'PUT'].includes(request.method) && employeeMatrix.test(path)) ||
+    (['GET', 'PUT'].includes(request.method) &&
+      (employeeMatrix.test(path) || organizationFeishu.test(path))) ||
     (request.method === 'POST' && connect.test(path)) ||
     (request.method === 'DELETE' && connection.test(path))
   ))

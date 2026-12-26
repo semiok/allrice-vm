@@ -1,4 +1,9 @@
-import { BridgeDataError, DataAccessError } from '@allrice/database';
+import {
+  BridgeDataError,
+  DataAccessError,
+  IdentityError,
+} from '@allrice/database';
+import { accountDisabledProblem } from '../api-problem';
 
 import {
   apiProblem,
@@ -7,6 +12,8 @@ import {
 } from '../api-error-response';
 
 export function bridgeErrorResponse(error: unknown) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledProblem(error.loginSessionId);
   let status = 400;
   let code: ApiProblemCode = 'BRIDGE_REQUEST_INVALID';
   let message = 'Rice Bridge request is invalid';

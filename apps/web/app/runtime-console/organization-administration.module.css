@@ -366,6 +366,17 @@
 .configuration {
   padding-top: 22px;
 }
+.feishuSection {
+  padding-bottom: var(--admin-space-6);
+  margin-bottom: var(--admin-space-6);
+  border-bottom: 1px solid var(--admin-border);
+}
+.feishuSection > .sectionHeader {
+  padding: 0;
+}
+.feishuAppId {
+  overflow-wrap: anywhere;
+}
 .aiAssignments > .sectionHeader {
   padding-top: 0;
   padding-bottom: 0;

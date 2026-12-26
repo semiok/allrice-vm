@@ -30,6 +30,7 @@ import {
 import { POST as logout } from '../../app/api/v1/auth/logout/route';
 import { GET as session } from '../../app/api/v1/auth/session/route';
 import { POST as password } from '../../app/api/v1/auth/password/route';
+import { browserLoginReceiptCookie } from '../d-entry/auth-authority-broadcast';
 import { getRequestContext } from './session';
 import { resolvePortal } from '../portal/config';
 
@@ -358,6 +359,7 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
     );
     expect(first.status).toBe(200);
     const result = await first.json();
+    expect(jar.get(browserLoginReceiptCookie)?.value).toBe(result.sessionId);
     const signedPortal = jar.get('allrice_portal_session')!;
     const changed = await password(
       request(
@@ -371,6 +373,7 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
     );
     expect(changed.status).toBe(204);
     expect(jar.get('allrice_session')?.value).toBe('');
+    expect(jar.get(browserLoginReceiptCookie)?.value).toBe('');
     expect(jar.get('allrice_portal_session')?.value).toBe('');
     const old = await signIn(
       request(
@@ -449,6 +452,7 @@ integration('shared portal HTTP identity with real PostgreSQL', () => {
       204,
     );
     expect(jar.get('allrice_session')?.value).not.toBe('');
+    expect(jar.get(browserLoginReceiptCookie)?.value).toBe(renewed);
     expect(await currentLogin()).toBeNull();
     expect((await signIn(loginRequest())).status).toBe(401);
   });

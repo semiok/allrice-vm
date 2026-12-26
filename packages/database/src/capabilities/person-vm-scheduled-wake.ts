@@ -591,6 +591,19 @@ function wakePlanMatchesReceipt(sql: ISql) {
       (p.instance_id=vm.instance_id and p.lease_epoch=vm.lease_epoch))`;
 }
 
+function stoppedWakeCanTransfer(sql: ISql) {
+  return sql`coalesce(vm.phase in ('stopped','cold') and vm.disk_retained
+    and vm.egress_receipt is null and vm.lease_owner is null
+    and receipt.result='succeeded',false)`;
+}
+
+function expiredFrozenWakeCanReturnToWaiting(sql: ISql) {
+  return sql`coalesce(p.state='claimed' and p.claim_until<=clock_timestamp()
+    and p.revoked_at is null
+    and (p.reason='ACCOUNT_DISABLED' or u.status='disabled')
+    and ${stoppedWakeCanTransfer(sql)} and ${wakePlanMatchesReceipt(sql)},false)`;
+}
+
 function wakeBinding(sql: ISql, binding: PersonVmBinding) {
   return sql`(select ${binding.personId}::uuid as person_id,
     ${binding.organizationId}::uuid as organization_id, ${binding.vmId}::uuid as vm_id,
@@ -607,11 +620,13 @@ async function readClaimStartup(
   // Recheck the immutable stopped source and its original receipt here.
   const [plan] = await tx<PlanRow[]>`
   select p.* from ${wakeBinding(tx, claim)} vm
+  join allrice_users u on u.id=vm.person_id and u.status='active'
   cross join lateral (${wakeReceipt(tx)}) receipt
   join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
   where p.plan_id=${claim.planId} and p.claim_id=${claim.claimId}
     and receipt.result='succeeded' and p.state='claimed'
     and p.claim_until>clock_timestamp() and p.revoked_at is null
+    and p.reason is distinct from 'ACCOUNT_DISABLED'
     and p.target_at=${claim.targetAt}
     ${lock ? tx`for share of p` : tx``}`;
   if (
@@ -676,19 +691,14 @@ async function readRetainedWake(
   return startup;
 }
 
-async function stoppedWakeExists(
-  tx: TransactionSql,
-  claim: ScheduledWakeClaim,
-) {
-  const [stopped] = await tx`
-    select 1 from person_virtual_machines vm
-    cross join lateral (${wakeReceipt(tx)}) receipt
-    join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
+function stoppedWakeSource(sql: ISql, claim: ScheduledWakeClaim) {
+  return sql`from person_virtual_machines vm
+    cross join lateral (${wakeReceipt(sql)}) receipt
+    join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(sql)}
     where p.plan_id=${claim.planId}
       and vm.person_id=${claim.personId} and vm.organization_id=${claim.organizationId}
       and vm.vm_id=${claim.vmId} and vm.phase in ('stopped','cold')
       and vm.disk_retained and vm.egress_receipt is null and receipt.result='succeeded'`;
-  return !!stopped;
 }
 
 async function audit(
@@ -720,6 +730,7 @@ async function rescopeRevokedAccountWake(
     : tx`vm.lease_owner is null and p.wake_at<=clock_timestamp()`;
   const [prior] = await tx<(PlanRow & { revoked_at: Date })[]>`
     select p.* from person_virtual_machines vm
+    join allrice_users u on u.id=vm.person_id and u.status='active'
     cross join lateral (${wakeReceipt(tx)}) receipt
     join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
     where vm.phase in ('stopped','cold') and vm.disk_retained and vm.native_created
@@ -880,8 +891,8 @@ export function createPostgresPersonVmScheduledWakeStore(
   lane?: WakeLane,
 ) {
   return {
-    /** Transfer only a stopped VM's durable plan and receipts. A claim or a
-     * joined stop awaiting publication still belongs to the old scheduler. */
+    /** An expired frozen claim with proof of the stopped disk has the same
+     * handoff as its waiting plan. An unresolved start still blocks release. */
     async readUpgradeHandoff(signal: AbortSignal, minimumLeadMs?: number) {
       return withBoundedPersonVmWakeAuthorityRead(
         sql,
@@ -905,21 +916,23 @@ export function createPostgresPersonVmScheduledWakeStore(
             }[]
           >`
           select p.vm_id,p.instance_id,p.lease_epoch,p.plan_id,p.receipt_ids,
-            p.target_at,p.wake_at,p.retry_at,p.attempts,
+            p.target_at,p.wake_at,p.retry_at,
+            case when frozen.parked then greatest(p.attempts-1,0) else p.attempts end as attempts,
             vm.instance_id stopped_instance_id,vm.lease_epoch stopped_lease_epoch,
             (p.state='waiting' or (p.state='blocked' and p.reason='STALE_PLAN'
-              and ${matchesWakeLane(tx, 'account')}))
-              and vm.phase in ('stopped','cold')
-              and vm.egress_receipt is null and vm.lease_owner is null
-              and receipt.result='succeeded' as transferable,
+              and ${matchesWakeLane(tx, 'account')}) or frozen.parked)
+              and ${stoppedWakeCanTransfer(tx)} as transferable,
             (${minimumLeadMs ?? null}::bigint is null or
+              u.status='disabled' or
               p.target_at > clock_timestamp() + ${minimumLeadMs ?? 0}::bigint * interval '1 millisecond')
               and ${matchesWakeLane(tx, lane)} as eligible
           from person_vm_scheduled_wakes p
+          left join allrice_users u on u.id=p.person_id
           left join person_virtual_machines vm on vm.person_id=p.person_id
             and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
             and vm.disk_retained
           left join lateral (${wakeReceipt(tx, true)}) receipt on ${wakePlanMatchesReceipt(tx)}
+          cross join lateral (select ${expiredFrozenWakeCanReturnToWaiting(tx)} as parked) frozen
           left join lateral (
             select a.result from person_vm_audit a
             where a.person_id=p.person_id and a.organization_id=p.organization_id
@@ -977,17 +990,25 @@ export function createPostgresPersonVmScheduledWakeStore(
         select min(at) as earliest from (
         select greatest(p.wake_at,p.retry_at) as at
         from person_virtual_machines vm
+        left join allrice_users u on u.id=vm.person_id
         cross join lateral (${wakeReceipt(tx, true)}) receipt
         join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
         where vm.disk_retained and p.revoked_at is null
           and p.wake_at is not null and p.state='waiting'
           and receipt.result='succeeded'
+          and (u.status is distinct from 'disabled' or not ${stoppedWakeCanTransfer(tx)})
           and ((vm.phase in ('stopped','cold') and vm.egress_receipt is null)
             or (vm.phase in ('running','failed') and receipt.action='stop.idle-dispatch'))
         union all
         -- An in-flight claim can already be starting the next epoch.
-        select greatest(wake_at,claim_until) as at
-          from person_vm_scheduled_wakes where state='claimed'
+        select greatest(p.wake_at,p.claim_until) as at
+        from person_vm_scheduled_wakes p
+        left join allrice_users u on u.id=p.person_id
+        left join person_virtual_machines vm on vm.person_id=p.person_id
+          and vm.vm_id=p.vm_id and vm.organization_id=p.organization_id
+        left join lateral (${wakeReceipt(tx)}) receipt on ${wakePlanMatchesReceipt(tx)}
+        where p.state='claimed'
+          and (u.status is distinct from 'disabled' or not ${expiredFrozenWakeCanReturnToWaiting(tx)})
         ) committed`;
           scan = pending;
           const [row] = await pending;
@@ -1014,6 +1035,7 @@ export function createPostgresPersonVmScheduledWakeStore(
             ${plan.planId},${[...plan.receiptIds]}::uuid[],${plan.targetAt},${plan.wakeAt},
             case when ${plan.targetAt}::timestamptz is null then 'empty' else 'waiting' end
           from person_virtual_machines vm
+          join allrice_users u on u.id=vm.person_id and u.status='active'
           where vm.person_id=${plan.personId} and vm.organization_id=${plan.organizationId}
             and vm.vm_id=${plan.vmId} and vm.instance_id=${plan.instanceId}
             and vm.lease_epoch=${plan.leaseEpoch} and vm.phase='running'
@@ -1035,6 +1057,7 @@ export function createPostgresPersonVmScheduledWakeStore(
           PlanRow[]
         >`select w.* from person_vm_scheduled_wakes w
           join person_virtual_machines vm using (person_id,organization_id,vm_id,instance_id,lease_epoch)
+          join allrice_users u on u.id=vm.person_id and u.status='active'
           where w.plan_id=${plan.planId} and w.person_id=${plan.personId}
             and w.revoked_at is null and vm.phase='running'
             and not ${hasInvalidation(tx, plan.receiptIds)}`;
@@ -1050,50 +1073,68 @@ export function createPostgresPersonVmScheduledWakeStore(
      * again under the VM lease before touching the exact stopped source.
      * Start from the VM's committed stop so abandoned preparations stay in
      * the audit history without becoming candidates on every tick. Try the
-     * person advisory lock in due order before the limit. The sorted row-lock
-     * stream skips busy rows without taking advisory locks on the entire queue. */
-    claim(leaseMs: number): Promise<ScheduledWakeClaim | null> {
-      return sql.begin(async (tx) => {
-        if (lane === 'account') {
-          await tx`set local lock_timeout = '500ms'`;
-          await tx`set local statement_timeout = '2s'`;
-          await assertDEntryCutoverAdmission(tx, 'account');
-          try {
-            await tx.savepoint((scope) => rescopeRevokedAccountWake(scope));
-          } catch (error) {
-            // A concurrent authority update for one account leaves its plan
-            // intact and may not prevent the normal due claim below.
-            if (
-              !(error instanceof Error) ||
-              !('code' in error) ||
-              !['55P03', '57014', '40001', '40P01'].includes(String(error.code))
-            )
-              throw error;
-          }
+     * person advisory lock in due order before the limit. OFFSET 0 keeps the
+     * try-lock filter outside the sorted row-lock stream. */
+    async claim(leaseMs: number): Promise<ScheduledWakeClaim | null> {
+      const admitAccountClaim = async (tx: TransactionSql) => {
+        await tx`select set_config('lock_timeout','500ms',true),
+          set_config('statement_timeout','2s',true)`;
+        await assertDEntryCutoverAdmission(tx, 'account');
+      };
+      if (lane === 'account') {
+        try {
+          // Rescoping owns a different plan row. Release its locks before
+          // taking the account locks for admission of a due claim.
+          await sql.begin(async (tx) => {
+            await admitAccountClaim(tx);
+            await rescopeRevokedAccountWake(tx);
+          });
+        } catch (error) {
+          if (
+            !(error instanceof Error) ||
+            !('code' in error) ||
+            !['55P03', '57014', '40001', '40P01'].includes(String(error.code))
+          )
+            throw error;
         }
+      }
+      return sql.begin(async (tx) => {
+        if (lane === 'account') await admitAccountClaim(tx);
+        const due = tx`p.revoked_at is null and coalesce(p.retry_at,p.wake_at)<=now()
+          and (p.state='waiting' or (p.state='claimed' and p.claim_until<=now()))`;
         const claimId = randomUUID();
         const [row] = await tx<
           (PlanRow & { stopped_instance: string; stopped_epoch: string })[]
-        >`update person_vm_scheduled_wakes as w
+        >`with due_plans as materialized (
+          select p.plan_id,p.person_id,p.receipt_ids,vm.instance_id,vm.lease_epoch
+          from person_virtual_machines vm
+          cross join lateral (${wakeReceipt(tx)}) receipt
+          join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
+          where vm.phase in ('stopped','cold') and vm.disk_retained
+            and vm.egress_receipt is null and vm.lease_owner is null
+            and jsonb_array_length(vm.holds)=0 and receipt.result='succeeded'
+            and ${matchesWakeLane(tx, lane)} and ${due}
+        ), active_accounts as materialized (
+          select u.id from allrice_users u
+          where u.status='active'
+            and exists(select 1 from due_plans d where d.person_id=u.id)
+          order by u.id for share of u skip locked
+        )
+          update person_vm_scheduled_wakes as w
           set state='claimed',claim_id=${claimId},
             claim_until=now()+${leaseMs}::double precision * interval '1 millisecond',
-            retry_at=null,attempts=w.attempts+1,reason=null,updated_at=now()
+            retry_at=null,attempts=case when w.state='claimed' and w.reason='ACCOUNT_DISABLED'
+              then greatest(w.attempts,1) else w.attempts+1 end,
+            reason=null,updated_at=now()
           from (
             select eligible.plan_id, eligible.instance_id, eligible.lease_epoch
             from (
-              select p.plan_id, p.person_id, vm.instance_id, vm.lease_epoch
-              from person_virtual_machines vm
-              cross join lateral (${wakeReceipt(tx)}) receipt
-              join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(tx)}
-              where vm.phase in ('stopped','cold') and vm.disk_retained
-                and p.revoked_at is null and receipt.result='succeeded'
-                and vm.egress_receipt is null and vm.lease_owner is null
-                and jsonb_array_length(vm.holds)=0
-                and ${matchesWakeLane(tx, lane)}
-                and coalesce(p.retry_at,p.wake_at)<=now()
-                and (p.state='waiting' or (p.state='claimed' and p.claim_until<=now()))
-              order by coalesce(p.retry_at,p.wake_at),p.person_id
-              for update of p skip locked
+              select p.plan_id,p.person_id,d.instance_id,d.lease_epoch
+              from due_plans d join active_accounts u on u.id=d.person_id
+              join person_vm_scheduled_wakes p on p.plan_id=d.plan_id and p.person_id=u.id
+              where p.receipt_ids=d.receipt_ids and ${due}
+              order by coalesce(p.retry_at,p.wake_at),p.person_id,p.plan_id
+              offset 0 for update of p skip locked
             ) as eligible
             where pg_try_advisory_xact_lock(hashtextextended('person-vm:' || eligible.person_id::text,0))
             limit 1
@@ -1113,39 +1154,59 @@ export function createPostgresPersonVmScheduledWakeStore(
       });
     },
 
-    /** Retire expired claims that cannot be retried. A missing stopped
-     * generation leaves the prior start unconfirmed. */
+    /** Recover a frozen claim only while its stopped source is proven.
+     * A missing stopped generation leaves the prior start unconfirmed. */
     recordExpiredUnrecoverableClaim(): Promise<boolean> {
-      return sql.begin(async (tx) => {
+      return sql.begin('isolation level read committed', async (tx) => {
+        const expiredClaimSource = tx`
+          from person_vm_scheduled_wakes p
+          left join allrice_users u on u.id=p.person_id
+          left join person_virtual_machines vm on vm.person_id=p.person_id
+          left join lateral (${wakeReceipt(tx)}) receipt on true
+          cross join lateral (
+            select coalesce(${wakePlanMatchesReceipt(tx)}
+              and receipt.result='succeeded'
+              and vm.phase in ('stopped','cold') and vm.disk_retained
+              and vm.egress_receipt is null,false) as stopped,
+              ${expiredFrozenWakeCanReturnToWaiting(tx)} as parked
+          ) as source
+          where p.state='claimed' and p.claim_until<=now()
+            and (p.revoked_at is not null or not source.stopped or source.parked)
+            and (vm.lease_owner is null or (
+              vm.organization_id=p.organization_id and vm.vm_id=p.vm_id
+              and vm.lease_epoch>p.lease_epoch
+              and vm.lease_expires_at<=clock_timestamp()
+            ))`;
+        // Keep the try-lock outside the ordered plan locks with OFFSET 0.
+        // Account freeze uses NOWAIT on these rows, so recovery can read the
+        // account without taking a user lock after the plan lock.
+        const [candidate] = await tx<{ plan_id: string }[]>`
+          select eligible.plan_id from (
+            select p.plan_id,p.person_id
+            ${expiredClaimSource}
+            order by p.claim_until,p.plan_id
+            offset 0 for update of p skip locked
+          ) as eligible
+          where pg_try_advisory_xact_lock(hashtextextended('person-vm:' || eligible.person_id::text,0))
+          limit 1`;
+        if (!candidate) return false;
+
+        // The VM or its stop receipt may have changed before we acquired
+        // the advisory lock. Re-evaluate the source with a fresh snapshot.
         const [row] = await tx<
           (PlanRow & { expired_claim: string; reason: string })[]
         >`
           update person_vm_scheduled_wakes as w
-          set state=case when expired.denied then 'blocked' else 'unknown' end,
+          set state=case when expired.parked then 'waiting'
+              when expired.denied then 'blocked' else 'unknown' end,
             claim_id=null,claim_until=null,
-            reason=case when expired.denied then 'STALE_PLAN' else 'START_UNCONFIRMED' end,
+            attempts=case when expired.parked then greatest(w.attempts-1,0) else w.attempts end,
+            reason=case when expired.parked then 'ACCOUNT_DISABLED'
+              when expired.denied then 'STALE_PLAN' else 'START_UNCONFIRMED' end,
             updated_at=now()
           from (
-            select p.plan_id,p.claim_id,p.revoked_at is not null and source.stopped as denied
-            from person_vm_scheduled_wakes p
-            left join person_virtual_machines vm on vm.person_id=p.person_id
-            left join lateral (${wakeReceipt(tx)}) receipt on true
-            cross join lateral (
-              select coalesce(${wakePlanMatchesReceipt(tx)}
-                and receipt.result='succeeded'
-                and vm.phase in ('stopped','cold') and vm.disk_retained
-                and vm.egress_receipt is null, false) as stopped
-            ) as source
-            where p.state='claimed' and p.claim_until<=now()
-              and (p.revoked_at is not null or not source.stopped)
-              and (vm.lease_owner is null or (
-                vm.organization_id=p.organization_id and vm.vm_id=p.vm_id
-                and vm.lease_epoch>p.lease_epoch
-                and vm.lease_expires_at<=clock_timestamp()
-              ))
-              and pg_try_advisory_xact_lock(hashtextextended('person-vm:' || p.person_id::text,0))
-            order by p.claim_until,p.plan_id
-            limit 1 for update of p skip locked
+            select p.plan_id,p.claim_id,source.parked,p.revoked_at is not null and source.stopped as denied
+            ${expiredClaimSource} and p.plan_id=${candidate.plan_id}
           ) as expired where w.plan_id=expired.plan_id
           returning w.*,expired.claim_id as expired_claim`;
         if (!row) return false;
@@ -1163,11 +1224,13 @@ export function createPostgresPersonVmScheduledWakeStore(
 
     async isCurrent(claim: ScheduledWakeClaim): Promise<boolean> {
       const [row] = await sql`select 1 from ${wakeBinding(sql, claim)} vm
+        join allrice_users u on u.id=vm.person_id and u.status='active'
         cross join lateral (${wakeReceipt(sql)}) receipt
         join person_vm_scheduled_wakes p on ${wakePlanMatchesReceipt(sql)}
         where p.plan_id=${claim.planId} and receipt.result='succeeded'
           and p.claim_id=${claim.claimId} and p.state='claimed' and p.claim_until>now()
           and p.revoked_at is null
+          and p.reason is distinct from 'ACCOUNT_DISABLED'
           and not ${hasInvalidation(sql, claim.receiptIds)}`;
       return !!row;
     },
@@ -1219,6 +1282,10 @@ export function createPostgresPersonVmScheduledWakeStore(
       const claim = async (tx: TransactionSql, active: AbortSignal) => {
         if (lane === 'account')
           await assertDEntryCutoverAdmission(tx, 'account', active);
+        const [account] = await tx`select u.id from allrice_users u
+          where u.id=${binding.personId} and u.status='active'
+          for share of u nowait`;
+        if (!account) throw new PersonVmError('AUTHORIZATION_DENIED');
         const startup = await readRetainedWake(tx, binding, true, lane);
         active.throwIfAborted();
         if (startup?.digest !== digest)
@@ -1368,7 +1435,8 @@ export function createPostgresPersonVmScheduledWakeStore(
       transaction?: TransactionSql,
     ): Promise<boolean> {
       const release = async (tx: TransactionSql) => {
-        const stopped = await stoppedWakeExists(tx, claim);
+        const [source] = await tx`select 1 ${stoppedWakeSource(tx, claim)}`;
+        const stopped = !!source;
         const [row] = await tx<
           (PlanRow & { reason: string })[]
         >`update person_vm_scheduled_wakes
@@ -1404,22 +1472,34 @@ export function createPostgresPersonVmScheduledWakeStore(
     ): Promise<boolean> {
       const settle = async (tx: TransactionSql) => {
         let outcome = result;
+        const [source] =
+          outcome.state === 'waiting' || outcome.state === 'blocked'
+            ? await tx<{ account_status: string | null }[]>`
+              select (select u.status from allrice_users u where u.id=vm.person_id
+                for share of u nowait) as account_status
+              ${stoppedWakeSource(tx, claim)}`
+            : [];
+        const stopped = !!source;
         if (
           (outcome.state === 'waiting' ||
             (outcome.state === 'blocked' &&
               outcome.reason === 'RETRY_LIMIT')) &&
-          !(await stoppedWakeExists(tx, claim))
+          !stopped
         )
           outcome = { state: 'unknown', reason: 'START_UNCONFIRMED' };
         const reason = 'reason' in outcome ? outcome.reason : null;
         const retryDelayMs =
           outcome.state === 'waiting' ? outcome.retryDelayMs : null;
+        const suspended = tx`(reason='ACCOUNT_DISABLED' or ${source?.account_status === 'disabled'}) and ${stopped}`;
         const [row] = await tx<
           (PlanRow & { reason: string | null })[]
         >`update person_vm_scheduled_wakes
-          set state=case when revoked_at is not null then 'blocked' else ${outcome.state} end,
+          set state=case when revoked_at is not null then 'blocked'
+              when ${suspended} then 'waiting' else ${outcome.state} end,
             claim_id=null,claim_until=null,
-            reason=case when revoked_at is not null then 'STALE_PLAN' else ${reason} end,
+            attempts=case when revoked_at is null and ${suspended} then greatest(attempts-1,0) else attempts end,
+            reason=case when revoked_at is not null then 'STALE_PLAN'
+              when ${suspended} then 'ACCOUNT_DISABLED' else ${reason} end,
             retry_at=case when revoked_at is null then
               now()+${retryDelayMs}::double precision * interval '1 millisecond' end,
             updated_at=now()

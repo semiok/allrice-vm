@@ -48,6 +48,11 @@ export function resolveOrganizationFeishuApp(
     };
   } catch {
     // A disabled or unreadable company row always vetoes the host fallback.
+    if (app?.enabled)
+      console.warn('[mcp-services] company Feishu credentials unavailable', {
+        organizationId,
+        revision: app.revision,
+      });
     return null;
   }
 }

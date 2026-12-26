@@ -1,4 +1,5 @@
 import { cookies } from 'next/headers';
+import { browserLoginReceiptCookie } from '../../../../../lib/d-entry/auth-authority-broadcast';
 
 import {
   ensureBootstrapPortalPrincipal,
@@ -47,6 +48,23 @@ async function replaceBrowserSession() {
     ? await revokeSession(previous)
     : undefined;
   return { store, revokedLoginSessionId };
+}
+
+function setBrowserLogin(
+  store: Awaited<ReturnType<typeof cookies>>,
+  session: { token: string; id: string; expiresAt: string },
+) {
+  const options = {
+    ...sessionCookieOptions(),
+    expires: new Date(session.expiresAt),
+  };
+  store.set(sessionCookieName(), session.token, options);
+  // Same-response receipt for pages that have not hydrated or heard a
+  // broadcast yet. The opaque login ID never authenticates a request.
+  store.set(browserLoginReceiptCookie, session.id, {
+    ...options,
+    httpOnly: false,
+  });
 }
 
 export async function POST(request: Request) {
@@ -127,11 +145,7 @@ export async function POST(request: Request) {
       });
       const { store: cookieStore, revokedLoginSessionId } =
         await replaceBrowserSession();
-      cookieStore.set(sessionCookieName(), databaseSession.token, {
-        ...sessionCookieOptions(),
-        sameSite: 'lax',
-        expires: new Date(databaseSession.expiresAt),
-      });
+      setBrowserLogin(cookieStore, databaseSession);
       cookieStore.set(portalSessionCookieName, portalSession.value, {
         ...portalSessionCookieOptions,
         expires: portalSession.expiresAt,
@@ -149,10 +163,7 @@ export async function POST(request: Request) {
       ? accountKind === 'platform_admin'
       : await isPlatformAdmin({ actor: { type: 'user', id: result.user.id } });
     const { store, revokedLoginSessionId } = await replaceBrowserSession();
-    store.set(sessionCookieName(), result.session.token, {
-      ...sessionCookieOptions(),
-      expires: new Date(result.session.expiresAt),
-    });
+    setBrowserLogin(store, result.session);
     return Response.json({
       user: result.user,
       sessionId: result.session.id,

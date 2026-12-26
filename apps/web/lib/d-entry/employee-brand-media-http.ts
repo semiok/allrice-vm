@@ -1,3 +1,5 @@
+import { accountDisabledCode } from '@allrice/contracts';
+import { accountDisabledProblem } from '../api-problem';
 import { createHash, randomBytes } from 'node:crypto';
 import { z } from 'zod';
 import { NextRequest } from 'next/server';
@@ -232,6 +234,8 @@ function requirePublishedBrandMedia() {
 }
 
 function errorResponse(error: unknown) {
+  if (error instanceof IdentityError && error.code === 'account_disabled')
+    return accountDisabledProblem(error.loginSessionId);
   const response =
     error instanceof ReferenceLibraryError ||
     error instanceof WorkbenchFileError
@@ -357,6 +361,7 @@ function hasLostBrandMediaAuthority(error: unknown) {
     error instanceof EmployeeModuleError ||
     (error instanceof IdentityError &&
       (error.code === 'authorization_denied' ||
+        error.code === 'account_disabled' ||
         error.code === 'tenant_context_invalid')) ||
     (error instanceof EmployeeInstanceError &&
       error.code === 'instance_archived') ||
@@ -483,7 +488,7 @@ async function bootstrapEmployeeBrandMedia(
       throw new DataAccessError('authorization_denied');
     const signal = AbortSignal.any([request.signal, AbortSignal.timeout(4500)]);
     const context = await observeAccountRead(signal, () =>
-      getRequestContext(request),
+      getRequestContext(request, undefined, undefined, true),
     );
     const token = new NextRequest(request.url, {
       headers: request.headers,
@@ -818,6 +823,24 @@ export async function observeEmployeeBrandMedia(
     const body = new ReadableStream<Uint8Array>({
       start(controller) {
         function revoke() {
+          const reason = revoked.reason;
+          if (
+            !request.signal.aborted &&
+            reason instanceof IdentityError &&
+            reason.code === 'account_disabled' &&
+            reason.loginSessionId
+          ) {
+            controller.enqueue(
+              new TextEncoder().encode(
+                'event: account-disabled\ndata: ' +
+                  JSON.stringify({
+                    code: accountDisabledCode,
+                    loginSessionId: reason.loginSessionId,
+                  }) +
+                  '\n\n',
+              ),
+            );
+          }
           controller.close();
           const cause = request.signal.aborted
             ? 'request-aborted'

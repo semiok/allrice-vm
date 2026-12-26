@@ -267,3 +267,4 @@ export {
 } from './d-entry-model-disclosure-wire.ts';
 
 export * from './d-entry-endpoint-metadata.ts';
+export * from './organization-feishu.ts';

@@ -1,5 +1,10 @@
 'use client';
 
+import { flushSync } from 'react-dom';
+import {
+  IconWarningOutlineRegular,
+  Toast,
+} from '@deepseek-ai/dsh-client-ui-primitives';
 import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { loginLandingSessionParam, UuidSchema } from '@allrice/contracts';
 import {
@@ -10,7 +15,14 @@ import {
   authLoginPath,
   broadcastAuthEpoch,
   finishFallbackLoginDraftCleanup,
+  createAuthAuthoritySourceId,
+  subscribeAuthEpoch,
+  readBrowserLoginReceipt,
 } from '../../lib/d-entry/auth-authority-broadcast';
+import {
+  presentAccountDisabledIntent,
+  takeAccountDisabledIntent,
+} from '../../lib/d-entry/auth-revocation-boundary';
 import { loginDestination } from '../../lib/portal/login-destination';
 import { portalNavigationPatterns } from '../../lib/portal/navigation-query';
 import type {
@@ -18,8 +30,12 @@ import type {
   LoginFormElementWithFallback,
 } from './login-fallback-script';
 import {
+  accountDisabledLoginFailureIndex,
+  accountDisabledLoginMessage,
+  isAccountDisabledLoginFailure,
   loginFailure,
   loginFallbackCopy,
+  loginFallbackError,
   loginUnavailable,
 } from './login-failure';
 
@@ -39,8 +55,43 @@ export function LoginForm(props: {
   const ownRevokedLogins = useRef(new Set<string>());
   const [showPassword, setShowPassword] = useState(false);
   const [error, setError] = useState('');
+  const [disabledToast, setDisabledToast] = useState(false);
+  const revokedIntent = useRef<string | null | undefined>(undefined);
+  const authChanges = useRef(0);
   const [pending, setPending] = useState(false);
   const [ready, setReady] = useState(false);
+  const fallbackAuthVersion = useRef(authChanges.current);
+  const fallbackEntry = useRef(entry);
+
+  useEffect(() => {
+    const controller = new AbortController();
+    const { signal } = controller;
+    subscribeAuthEpoch({
+      sourceId: createAuthAuthoritySourceId(),
+      signal,
+      onAuthEpochChanged(message) {
+        if (message.kind === 'login') {
+          authChanges.current++;
+          revokedIntent.current = null;
+          setDisabledToast(false);
+        }
+      },
+    });
+    revokedIntent.current ??= takeAccountDisabledIntent() ?? null;
+    const intent = revokedIntent.current;
+    if (intent)
+      void presentAccountDisabledIntent(intent, signal, () => {
+        if (revokedIntent.current !== intent) return false;
+        flushSync(() => setDisabledToast(true));
+        return true;
+      })
+        .catch(() => {})
+        .finally(() => {
+          if (!signal.aborted && revokedIntent.current === intent)
+            revokedIntent.current = null;
+        });
+    return () => controller.abort();
+  }, []);
 
   useEffect(() => {
     const fallback = formRef.current?.__allriceLoginFallback;
@@ -50,13 +101,26 @@ export function LoginForm(props: {
     }
     const handoff = fallback.handoff();
     setShowPassword(handoff.showPassword);
-    if (handoff.error) setError(handoff.error);
-    if (handoff.inFlight || handoff.completed) setPending(true);
+    if (
+      handoff.failure === accountDisabledLoginFailureIndex &&
+      !handoff.inline
+    ) {
+      if (authChanges.current === fallbackAuthVersion.current)
+        setDisabledToast(true);
+    } else if (handoff.failure >= 0)
+      setError(loginFallbackError(handoff.failure, fallbackEntry.current));
+    if (handoff.submission) setPending(true);
     setReady(true);
-    if (!handoff.inFlight) return;
+    if (handoff.submission !== 1) return;
     return handoff.onSettled((result) => {
       if (!result.ok) {
-        setError(result.error ?? loginUnavailable);
+        if (result.failure === accountDisabledLoginFailureIndex) {
+          if (authChanges.current === fallbackAuthVersion.current)
+            setDisabledToast(true);
+        } else
+          setError(
+            loginFallbackError(result.failure ?? 0, fallbackEntry.current),
+          );
         setPending(false);
       }
     });
@@ -65,8 +129,12 @@ export function LoginForm(props: {
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (!ready || pending) return;
+    const authVersion = authChanges.current;
+    const receipt = readBrowserLoginReceipt();
+    revokedIntent.current = null;
     setPending(true);
     setError('');
+    setDisabledToast(false);
     const data = new FormData(event.currentTarget);
     try {
       const account = String(data.get('username') ?? '').trim();
@@ -118,7 +186,15 @@ export function LoginForm(props: {
         window.location.assign(destination.href);
       } else {
         const body = await response.json().catch(() => null);
-        setError(loginFailure(response.status, body?.error?.code, entry));
+        if (isAccountDisabledLoginFailure(response.status, body?.error?.code)) {
+          if (
+            authChanges.current === authVersion &&
+            receipt === readBrowserLoginReceipt()
+          )
+            setDisabledToast(true);
+        } else {
+          setError(loginFailure(response.status, body?.error?.code, entry));
+        }
         setPending(false);
       }
     } catch {
@@ -140,6 +216,13 @@ export function LoginForm(props: {
       data-lf-storage={loginDraftStorageLayout(loginPath)}
       suppressHydrationWarning
     >
+      {disabledToast && (
+        <Toast
+          text={accountDisabledLoginMessage}
+          icon={<IconWarningOutlineRegular />}
+          onDone={() => setDisabledToast(false)}
+        />
+      )}
       <label>
         {entry.adminView || props.bootstrap?.homePath === '/runtime-console'
           ? '管理员账号'

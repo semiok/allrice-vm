@@ -1,4 +1,5 @@
 import { platformAdminLoginPath } from '@allrice/contracts/deployment';
+import { accountDisabledReply } from './lib/api-problem.ts';
 import { handleMcpServicesHttpPublication } from './server/mcp-services-publication.mjs';
 import { createCloudProjectPreviewTransport } from './server/cloud-project-preview.mjs';
 import {
@@ -42,6 +43,7 @@ import {
   resolveProjectPreviewAccess,
   readServicePersonVmEmployeePortSlots,
   readAuthenticatedSession,
+  readAccountDisabledLogin,
   installDevProducerLifecycle,
   pingDatabase,
   readServiceBuildIdentity,
@@ -62,6 +64,7 @@ import {
 } from './server/workbench-terminal.mjs';
 import { createDevRequestHandler } from './server/dev-maintenance.mjs';
 import { createWebRuntimeClose } from './server/close-runtime.mjs';
+import { handleDEntryLoginHttp } from './server/login-publication.mjs';
 import { createNativeSubagentFollowGateway } from './server/native-subagent-follow.mjs';
 import {
   claimDEntryBrowserNavigation,
@@ -211,6 +214,14 @@ export async function handleLoginLanding(
   response.setHeader('cache-control', 'private, no-store');
   response.setHeader('referrer-policy', 'no-referrer');
   if (!context?.sessionId || context.sessionId !== expected[0]?.toLowerCase()) {
+    const frozen =
+      !context && token && expected.length === 1
+        ? await readAccountDisabledLogin({ token }).catch(() => undefined)
+        : undefined;
+    if (frozen && frozen === expected[0].toLowerCase()) {
+      response.writeHead(303, { location: '/' }).end();
+      return;
+    }
     const next = target.pathname + target.search;
     const admin =
       target.pathname === '/runtime-console' ||
@@ -310,6 +321,26 @@ export function handleDEntryBrowserHttp(
           accountAttachmentRequestIdHeader,
           attachmentRequestId,
         );
+      if (error instanceof IdentityError && error.code === 'account_disabled') {
+        if (openingAccount && request.method === 'GET') {
+          writeNative(() => {
+            response.statusMessage = undefined;
+            nativeHead(303, {
+              'cache-control': 'private, no-store',
+              location: '/',
+            });
+            nativeEnd();
+          });
+          return;
+        }
+        const failure = accountDisabledReply(error.loginSessionId);
+        writeNative(() => {
+          response.statusMessage = undefined;
+          nativeHead(failure.status, failure.headers);
+          nativeEnd(JSON.stringify(failure.body));
+        });
+        return;
+      }
       let status =
         accountRenewal ||
         accountSelection ||
@@ -409,6 +440,8 @@ export function handleDEntryBrowserHttp(
         ).catch((cause) => {
           if (
             cause instanceof DEntryAccountBrowserRevoked ||
+            (cause instanceof IdentityError &&
+              cause.code === 'account_disabled') ||
             (cause instanceof DataAccessError &&
               cause.code === 'authentication_required')
           )
@@ -764,7 +797,9 @@ export async function startAllRiceWeb({
     const run = () =>
       handleLoginLanding(req, res, () =>
         handleMcpServicesHttpPublication(req, res, () =>
-          handleDEntryBrowserHttp(req, res, () => handle(req, res)),
+          handleDEntryLoginHttp(req, res, () =>
+            handleDEntryBrowserHttp(req, res, () => handle(req, res)),
+          ),
         ),
       );
     void (transportServer ? observePreviewHttp(req, res, run) : run()).catch(

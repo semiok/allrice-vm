@@ -1,3 +1,4 @@
+import { createSseFrameConsumer } from '../../app/chatflow/sse-data-consumer';
 import {
   NativeRunDiagnosticsSchema,
   NativeSubagentSummarySchema,
@@ -169,7 +170,18 @@ export function requestNativeSubagentFollow(
         !response.headers.get('content-type')?.startsWith('text/event-stream')
       )
         throw new NativeDiagnosticsUnavailable();
-      return new Response(response.body, {
+      const consume = createSseFrameConsumer();
+      const encoder = new TextEncoder();
+      const framed = response.body.pipeThrough(
+        new TransformStream<Uint8Array, Uint8Array>({
+          transform(chunk, output) {
+            const frames = consume(chunk);
+            if (frames.length)
+              output.enqueue(encoder.encode(frames.join('\n\n') + '\n\n'));
+          },
+        }),
+      );
+      return new Response(framed, {
         headers: {
           'content-type': 'text/event-stream; charset=utf-8',
           'cache-control': 'no-cache, no-transform',
