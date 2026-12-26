@@ -19,6 +19,7 @@ import {
   encodeEmployeeFileMention,
   vocationalManagedTools,
   BrowserObservationSchema,
+  RuntimeActionApprovalRequestSchema,
   nilObjectId,
   sidebarBrowserFrameHeaderBytes,
   staticBrowserImageV1,
@@ -108,6 +109,8 @@ import {
   revokeSession,
   runtimePolicyDigest,
   setRuntimePolicyControls,
+  decideRuntimeActionApproval,
+  revokeRuntimeActionApproval,
   updateWorkAutomation,
   withDEntryBusinessAuthority,
   withEmployeeFileMentions,
@@ -604,6 +607,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
           ['workspace', 'sidebar_login_rename_first'] as const,
           ['workspace', 'sidebar_login_revoked_handoff'] as const,
           ['workspace', 'sidebar_continuation'] as const,
+          ['workspace', 'sidebar_continuation_revoked_approval'] as const,
           ['workspace', 'screenshot_stage_recovery'] as const,
         ]
       : []),
@@ -637,7 +641,10 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
     async (kind, outcome) => {
       const revokeHandoff = outcome === 'sidebar_login_revoked_handoff';
       const renameFirst = outcome === 'sidebar_login_rename_first';
-      const continuing = outcome === 'sidebar_continuation';
+      const revokeOpeningApproval =
+        outcome === 'sidebar_continuation_revoked_approval';
+      const continuing =
+        outcome === 'sidebar_continuation' || revokeOpeningApproval;
       const sidebarLogin =
         outcome === 'sidebar_login' ||
         renameFirst ||
@@ -808,7 +815,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
         await updateWorkAutomation(
           f.context,
           workspaceId,
-          { expectedRevision: 0, capability: 'cloud', enabled: true },
+          { expectedRevision: 0, capability: 'cloud', enabled: !continuing },
           db,
         );
         const spec = {
@@ -3430,6 +3437,45 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
             });
             opened = start();
             void opened.catch(() => {});
+            const openingApproval = continuing
+              ? await vi.waitFor(
+                  async () => {
+                    const [approval] = await db<{ runtime_request: unknown }[]>`
+                    select a.runtime_request from allrice_approval_requests a
+                    join allrice_runtime_operations o on o.id=a.resource_id
+                    where o.run_id=${runId} and a.resource_type='runtime_operation'
+                      and a.status='pending'`;
+                    expect(approval).toBeDefined();
+                    return RuntimeActionApprovalRequestSchema.parse(
+                      approval!.runtime_request,
+                    );
+                  },
+                  { timeout: 6000 },
+                )
+              : null;
+            if (openingApproval) {
+              const { approvalId, requestId, requestDigest, version, task } =
+                openingApproval;
+              await decideRuntimeActionApproval(
+                f.context,
+                approvalId,
+                {
+                  contractVersion: 1,
+                  direction: 'response',
+                  kind: 'action_approval',
+                  requestId,
+                  version,
+                  requestDigest,
+                  task,
+                  responseId: randomUUID(),
+                  respondedBy: personId,
+                  respondedAt: new Date().toISOString(),
+                  approvalId,
+                  decision: 'approved',
+                },
+                db,
+              );
+            }
             const workspace = async () => {
               const [row] = await db<
                 {
@@ -3907,6 +3953,87 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   handshakeTimeout: 6000,
                 },
               );
+            async function verifyFrameWithdrawal(
+              query: URLSearchParams,
+              browserId: string,
+              withdraw: () => Promise<unknown>,
+            ) {
+              const allowWitness = deferred();
+              let witnessedEgress = false;
+              const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
+              const observation = vi
+                .spyOn(dEntryAuthority, 'subscribeDEntryScopedChanges')
+                .mockImplementation(async (...args) => {
+                  const subscribed = await subscribe(...args);
+                  const watch = args[10];
+                  if (watch?.browserId !== browserId || watch.checkVm)
+                    return subscribed;
+                  let upgraded = false;
+                  return {
+                    ...subscribed,
+                    async throughCommit(active) {
+                      if (upgraded) {
+                        witnessedEgress = true;
+                        await allowWitness.promise;
+                      }
+                      await subscribed.throughCommit(active);
+                      upgraded = true;
+                    },
+                  };
+                });
+              const offered = vi.spyOn(WebSocket.prototype, 'send');
+              const wire = connect(query);
+              try {
+                const messages: number[] = [];
+                wire.on('message', (data) => {
+                  messages.push(Buffer.isBuffer(data) ? data.length : 1);
+                });
+                await once(wire, 'open');
+                wire.send(JSON.stringify({ kind: 'ready' }));
+                await expect
+                  .poll(() => witnessedEgress, { timeout: 8000 })
+                  .toBe(true);
+                await expect
+                  .poll(
+                    () => {
+                      const packets = offered.mock.calls.map(([data]) => data);
+                      return {
+                        state: packets.some(
+                          (data) =>
+                            typeof data === 'string' &&
+                            data.includes(browserId) &&
+                            data.includes('"kind":"state"'),
+                        ),
+                        jpeg: packets.some(
+                          (data) =>
+                            Buffer.isBuffer(data) &&
+                            data.length >= sidebarBrowserFrameHeaderBytes + 2 &&
+                            data.readUInt32BE(0) ===
+                              Number(query.get('fence')) &&
+                            data.readUInt32BE(4) > 0 &&
+                            data[sidebarBrowserFrameHeaderBytes] === 0xff &&
+                            data[sidebarBrowserFrameHeaderBytes + 1] === 0xd8,
+                        ),
+                      };
+                    },
+                    { timeout: 8000 },
+                  )
+                  .toEqual({ state: true, jpeg: true });
+                expect(messages).toEqual([]);
+                expect((await direct(query)).status).toBe(200);
+                const disconnected = once(wire, 'close');
+                await withdraw();
+                expect((await direct(query)).status).toBe(404);
+                allowWitness.resolve();
+                await disconnected;
+                expect(messages).toEqual([]);
+              } finally {
+                allowWitness.resolve();
+                observation.mockRestore();
+                offered.mockRestore();
+                wire.terminate();
+              }
+            }
             async function expectNoSidebarUpgrade(
               query: URLSearchParams,
               token?: string,
@@ -4098,6 +4225,12 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               view: { id: safe.id, mode: 'agent', fence: safe.control_fence },
             });
             if (continuing) {
+              await updateWorkAutomation(
+                f.context,
+                workspaceId,
+                { expectedRevision: 1, capability: 'cloud', enabled: true },
+                db,
+              );
               const firstObservation = BrowserObservationSchema.parse(
                 safe.observation,
               );
@@ -4141,7 +4274,24 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await expect(publishTerminal(runId, 1, 'error')).resolves.toBe(
                 false,
               );
-              await expect(publishTerminal(runId, 1)).resolves.toBe(true);
+              const whileGrantIsBeingWithdrawn = async (
+                attempt: () => Promise<boolean>,
+              ) => {
+                await expect(
+                  db.begin(async (tx) => {
+                    await tx`update allrice_browser_control_grants
+                    set enabled=false,revoked_at=clock_timestamp() where id=${safe.grant_id}`;
+                    // Other transactions still see the old grant value until
+                    // commit. Settlement must defer while its writer owns it.
+                    await expect(attempt()).resolves.toBe(false);
+                    throw rollback;
+                  }),
+                ).rejects.toBe(rollback);
+              };
+              await whileGrantIsBeingWithdrawn(() => publishTerminal(runId, 1));
+              await expect
+                .poll(() => publishTerminal(runId, 1), { timeout: 5000 })
+                .toBe(true);
               const lease = async () => {
                 const [row] = await db<{ expires: Date }[]>`
                 select o.lease_expires_at as expires
@@ -4154,7 +4304,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await expect
                 .poll(lease, { timeout: 4000 })
                 .toBeGreaterThan(beforeAck);
-              await expect(
+              const finishOpeningQueue = () =>
                 nativeQueue.terminal(
                   f.initial,
                   armed,
@@ -4162,8 +4312,11 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                   accepted.receiptId,
                   accepted,
                   1,
-                ),
-              ).resolves.toBe(true);
+                );
+              await whileGrantIsBeingWithdrawn(finishOpeningQueue);
+              await expect
+                .poll(finishOpeningQueue, { timeout: 5000 })
+                .toBe(true);
               expect(
                 await db`select state,claim_id from allrice_d_entry_task_queue where id=${runId}`,
               ).toEqual([{ state: 'succeeded', claim_id: null }]);
@@ -4178,6 +4331,27 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               await expect(
                 prepare(await witness(observe(safe.control_fence))),
               ).rejects.toThrow('d_entry_tool_authority_unavailable');
+
+              if (revokeOpeningApproval) {
+                releasePhysical.resolve();
+                await verifyFrameWithdrawal(
+                  targetQuery(safe.control_fence),
+                  safe.id,
+                  () =>
+                    revokeRuntimeActionApproval(
+                      f.context,
+                      openingApproval!.approvalId,
+                      db,
+                    ),
+                );
+                await expect
+                  .poll(async () => (await workspace())?.stopped_at, {
+                    timeout: 6000,
+                  })
+                  .toBeInstanceOf(Date);
+                expect(browser.isConnected()).toBe(false);
+                return;
+              }
 
               const resident = await attach(safe.control_fence, 'agent');
               await expect.poll(resident.frame).toBeDefined();
@@ -4205,6 +4379,18 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 .toEqual({ allowed: new Set([0]), pending: new Set() });
               for (const withdraw of [
                 async (tx: Parameters<typeof proveFrames>[0]) => {
+                  const [revoked] = await tx`update allrice_approval_requests
+                    set runtime_revoked_at=clock_timestamp()
+                    where id=${openingApproval!.approvalId} and runtime_consumed_at is not null
+                    returning id`;
+                  expect(revoked?.id).toBe(openingApproval!.approvalId);
+                },
+                async (tx: Parameters<typeof proveFrames>[0]) => {
+                  await tx`update allrice_runtime_policy_controls
+                    set controls=jsonb_set(controls,'{enabled}','false')
+                    where organization_id=${organizationId} and workspace_id=${workspaceId}`;
+                },
+                async (tx: Parameters<typeof proveFrames>[0]) => {
                   await tx`update allrice_browser_control_grants set enabled=false,revoked_at=clock_timestamp()
                     where id=${safe.grant_id}`;
                 },
@@ -4224,6 +4410,14 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                       allowed: new Set(),
                       pending: new Set(),
                     });
+                    await expect(
+                      readDEntrySidebarBrowser(
+                        pausedIdentity,
+                        f.context.sessionId!,
+                        currentFrame,
+                        tx,
+                      ),
+                    ).resolves.toBeNull();
                     throw rollback;
                   }),
                 ).rejects.toBe(rollback);
@@ -4286,6 +4480,56 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 const executionId = randomUUID();
                 const attemptId = randomUUID();
                 const cursor = accepted.cursor;
+                const human = {
+                  kind: 'ordinary-human-message' as const,
+                  sequence: cursor,
+                  digest,
+                  occurrence: {
+                    requestId,
+                    messageId: accepted.messageId,
+                    sessionId: nativeSessionId,
+                    turn,
+                    scopeId: randomUUID(),
+                  },
+                };
+                const admission = await prepareVocationalAdmission(
+                  {
+                    context: f.context,
+                    session: f.a,
+                    memoryPrompt: { revoked: signal, register() {} },
+                    vocationalSource: {
+                      instanceId: f.initial.instanceId,
+                      leaseEpoch: f.initial.leaseEpoch,
+                      generation: f.initial.generation,
+                      taskId: queued.id,
+                      taskClaimId: armed.claimId,
+                      loginSessionId: f.context.sessionId!,
+                    },
+                    goal: undefined,
+                    messages: undefined,
+                    attempt: { delegated: false },
+                    execution: { runId: queued.id, executionId },
+                    async lockVocationalAdmission(active, tx) {
+                      await assertDEntryAccountHostWriter(tx, f.initial, true);
+                      active.throwIfAborted();
+                    },
+                    async assertAdmission(active) {
+                      active.throwIfAborted();
+                    },
+                  },
+                  {
+                    request: null,
+                    human,
+                    proofState: 'adopted',
+                    vocationalToolVersions: vocationalTools
+                      .filter(({ ref }) => tools.has(ref))
+                      .map(({ name, version }) => ({ name, version })),
+                  },
+                  signal,
+                );
+                if (!admission)
+                  throw Error('Missing follow-up vocational admission');
+                const declaration = admission.declarations[tool]!;
                 await withDEntryBusinessAuthority(
                   { address: f.a, host: f.initial, source },
                   signal,
@@ -4323,12 +4567,7 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                           nativeAttemptId: attemptId,
                           nativeCursor: cursor,
                           turn,
-                          managedTools: Object.fromEntries(
-                            [...tools].map((name) => [
-                              name,
-                              { version: digest, schemaDigest: digest },
-                            ]),
-                          ),
+                          managedTools: admission.declarations,
                         })})`;
                   },
                 );
@@ -4350,11 +4589,63 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                       ),
                     ).resolves.toBe(true);
                   },
+                  nativeCall(arguments_: unknown) {
+                    const receipt = {
+                      run: {
+                        runId: queued.id,
+                        organizationId,
+                        workspaceId,
+                        ownerId: personId,
+                      },
+                      request: {
+                        source: 'dsh-native-execution-evidence-v1' as const,
+                        kind: 'request' as const,
+                        b: queued.id,
+                        executionId,
+                        gatewayCallId: randomUUID(),
+                        nativeAttemptId: attemptId,
+                        nativeCursor: cursor,
+                        turn,
+                        adoptedModelConfiguration: null,
+                        contributingRequestIds: [requestId],
+                        human,
+                      },
+                    };
+                    const fact = {
+                      attemptId,
+                      human,
+                      assistantSequence: cursor + 2,
+                      callId: randomUUID(),
+                      name: nativeTool.name,
+                      sequence: ++callSequence,
+                      executionSessionRef: nativeSessionId,
+                      executionParentRef: null,
+                      dispatch: {
+                        kind: 'sealed-handler' as const,
+                        version: nativeTool.version,
+                      },
+                    };
+                    return async () => {
+                      const result = await executeVocationalCall({
+                        admission,
+                        receipt,
+                        fact,
+                        args: arguments_,
+                        workerId,
+                        storageRoot: isolated.storageRoot,
+                        signal,
+                      });
+                      expect(result.outcome).toBe('result');
+                      return JSON.parse(result.text);
+                    };
+                  },
                   async call(arguments_: unknown) {
                     const callId = randomUUID();
                     const witnessId = randomUUID();
                     const witness = {
                       ...observed,
+                      toolVersion: declaration.version,
+                      toolSchemaDigest: declaration.schemaDigest,
                       executionId,
                       attemptId,
                       turn,
@@ -4374,6 +4665,8 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                       arguments: arguments_,
                       claim: {
                         ...claim,
+                        toolVersion: declaration.version,
+                        toolSchemaDigest: declaration.schemaDigest,
                         executionId,
                         attemptId,
                         turn,
@@ -4471,13 +4764,39 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
                 where i.browser_workspace_id=${safe.id} and o.run_id=${followUp.id}`,
               ).toHaveLength(3);
 
-              const close = await followUp.call({
+              const close = followUp.nativeCall({
                 command: 'close',
                 workspaceId: safe.id,
                 fence: returned.control_fence,
               });
+              const workspacePinned = deferred();
+              const releaseWorkspace = deferred();
+              const pin = db.begin(async (tx) => {
+                await tx`select id from allrice_browser_workspaces where id=${safe.id} for share`;
+                workspacePinned.resolve();
+                await releaseWorkspace.promise;
+              });
+              const closeRetryCount =
+                transactionRetryCounts()[
+                  'd-entry-browser-close:55P03:retrying'
+                ] ?? 0;
+              await workspacePinned.promise;
               const closing = close();
               void closing.catch(() => {});
+              try {
+                await expect
+                  .poll(
+                    () =>
+                      transactionRetryCounts()[
+                        'd-entry-browser-close:55P03:retrying'
+                      ] ?? 0,
+                  )
+                  .toBeGreaterThan(closeRetryCount);
+                expect(browser.isConnected()).toBe(true);
+              } finally {
+                releaseWorkspace.resolve();
+                await pin;
+              }
               try {
                 await Promise.race([closingPhysical.promise, closing]);
                 expect(browser.isConnected()).toBe(true);
@@ -4819,29 +5138,6 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               select id,control_fence from allrice_browser_workspaces where run_id=${secondRunId}`;
             if (!secondWorkspace)
               throw Error('Missing queued browser workspace');
-            const allowWitness = deferred();
-            let witnessedEgress = false;
-            const subscribe = dEntryAuthority.subscribeDEntryScopedChanges;
-            const observation = vi
-              .spyOn(dEntryAuthority, 'subscribeDEntryScopedChanges')
-              .mockImplementation(async (...args) => {
-                const subscribed = await subscribe(...args);
-                const watch = args[10];
-                if (watch?.browserId !== secondWorkspace.id || watch.checkVm)
-                  return subscribed;
-                let upgraded = false;
-                return {
-                  ...subscribed,
-                  async throughCommit(active) {
-                    if (upgraded) {
-                      witnessedEgress = true;
-                      await allowWitness.promise;
-                    }
-                    await subscribed.throughCommit(active);
-                    upgraded = true;
-                  },
-                };
-              });
             const query = new URLSearchParams({
               organizationId,
               workspaceId,
@@ -4850,58 +5146,9 @@ suite('Vocational Skills A5 backends against PostgreSQL', () => {
               id: secondWorkspace.id,
               fence: String(secondWorkspace.control_fence),
             });
-            const offered = vi.spyOn(WebSocket.prototype, 'send');
-            const wire = connect(query);
-            try {
-              const messages: number[] = [];
-              wire.on('message', (data) => {
-                messages.push(Buffer.isBuffer(data) ? data.length : 1);
-              });
-              await once(wire, 'open');
-              wire.send(JSON.stringify({ kind: 'ready' }));
-              await expect
-                .poll(() => witnessedEgress, { timeout: 8000 })
-                .toBe(true);
-              await expect
-                .poll(
-                  () => {
-                    const packets = offered.mock.calls.map(([data]) => data);
-                    return {
-                      state: packets.some(
-                        (data) =>
-                          typeof data === 'string' &&
-                          data.includes(secondWorkspace.id) &&
-                          data.includes('"kind":"state"'),
-                      ),
-                      jpeg: packets.some(
-                        (data) =>
-                          Buffer.isBuffer(data) &&
-                          data.length >= sidebarBrowserFrameHeaderBytes + 2 &&
-                          data.readUInt32BE(0) ===
-                            secondWorkspace.control_fence &&
-                          data.readUInt32BE(4) > 0 &&
-                          data[sidebarBrowserFrameHeaderBytes] === 0xff &&
-                          data[sidebarBrowserFrameHeaderBytes + 1] === 0xd8,
-                      ),
-                    };
-                  },
-                  { timeout: 8000 },
-                )
-                .toEqual({ state: true, jpeg: true });
-              expect(messages).toEqual([]);
-              expect((await direct(query)).status).toBe(200);
-              const disconnected = once(wire, 'close');
+            await verifyFrameWithdrawal(query, secondWorkspace.id, async () => {
               await db`update allrice_execution_targets set state='offline' where id=${targetId}`;
-              expect((await direct(query)).status).toBe(404);
-              allowWitness.resolve();
-              await disconnected;
-              expect(messages).toEqual([]);
-            } finally {
-              allowWitness.resolve();
-              observation.mockRestore();
-              offered.mockRestore();
-              wire.terminate();
-            }
+            });
             await expect.poll(() => queuedBrowser?.isConnected()).toBe(false);
             expect(
               await readDEntrySidebarBrowserStatus(

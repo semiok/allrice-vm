@@ -379,7 +379,8 @@ export function createSidebarBrowserGateway({ port, browserSession }) {
             headers: { authorization: `Bearer ${token}` },
             perMessageDeflate: false,
             followRedirects: false,
-            maxPayload: sidebarBrowserFrameBytes + 4,
+            maxPayload:
+              sidebarBrowserFrameBytes + sidebarBrowserFrameHeaderBytes,
             handshakeTimeout: 5000,
           });
           upstream.once('close', (code) =>

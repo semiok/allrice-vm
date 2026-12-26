@@ -821,8 +821,13 @@ export async function prepareDEntryVocationalBackend(
             },
           );
           if (!current) throw Error('BROWSER_CONTROL_CHANGED');
-          await assertSidebarBrowserHandoff(current, input.workerId);
-          return current;
+          if (await assertSidebarBrowserHandoff(current, input.workerId))
+            return current;
+          return {
+            ...current,
+            observation: null,
+            message: '浏览器画面尺寸已更新，请使用当前 fence 重新观察页面。',
+          };
         };
       const created = await createDEntryBrowserAction(input, db);
       return () => actDEntryBrowserWorkspace(created, input, storage, db);

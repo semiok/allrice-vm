@@ -22,9 +22,10 @@ export function EmployeePanelSurface({
 export function EmployeeBrowserTabTitle({ children }: { children: ReactNode }) {
   const markTab = useCallback((title: HTMLSpanElement | null) => {
     const tab = title?.closest('[data-dockkit-tab]');
-    if (!tab) return;
-    tab.classList.add(css.browserTabChrome);
-    return () => tab.classList.remove(css.browserTabChrome);
+    const className = css.browserTabChrome;
+    if (!tab || !className) return;
+    tab.classList.add(className);
+    return () => tab.classList.remove(className);
   }, []);
   return (
     <span ref={markTab} data-allrice-browser-tab-title>

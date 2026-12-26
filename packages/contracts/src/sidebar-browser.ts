@@ -134,6 +134,21 @@ export const fitSidebarBrowserViewport = (size: SidebarBrowserViewportSize) =>
 export const fitSidebarBrowserScreencast = (size: SidebarBrowserViewportSize) =>
   fitViewport(size, 960, 960 * 540);
 
+export function sidebarBrowserScreencastMatches(
+  image: SidebarBrowserViewportSize,
+  viewport: SidebarBrowserViewportSize,
+) {
+  return (
+    image.width > 0 &&
+    image.height > 0 &&
+    image.width <= 960 &&
+    image.height <= 960 &&
+    image.width * image.height <= 960 * 540 &&
+    Math.abs(image.width * viewport.height - image.height * viewport.width) <=
+      2 * Math.max(viewport.width, viewport.height)
+  );
+}
+
 export const sidebarBrowserMessage = z.discriminatedUnion('kind', [
   z.strictObject({ kind: z.literal('ready') }),
   z.strictObject({

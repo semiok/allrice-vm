@@ -27,7 +27,10 @@ type Viewer = {
 };
 export type SidebarViewerConnection = {
   detach(): Promise<void>;
-  input(event: SidebarBrowserInput, viewportRevision: number): Promise<void>;
+  input(
+    event: SidebarBrowserInput,
+    viewportRevision: number,
+  ): Promise<SidebarBrowserViewport | undefined>;
   resize(size: SidebarBrowserViewportSize): Promise<SidebarBrowserViewport>;
   control(request: SidebarBrowserControl): Promise<void>;
 };
@@ -41,7 +44,7 @@ export class SidebarBrowserOwner {
   private inputViewer?: Viewer;
   private viewing?: Promise<void>;
   private draining?: Promise<void>;
-  private inputInFlight?: Promise<void>;
+  private inputInFlight?: Promise<SidebarBrowserViewport | undefined>;
   private aiInFlight?: Promise<void>;
   private resizeInFlight?: Promise<SidebarBrowserViewport>;
   viewportRevision = 1;
@@ -320,11 +323,27 @@ export class SidebarBrowserOwner {
       throw Error('BROWSER_VIEWPORT_CHANGED');
     const driver = this.driver;
     if (!driver || this.inputInFlight) throw Error('BROWSER_INPUT_BUSY');
+    if (event.type === 'zoom' && this.composing)
+      throw Error('BROWSER_VIEWPORT_BUSY');
     this.inputViewer = viewer;
-    const pending = driver.input(event);
+    const perform = async () => {
+      if (event.type !== 'zoom') {
+        await driver.input(event);
+        return;
+      }
+      this.viewportRevision++;
+      this.latest = null;
+      await driver.stopScreencast();
+      this.requireHuman(fence, viewer);
+      await driver.input(event);
+      this.requireHuman(fence, viewer);
+      await this.startViewerFrames(viewer, fence, driver);
+      return this.viewport();
+    };
+    const pending = perform();
     this.inputInFlight = pending;
     try {
-      await pending;
+      const viewport = await pending;
       if (this.viewer === viewer) {
         if (event.type === 'composition') this.composing = Boolean(event.text);
         if (
@@ -334,6 +353,10 @@ export class SidebarBrowserOwner {
         )
           this.composing = false;
       }
+      return viewport;
+    } catch (error) {
+      if (event.type === 'zoom' && this.viewer === viewer) this.disconnect();
+      throw error;
     } finally {
       if (this.inputInFlight === pending) this.inputInFlight = undefined;
     }

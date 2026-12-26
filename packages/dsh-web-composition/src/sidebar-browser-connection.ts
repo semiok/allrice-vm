@@ -8,6 +8,7 @@ import {
   fitSidebarBrowserViewport,
   sidebarBrowserFrameHeaderBytes,
   sidebarBrowserFrameBytes,
+  sidebarBrowserScreencastMatches,
   sidebarBrowserSocketPath,
   sidebarBrowserView,
   sidebarBrowserViewerReplaced,
@@ -218,6 +219,7 @@ export function connectSidebarBrowser(
   let seq = 0;
   let awaiting = 0;
   let resizing = 0;
+  let zooming = 0;
   let viewport: SidebarBrowserViewport | undefined;
   let requestedViewport: SidebarBrowserViewportSize | undefined;
   let paintedRevision = 0;
@@ -230,7 +232,10 @@ export function connectSidebarBrowser(
 
   const hasCurrentPaint = () =>
     Boolean(
-      viewport && paintedRevision === viewport.viewportRevision && !resizing,
+      viewport &&
+      paintedRevision === viewport.viewportRevision &&
+      !resizing &&
+      !zooming,
     );
 
   function transmit() {
@@ -247,6 +252,10 @@ export function connectSidebarBrowser(
     const next = input.shift();
     if (next) {
       awaiting = ++seq;
+      if (next.type === 'zoom') {
+        zooming = awaiting;
+        events.painted(false);
+      }
       ws.send(
         JSON.stringify({
           kind: 'input',
@@ -274,6 +283,7 @@ export function connectSidebarBrowser(
     ready = false;
     awaiting = 0;
     resizing = 0;
+    zooming = 0;
     viewport = undefined;
     requestedViewport = undefined;
     paintedRevision = 0;
@@ -311,6 +321,7 @@ export function connectSidebarBrowser(
       disposed ||
       !ready ||
       resizing ||
+      zooming ||
       frame.revision !== viewport?.viewportRevision
     )
       return;
@@ -323,19 +334,11 @@ export function connectSidebarBrowser(
           disposed ||
           !ready ||
           resizing ||
+          zooming ||
           frame.revision !== viewport?.viewportRevision
         )
           return;
-        if (
-          image.width > 960 ||
-          image.height > 960 ||
-          image.width * image.height > 960 * 540 ||
-          Math.abs(
-            image.width * viewport.height - image.height * viewport.width,
-          ) >
-            2 * Math.max(viewport.width, viewport.height)
-        )
-          return;
+        if (!sidebarBrowserScreencastMatches(image, viewport)) return;
         if (canvas.width !== image.width || canvas.height !== image.height) {
           canvas.width = image.width;
           canvas.height = image.height;
@@ -407,6 +410,13 @@ export function connectSidebarBrowser(
         void paint();
         transmit();
       } else if (message.kind === 'ack' && awaiting === message.seq) {
+        if (zooming === awaiting) {
+          zooming = 0;
+          if (!message.failed)
+            applyViewport(sidebarBrowserViewport.parse(message.viewport));
+          if (hasCurrentPaint()) events.painted(true);
+          void paint();
+        }
         awaiting = 0;
         if (message.failed) {
           control = undefined;
@@ -459,9 +469,10 @@ export function connectSidebarBrowser(
         disposed ||
         control ||
         controlInFlight ||
-        ws.readyState !== WebSocket.OPEN
+        ws.readyState !== WebSocket.OPEN ||
+        (event.type === 'zoom' && (awaiting || input.length || composing))
       )
-        return;
+        return false;
       if (event.type === 'composition') composing = Boolean(event.text);
       if (
         event.type === 'commit' ||
@@ -481,9 +492,10 @@ export function connectSidebarBrowser(
         // Closing also prevents handing the page back with an unnoticed gap.
         ws.close();
         events.notice('连接较慢，请核对页面后继续输入。');
-        return;
+        return false;
       }
       transmit();
+      return true;
     },
     control(request: SidebarBrowserControl) {
       if (

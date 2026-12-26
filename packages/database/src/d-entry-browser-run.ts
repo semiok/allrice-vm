@@ -838,6 +838,7 @@ export function acknowledgeDEntrySidebarControl(
 async function currentContinuingWorkspace(
   tx: TransactionSql,
   input: DEntryDataAction & { workerId: string },
+  open?: z.infer<typeof workspaceOpen>,
 ) {
   const { organizationId, workspaceId } = input.claim.session;
   const rows = dEntryBrowserContinuations(
@@ -856,9 +857,19 @@ async function currentContinuingWorkspace(
       profile_id: string;
       control_fence: number;
       state: string;
+      grant_id: string;
+      profile: unknown;
     }[]
-  >`select live.id,live.profile_id,live.control_fence,live.state from (${rows}) live
+  >`select live.id,live.profile_id,live.control_fence,live.state,w.grant_id,w.profile from (${rows}) live
+    join allrice_browser_workspaces w on w.id=live.id
     order by live.id limit 1`;
+  if (
+    workspace &&
+    open &&
+    ((open.grantId && open.grantId !== workspace.grant_id) ||
+      !allowed(BrowserProfileSchema.parse(workspace.profile), open.url))
+  )
+    throw denied();
   return workspace
     ? {
         workspaceId: workspace.id,
@@ -877,7 +888,12 @@ export async function readDEntryContinuingBrowserWorkspace(
     input.transaction,
     input,
     'browser.workspace',
-    () => currentContinuingWorkspace(input.transaction, input),
+    () =>
+      currentContinuingWorkspace(
+        input.transaction,
+        input,
+        workspaceOpen.parse(input.arguments),
+      ),
     'read',
   );
 }
@@ -1416,23 +1432,25 @@ export async function requestDEntryBrowserClose(
   const args = workspaceClose.parse(input.arguments);
   const { organizationId, workspaceId, personId, threadId } =
     input.claim.session;
-  return db.begin(async (tx) => {
-    await tx`select root_run_id from allrice_runtime_roots where root_run_id=${input.runId}
+  return withRetryableTransaction(
+    db,
+    async (tx) => {
+      await tx`select root_run_id from allrice_runtime_roots where root_run_id=${input.runId}
       and organization_id=${organizationId} and workspace_id=${workspaceId} for update nowait`;
-    return withDEntryDataAction(
-      tx,
-      input,
-      'browser.workspace',
-      async () => {
-        await lockDEntryBrowserWorkspaceGrant(tx, input, args.workspaceId);
-        const [owned] = await tx<
-          {
-            state: string;
-            control_fence: number;
-            stopped_at: Date | null;
-            live: boolean;
-          }[]
-        >`
+      return withDEntryDataAction(
+        tx,
+        input,
+        'browser.workspace',
+        async () => {
+          await lockDEntryBrowserWorkspaceGrant(tx, input, args.workspaceId);
+          const [owned] = await tx<
+            {
+              state: string;
+              control_fence: number;
+              stopped_at: Date | null;
+              live: boolean;
+            }[]
+          >`
       select w.state,w.control_fence,w.stopped_at,
         (w.run_id=${input.runId} or exists (
           ${dEntryBrowserContinuations(
@@ -1457,37 +1475,44 @@ export async function requestDEntryBrowserClose(
         and c.payload->>'loginSessionId'=${input.claim.loginSessionId}
         and w.execution_context->>'kind'='d-entry-a5-browser-workspace'
       for no key update of w nowait`;
-        if (!owned) throw denied();
-        const requestId = cloudStableId(
-          `a5-browser-close:${input.runId}:${input.claim.callKey}`,
-        );
-        const [previous] = await tx<{ request: unknown }[]>`
+          if (!owned) throw denied();
+          const requestId = cloudStableId(
+            `a5-browser-close:${input.runId}:${input.claim.callKey}`,
+          );
+          const [previous] = await tx<{ request: unknown }[]>`
       select request from allrice_browser_control_requests
       where workspace_id=${args.workspaceId} and request_id=${requestId}`;
-        if (previous) {
-          if (!runtimeContractEqual(previous.request, args)) throw denied();
-          return {
-            workspaceId: args.workspaceId,
-            stopped: owned.stopped_at !== null,
-          };
-        }
-        if (
-          !owned.live ||
-          owned.stopped_at ||
-          owned.control_fence !== args.fence ||
-          owned.state !== 'agent'
-        )
-          throw denied();
-        await tx`insert into allrice_browser_control_requests(workspace_id,request_id,request,resulting_fence)
+          if (previous) {
+            if (!runtimeContractEqual(previous.request, args)) throw denied();
+            return {
+              workspaceId: args.workspaceId,
+              stopped: owned.stopped_at !== null,
+            };
+          }
+          if (
+            !owned.live ||
+            owned.stopped_at ||
+            owned.control_fence !== args.fence ||
+            owned.state !== 'agent'
+          )
+            throw denied();
+          await tx`insert into allrice_browser_control_requests(workspace_id,request_id,request,resulting_fence)
       values(${args.workspaceId},${requestId},${tx.json(args)},${args.fence + 1})`;
-        await tx`update allrice_browser_workspaces
+          await tx`update allrice_browser_workspaces
       set desired_control='closed',state='close_pending',control_fence=control_fence+1
       where id=${args.workspaceId}`;
-        return { workspaceId: args.workspaceId, stopped: false };
-      },
-      true,
-    );
-  });
+          return { workspaceId: args.workspaceId, stopped: false };
+        },
+        true,
+      );
+    },
+    {
+      site: 'd-entry-browser-close',
+      signal: input.signal,
+      retryLockTimeout: true,
+      baseDelayMs: 175,
+    },
+  );
 }
 
 /** Read back a durable stop for this exact attempt, including one that was

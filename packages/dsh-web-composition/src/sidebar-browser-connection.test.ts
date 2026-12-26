@@ -175,6 +175,33 @@ it('discards an older decode and refuses input until the new viewport is painted
       seq: 2,
       viewportRevision: 2,
     });
+    json({ kind: 'ack', seq: 2 });
+    const beforeZoom = Promise.withResolvers<ImageBitmap>();
+    const afterZoom = Promise.withResolvers<ImageBitmap>();
+    decode
+      .mockReturnValueOnce(beforeZoom.promise)
+      .mockReturnValueOnce(afterZoom.promise);
+    frame(2);
+    expect(renderer.input({ type: 'zoom', scale: 1.25 })).toBe(true);
+    expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(false);
+    json({
+      kind: 'ack',
+      seq: 3,
+      viewport: { width: 390, height: 780, viewportRevision: 3 },
+    });
+    frame(3);
+    beforeZoom.resolve(image);
+    await expect.poll(() => decode.mock.calls.length).toBe(4);
+    expect(drawImage).toHaveBeenCalledOnce();
+    expect(renderer.paintedRect()).toBeNull();
+    afterZoom.resolve(image);
+    await expect.poll(() => drawImage.mock.calls.length).toBe(2);
+    expect(renderer.input({ type: 'click', x: 0.5, y: 0.5 })).toBe(true);
+    expect(sent.at(-1)).toMatchObject({
+      kind: 'input',
+      seq: 4,
+      viewportRevision: 3,
+    });
   } finally {
     renderer.close();
   }

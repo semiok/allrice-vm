@@ -231,7 +231,8 @@ function SidebarBrowserPane({
   const requestOpen = async (url: string) => {
     assertEmployeePanelSession(ctx, sessionId);
     assertEmployeePanelsCurrent(binding, sessionId, snapshot, authority);
-    const session = ctx.sessions.binding(sessionId)?.session;
+    const sessionBinding = ctx.sessions.binding(sessionId);
+    const session = sessionBinding?.session;
     if (
       browser.status.snapshot().availability !== 'available' ||
       session?.getSnapshot().openState !== 'open'
@@ -242,6 +243,7 @@ function SidebarBrowserPane({
       session,
       `请在云端浏览器中打开 ${url}，保持页面打开，交由我操作。`,
       authority,
+      sessionBinding?.eventSource,
     );
   };
   return (

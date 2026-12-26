@@ -338,8 +338,11 @@ export function createSidebarBrowserWorkerSocket() {
             } else if (message.kind === 'input' && message.seq > seq) {
               seq = message.seq;
               try {
-                await connection.input(message.input, message.viewportRevision);
-                send({ kind: 'ack', seq });
+                const viewport = await connection.input(
+                  message.input,
+                  message.viewportRevision,
+                );
+                send({ kind: 'ack', seq, ...(viewport && { viewport }) });
               } catch {
                 send({ kind: 'ack', seq, failed: true });
               }

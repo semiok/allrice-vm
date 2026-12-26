@@ -329,7 +329,9 @@ suite(
           {
             assertHuman: async () => {},
           },
-          `<button style="position:fixed;bottom:0;right:0" onclick="document.querySelector('output').textContent='hit'">Target</button><output></output>`,
+          `<button style="position:fixed;bottom:0;right:0" onclick="document.querySelector('output').textContent='hit'">Target</button>
+           <button style="position:absolute;left:140px;top:180px;width:16px;height:16px"
+             aria-label="Zoom target" onclick="document.querySelector('output').textContent='zoom hit'"></button><output></output>`,
           pinned,
         );
         await driver.perform({ type: 'navigate', url: origin }, null);
@@ -365,7 +367,7 @@ suite(
         expect(pixels[0]! * pixels[1]!).toBeLessThanOrEqual(960 * 540);
         expect(pixels[1]! / pixels[0]!).toBeCloseTo(2, 1);
         const box = (await page
-          .getByRole('button', { name: 'Target' })
+          .getByRole('button', { name: 'Target', exact: true })
           .boundingBox())!;
         await driver.input({
           type: 'click',
@@ -375,6 +377,26 @@ suite(
         expect(await page.locator('output').textContent()).toBe('hit');
         const fresh = await driver.observeText(1);
         expect(fresh.revision).toBeGreaterThan(before.revision);
+        await driver.stopScreencast();
+        await driver.input({ type: 'zoom', scale: 1.25 });
+        const point = await page.evaluate(() => {
+          const viewport = visualViewport!;
+          const rect = document
+            .querySelector('[aria-label="Zoom target"]')!
+            .getBoundingClientRect();
+          return {
+            scale: viewport.scale,
+            x: (rect.x + rect.width / 2 - viewport.offsetLeft) * viewport.scale,
+            y: (rect.y + rect.height / 2 - viewport.offsetTop) * viewport.scale,
+          };
+        });
+        expect(point.scale).toBeCloseTo(1.25);
+        await driver.input({
+          type: 'click',
+          x: point.x / 389,
+          y: point.y / 779,
+        });
+        expect(await page.locator('output').textContent()).toBe('zoom hit');
         await driver.close();
       } finally {
         await pinned.close();

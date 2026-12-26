@@ -109,7 +109,26 @@ type ConversationSendServiceLike = {
   releaseDraftAttachments?(attachments: readonly unknown[]): void;
 };
 
-const independentSends = new WeakSet<AbortSignal>();
+type IndependentSend = { requestId?: string; unconfirmed?: boolean };
+const independentSends = new WeakMap<AbortSignal, IndependentSend>();
+const browserSubmissions = new WeakMap<SessionFace, IndependentSend>();
+
+function isUnconfirmedBrowserSend(result: unknown, requestId: string) {
+  if (!result || typeof result !== 'object' || !('error' in result))
+    return false;
+  const error = result.error;
+  return Boolean(
+    error &&
+    typeof error === 'object' &&
+    'code' in error &&
+    error.code === 'gateway/unavailable' &&
+    'details' in error &&
+    error.details &&
+    typeof error.details === 'object' &&
+    'requestId' in error.details &&
+    error.details.requestId === requestId,
+  );
+}
 
 /** A request confirmed outside the Composer still uses the native Host
  * submission and its receipt. Its signal identifies a separate draft. */
@@ -118,15 +137,39 @@ export async function submitEmployeeSessionRequest(
   session: SessionFace,
   text: string,
   authority: AbortSignal,
+  eventSource?: SessionEventSource,
 ) {
+  const existing = browserSubmissions.get(session);
+  if (existing) {
+    if (!existing.unconfirmed || !existing.requestId)
+      return { kind: 'error' as const, text: '正在提交打开请求，请稍候。' };
+    const confirmation = readNativeFirstPrompt(eventSource, existing.requestId);
+    if (!confirmation || confirmation === 'paged-out')
+      return { kind: 'pending' as const, requestId: existing.requestId };
+    browserSubmissions.delete(session);
+    return confirmation === 'stopped'
+      ? { kind: 'error' as const, text: '打开浏览器的请求已取消。' }
+      : { kind: 'success' as const };
+  }
   const sender = conversation as typeof conversation &
     Pick<ConversationController, 'sendSession'>;
   const signal = AbortSignal.any([authority]);
-  independentSends.add(signal);
+  const submission: IndependentSend = {};
+  independentSends.set(signal, submission);
+  browserSubmissions.set(session, submission);
   try {
-    return await sender.sendSession(session, text, [], 'queue', signal);
+    const result = await sender.sendSession(session, text, [], 'queue', signal);
+    if (result.kind === 'success') submission.unconfirmed = false;
+    return submission.unconfirmed && submission.requestId
+      ? { kind: 'pending' as const, requestId: submission.requestId }
+      : result;
+  } catch (error) {
+    if (submission.unconfirmed && submission.requestId)
+      return { kind: 'pending' as const, requestId: submission.requestId };
+    throw error;
   } finally {
     independentSends.delete(signal);
+    if (!submission.unconfirmed) browserSubmissions.delete(session);
   }
 }
 
@@ -425,7 +468,7 @@ export function bindCancelledQueuedPromptConvergence(
         !first?.tracker.wasAccepted(root)
           ? first?.tracker
           : undefined;
-      const independent = signal && independentSends.has(signal);
+      const independent = signal && independentSends.get(signal);
       const capture =
         track && root && !independent
           ? first?.captureDraftSelection?.(root)
@@ -565,13 +608,23 @@ export function bindCancelledQueuedPromptConvergence(
               }
               promptStarted = true;
               try {
-                const dispatched = target.prompt(...promptArgs);
-                return await dispatched;
+                const result: unknown = await target.prompt(...promptArgs);
+                if (
+                  independent &&
+                  requestId &&
+                  isUnconfirmedBrowserSend(result, requestId)
+                ) {
+                  independent.requestId = requestId;
+                  independent.unconfirmed = true;
+                }
+                return result;
               } catch (error) {
                 if (error instanceof CancelledQueuedPromptError) {
-                  if (independent)
-                    return { kind: 'error', text: '打开浏览器的请求已取消。' };
                   submissionHandle?.abandon();
+                } else if (independent && requestId) {
+                  // The call may already have reached the Host even when the view closed.
+                  independent.requestId = requestId;
+                  independent.unconfirmed = true;
                 }
                 throw error;
               } finally {
@@ -612,6 +665,8 @@ export function bindCancelledQueuedPromptConvergence(
         return result;
       } catch (error) {
         if (error instanceof CancelledQueuedPromptError) {
+          if (independent)
+            return { kind: 'error', text: '打开浏览器的请求已取消。' };
           if (
             attachmentIds.length > 0 &&
             typeof this.resolveDraftAttachments === 'function' &&

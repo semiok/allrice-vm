@@ -9,7 +9,10 @@ import type { Sql, TransactionSql } from 'postgres';
 import { getDatabase } from './core/client.ts';
 import { DataAccessError } from './data-access-error.ts';
 import { browserControlEnabled } from './browser-control-authority.ts';
-import { dEntryBrowserContinuations } from './d-entry-browser-continuation.ts';
+import {
+  dEntryBrowserContinuations,
+  lockDEntryBrowserOpeningPolicies,
+} from './d-entry-browser-continuation.ts';
 import {
   hasVocationalBrowserSkillFromFacts,
   vocationalBrowserSkillFactsQuery,
@@ -365,7 +368,7 @@ export async function lockDEntrySidebarFrameTargets(
         and g.enabled and g.revoked_at is null and g.transport='cloud'
         and g.profile->>'network' is distinct from 'local_sites'`;
   const visible = (pin: boolean) => tx`
-    select f.position from ${pin ? tx`authorized_frames` : tx`missing`} f
+    select f.position,case when r.state='succeeded' then o.id end operation_id from ${pin ? tx`authorized_frames` : tx`missing`} f
     join ${pin ? tx`grants` : tx`grant_candidates`} g
       on g.id=f.grant_id and g.target_id=f.target_id and g.owner_id=f.person_id
       and g.organization_id=f.organization_id and g.workspace_id=f.workspace_id
@@ -420,7 +423,9 @@ export async function lockDEntrySidebarFrameTargets(
     ${pin ? tx`order by w.id,t.id,task.id,r.id,o.id for share of w,t,task,r,o skip locked` : tx``}`;
   // Only pinned rows permit a send. For the remaining positions, a positive
   // snapshot just keeps their connection open for the next observation.
-  const rows = await tx<{ position: number; pinned: boolean }[]>`
+  const rows = await tx<
+    { position: number; pinned: boolean; operation_id: string | null }[]
+  >`
     with frames as materialized (
       select * from jsonb_to_recordset(${tx.json(input)}) as f(
         position int,browser_id uuid,grant_id uuid,target_id uuid,fence int,
@@ -507,10 +512,21 @@ export async function lockDEntrySidebarFrameTargets(
       select f.* from candidates f where not exists(select 1 from pinned p where p.position=f.position)
     ), member_candidates as materialized (${memberRows(false)}),
       grant_candidates as materialized (${grantRows(false)})
-    select position,true pinned from pinned
-    union all select position,false pinned from (${visible(false)}) unresolved`;
-  for (const { position, pinned } of rows)
-    (pinned ? allowed : pending).add(position);
+    select position,true pinned,operation_id from pinned
+    union all select position,false pinned,operation_id from (${visible(false)}) unresolved`;
+  const openingPolicies = await lockDEntryBrowserOpeningPolicies(tx, [
+    ...new Set(
+      rows.flatMap((row) =>
+        row.pinned && row.operation_id ? [row.operation_id] : [],
+      ),
+    ),
+  ]);
+  const byOperation = new Map(openingPolicies.map((row) => [row.id, row]));
+  for (const { position, pinned, operation_id } of rows) {
+    const policy = operation_id ? byOperation.get(operation_id) : undefined;
+    if (!pinned || policy?.busy) pending.add(position);
+    else if (!operation_id || policy?.allowed) allowed.add(position);
+  }
   return { allowed, pending };
 }
 
@@ -533,8 +549,9 @@ export async function lockDEntrySidebarBrowserView(
       and g.version=w.grant_version and g.enabled and g.revoked_at is null
     for share of g nowait`;
   if (!grant) throw new DataAccessError('not_found');
-  const [current] = await tx`
-    select w.id from allrice_browser_workspaces w
+  const [current] = await tx<{ operation_id: string | null }[]>`
+    select case when r.state='succeeded' then o.id end as operation_id
+    from allrice_browser_workspaces w
     join allrice_browser_control_grants g on g.id=w.grant_id
     join allrice_execution_targets t on t.id=g.target_id
     join allrice_managed_browser_tasks task on task.id=w.task_id
@@ -546,6 +563,12 @@ export async function lockDEntrySidebarBrowserView(
       and t.state<>'revoked'
     for share of w, t, task, r, o nowait`;
   if (!current) throw new DataAccessError('not_found');
+  if (current.operation_id) {
+    const [policy] = await lockDEntryBrowserOpeningPolicies(tx, [
+      current.operation_id,
+    ]);
+    if (!policy?.allowed || policy.busy) throw new DataAccessError('not_found');
+  }
   const latest = await readCurrentSidebarBrowser(
     identity,
     loginSessionId,

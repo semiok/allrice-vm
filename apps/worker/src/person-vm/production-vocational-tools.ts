@@ -792,7 +792,10 @@ export async function executeVocationalCall(input: {
         turn: native.turn,
         callId: native.callId,
       })}`;
-    if (prior && (tool.ref !== 'workspace.export.create' || !prior.exact))
+    if (
+      prior &&
+      (!prior.exact || (!workspaceExport && browserCommand !== 'close'))
+    )
       throw unavailable();
     const witnessId = prior?.id ?? newWitnessId;
     const [unsettled] = await transaction<{ id: string; status: string }[]>`

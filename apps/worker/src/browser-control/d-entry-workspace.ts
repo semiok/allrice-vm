@@ -368,7 +368,6 @@ export async function actDEntryBrowserWorkspace(
   let staleObservation = false;
   let answer: BrowserObservation | null = null;
   try {
-    endAgent = live?.beginAgent(op.command.fence);
     if (op.snapshot.status === 'waiting_user')
       await requestRuntimeActionApproval(
         op.ledger.policyOptions,
@@ -406,6 +405,9 @@ export async function actDEntryBrowserWorkspace(
       leaseToken,
       attempt: binding.attempt,
     };
+    // Approval and lease dispatch do not use Chromium. A parked approval
+    // must not keep a viewer resize or control request waiting on the driver.
+    endAgent = live?.beginAgent(op.command.fence);
     const started = await op.ledger.startOperation({
       ...receipt,
       receiptId: cloudStableId(operationId + ':start'),
@@ -509,7 +511,7 @@ export async function actDEntryBrowserWorkspace(
     stopRenewal = undefined;
     signal.throwIfAborted();
     if (!latest && !loginWait)
-      throw staleObservation
+      throw live && staleObservation
         ? Error('BROWSER_OBSERVATION_STALE')
         : unavailable();
     if (live && latest && live.canView(op.command.fence)) live.latest = latest;
@@ -571,11 +573,11 @@ export async function assertSidebarBrowserHandoff(
     owner &&
     owner.opening.workerId === workerId &&
     owner.mode === 'agent' &&
-    owner.canView(view.fence) &&
-    owner.latest?.id === view.observation.id;
+    owner.canView(view.fence);
   if (!owner || !current()) throw unavailable();
   await owner.check();
   if (!current()) throw unavailable();
+  return owner.latest?.id === view.observation.id;
 }
 
 export async function closeDEntryBrowserWorkspace(

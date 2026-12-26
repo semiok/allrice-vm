@@ -153,7 +153,10 @@ export function SidebarBrowserPanel({
   authority: AbortSignal;
   requestOpen(
     url: string,
-  ): Promise<{ kind: 'success' | 'error'; text?: string }>;
+  ): Promise<
+    | { kind: 'success' | 'error'; text?: string }
+    | { kind: 'pending'; requestId: string }
+  >;
 }) {
   const { view, availability } = useSyncExternalStore(
     source.subscribe,
@@ -445,7 +448,8 @@ export function SidebarBrowserPanel({
     }
   }
   function sendInput(event: SidebarBrowserInput) {
-    if (human && ready && !controlPending) transport.current?.input(event);
+    if (!human || !ready || controlPending) return false;
+    return transport.current?.input(event) ?? false;
   }
   const shownAddress =
     address && address !== 'about:blank' ? address : view?.address;
@@ -531,8 +535,8 @@ export function SidebarBrowserPanel({
                   aria-label="缩小"
                   disabled={!ready || controlPending || zoom <= 0.75}
                   onClick={() => {
-                    setZoom(zoom - 0.25);
-                    sendInput({ type: 'zoom', scale: zoom - 0.25 });
+                    if (sendInput({ type: 'zoom', scale: zoom - 0.25 }))
+                      setZoom(zoom - 0.25);
                   }}
                 >
                   −
@@ -544,8 +548,8 @@ export function SidebarBrowserPanel({
                   aria-label="放大"
                   disabled={!ready || controlPending || zoom >= 1.5}
                   onClick={() => {
-                    setZoom(zoom + 0.25);
-                    sendInput({ type: 'zoom', scale: zoom + 0.25 });
+                    if (sendInput({ type: 'zoom', scale: zoom + 0.25 }))
+                      setZoom(zoom + 0.25);
                   }}
                 >
                   +
@@ -853,6 +857,12 @@ export function SidebarBrowserPanel({
                 try {
                   const result = await requestOpen(site);
                   if (authority.aborted) return;
+                  if (result.kind === 'pending') {
+                    setOpenError(
+                      '正在核对原打开请求。可在当前会话的任务队列查看状态。',
+                    );
+                    return;
+                  }
                   if (result.kind === 'error') {
                     setOpenError(result.text || '未能提交打开请求，请重试。');
                     return;

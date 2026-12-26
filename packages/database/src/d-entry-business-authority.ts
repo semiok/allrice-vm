@@ -48,7 +48,10 @@ import type { DEntryHistoryRootPin } from './d-entry-native-root.ts';
 import { readDEntryReleasePolicy } from './d-entry-release-policy.ts';
 import { mcpDispatchCutoff } from './mcp-services/dispatch-cutoff.ts';
 import { continuingProjectServiceIds } from './project-services.ts';
-import { dEntryBrowserContinuations } from './d-entry-browser-continuation.ts';
+import {
+  dEntryBrowserContinuations,
+  pinDEntryBrowserSettlement,
+} from './d-entry-browser-continuation.ts';
 import { dEntryGoalRoundFromModelReceipt } from './d-entry-goal-evidence.ts';
 import { readLockedDEntryGoalModelAdmission } from './d-entry-task-queue/goal-admission.ts';
 import { getEmployeeInstance } from './employees/employee-instances.ts';
@@ -369,15 +372,18 @@ export function unsettledDEntryToolOperations(
   },
   {
     continuingServiceIds = [],
-    successfulBrowserSettlement = false,
+    continuingBrowsers,
+    pinnedBrowserIds,
   }: {
     continuingServiceIds?: string[];
-    successfulBrowserSettlement?: boolean;
+    continuingBrowsers?: 'current-run' | 'scoped-runs';
+    pinnedBrowserIds?: string[];
   } = {},
 ) {
-  const continuing = successfulBrowserSettlement
-    ? tx`with continuing_browser as materialized (${dEntryBrowserContinuations(tx, scope, 'success')}) select`
-    : tx``;
+  const continuing =
+    continuingBrowsers === 'current-run'
+      ? tx`with continuing_browser as materialized (${dEntryBrowserContinuations(tx, { ...scope, browserIds: pinnedBrowserIds ?? [] }, 'success')}) select`
+      : tx``;
   return tx`(${continuing} exists (
     select 1 from allrice_runtime_operations op
     where op.organization_id=${scope.organizationId} and op.workspace_id=${scope.workspaceId}
@@ -386,7 +392,7 @@ export function unsettledDEntryToolOperations(
       and op.snapshot#>>'{binding,policy,source}'='d-entry-a5'
       and ((op.snapshot->>'status' not in ('succeeded','failed','canceled','partial')
         ${
-          successfulBrowserSettlement
+          continuingBrowsers
             ? tx`and not exists (
           select 1 from continuing_browser live where live.operation_id=op.id
         )`
@@ -402,7 +408,7 @@ export function unsettledDEntryToolOperations(
       and (exists (select 1 from allrice_browser_workspaces workspace
         where workspace.a5_call_id=claim.id and workspace.stopped_at is null
         ${
-          successfulBrowserSettlement
+          continuingBrowsers
             ? tx`and not exists (
           select 1 from continuing_browser live where live.id=workspace.id
         )`
@@ -411,7 +417,7 @@ export function unsettledDEntryToolOperations(
       or exists (select 1 from allrice_managed_browser_tasks browser
         where browser.a5_call_id=claim.id and browser.status in ('queued','running')
         ${
-          successfulBrowserSettlement
+          continuingBrowsers
             ? tx`and not exists (
           select 1 from continuing_browser live where live.task_id=browser.id
         )`
@@ -486,6 +492,29 @@ export async function hasUnsettledDEntryRootEffects(
     for (const { id } of runs)
       continuing.push(...(await continuingProjectServiceIds(tx, id)));
   }
+  // A4 evaluates the entire root history with one browser eligibility set.
+  const browserSettlement = purpose === 'success';
+  const pinnedBrowsers = browserSettlement
+    ? await pinDEntryBrowserSettlement(tx, {
+        ...root,
+        runIds: tx`select r.id ${scopedRuns} and r.state='succeeded'`,
+      })
+    : [];
+  const continuingBrowsers = browserSettlement
+    ? tx`, scoped_runs as materialized (
+        select r.id,r.state,r.organization_id,r.owner_id ${scopedRuns}
+      ), continuing_browser as materialized (
+        ${dEntryBrowserContinuations(
+          tx,
+          {
+            ...root,
+            browserIds: pinnedBrowsers,
+            runIds: tx`select id from scoped_runs where state='succeeded'`,
+          },
+          'success',
+        )}
+      )`
+    : tx``;
   // Bound receipt reads by the application's recent dispatch range before
   // joining the root, so completed tasks do not drive a historical scan.
   const [pending] = await tx`
@@ -494,15 +523,15 @@ export async function hasUnsettledDEntryRootEffects(
       where organization_id=${root.organizationId} and workspace_id=${root.workspaceId}
         and person_id=${root.personId} and app_key=any(${McpServiceAppKeySchema.options}::text[])
         and outcome='dispatching' and created_at > ${mcpDispatchCutoff(tx)}
-    )
-    select r.id ${scopedRuns}
+    ) ${continuingBrowsers}
+    select r.id ${browserSettlement ? tx`from scoped_runs r where true` : scopedRuns}
       and (r.state in ('queued','running','waiting_approval','needs_attention')
         or ${unsettledDEntryToolOperations(
           tx,
           { ...root, runId: tx`r.id` },
           {
             continuingServiceIds: continuing,
-            successfulBrowserSettlement: purpose === 'success',
+            continuingBrowsers: browserSettlement ? 'scoped-runs' : undefined,
           },
         )}
         or exists (

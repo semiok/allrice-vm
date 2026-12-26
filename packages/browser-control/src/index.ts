@@ -18,6 +18,7 @@ import {
   BrowserObservationSchema,
   browserObservationLifetimeMs,
   fitSidebarBrowserScreencast,
+  sidebarBrowserScreencastMatches,
   sidebarBrowserViewport,
   reservedLocalPreviewUrl,
   runtimeContractEqual,
@@ -116,6 +117,30 @@ export type BrowserDriver = {
   }>;
   close: () => Promise<void>;
 };
+
+/** Chromium can deliver an old JPEG with new viewport metadata after a
+ * resize. Check its actual header before assigning a paint generation. */
+function jpegDimensions(bytes: Buffer) {
+  if (bytes[0] !== 0xff || bytes[1] !== 0xd8) return null;
+  let offset = 2;
+  while (offset + 4 <= bytes.length) {
+    if (bytes[offset++] !== 0xff) return null;
+    const marker = bytes[offset++];
+    if (marker === 0xda || marker === 0xd9) return null;
+    const size = bytes.readUInt16BE(offset);
+    if (size < 2 || offset + size > bytes.length) return null;
+    if (marker === 0xc0 || marker === 0xc1 || marker === 0xc2) {
+      return size >= 8
+        ? {
+            width: bytes.readUInt16BE(offset + 5),
+            height: bytes.readUInt16BE(offset + 3),
+          }
+        : null;
+    }
+    offset += size;
+  }
+  return null;
+}
 
 export type BrowserScreencastFrame = {
   data: Buffer;
@@ -238,6 +263,7 @@ export async function createControlledBrowserRenderer(
   }
   const elements = new Map<string, ControlHandle>();
   let currentObservation: BrowserObservation | null = null;
+  let visualZoom = false;
   const networkSettlers = new WeakMap<
     Request,
     (confirmed: boolean) => Promise<void>
@@ -805,10 +831,17 @@ export async function createControlledBrowserRenderer(
       const viewport = page.viewportSize();
       const rect = await h.boundingBox();
       if (viewport && rect) {
-        options.onAgentPoint({
-          x: (rect.x + rect.width / 2) / Math.max(1, viewport.width - 1),
-          y: (rect.y + rect.height / 2) / Math.max(1, viewport.height - 1),
-        });
+        const view = visualZoom
+          ? await readVisualViewport()
+          : { scale: 1, left: 0, top: 0 };
+        const x =
+          ((rect.x + rect.width / 2 - view.left) * view.scale) /
+          Math.max(1, viewport.width - 1);
+        const y =
+          ((rect.y + rect.height / 2 - view.top) * view.scale) /
+          Math.max(1, viewport.height - 1);
+        if (x >= 0 && x <= 1 && y >= 0 && y <= 1)
+          options.onAgentPoint({ x, y });
       }
     }
     await options.assertCurrent();
@@ -1038,6 +1071,14 @@ export async function createControlledBrowserRenderer(
     if (submissionRequest || (await needsLogin()))
       throw Error('BROWSER_LOGIN_REQUIRED');
   }
+  function readVisualViewport() {
+    return page.evaluate(() => ({
+      scale: window.visualViewport?.scale ?? 1,
+      left: window.visualViewport?.offsetLeft ?? 0,
+      top: window.visualViewport?.offsetTop ?? 0,
+    }));
+  }
+
   async function input(event: SidebarBrowserInput) {
     if (!options.assertHuman || staticDocument || closed)
       throw Error('BROWSER_INPUT_DENIED');
@@ -1050,10 +1091,14 @@ export async function createControlledBrowserRenderer(
       event.type === 'wheel'
     ) {
       if (!viewport) throw Error('BROWSER_INPUT_DENIED');
+      const view = visualZoom
+        ? await readVisualViewport()
+        : { scale: 1, left: 0, top: 0 };
       const point = {
-        x: event.x * (viewport.width - 1),
-        y: event.y * (viewport.height - 1),
+        x: view.left + (event.x * (viewport.width - 1)) / view.scale,
+        y: view.top + (event.y * (viewport.height - 1)) / view.scale,
       };
+      if (visualZoom) await options.assertHuman();
       if (event.type === 'click') {
         if (imeActive) await rememberPrivateInput();
         retainPrivateDraft();
@@ -1108,9 +1153,18 @@ export async function createControlledBrowserRenderer(
     cdp ??= await context.newCDPSession(page);
     if (event.type === 'zoom') {
       await options.assertHuman();
+      await clearObservation();
       await cdp.send('Emulation.setPageScaleFactor', {
         pageScaleFactor: event.scale,
       });
+      visualZoom = event.scale !== 1;
+      // Let Chromium present the geometry change before starting a new cast.
+      const changed = await page.evaluate(() => performance.now());
+      await page.waitForFunction(
+        (at) => performance.now() - at >= 32,
+        changed,
+        { timeout: 2000 },
+      );
       return;
     }
     if (!options.profile.allowHumanCredentials && (await needsLogin()))
@@ -1230,8 +1284,11 @@ export async function createControlledBrowserRenderer(
                 !closed &&
                 frame.viewportWidth === viewport.width &&
                 frame.viewportHeight === viewport.height
-              )
-                onFrame(frame);
+              ) {
+                const image = jpegDimensions(frame.data);
+                if (image && sidebarBrowserScreencastMatches(image, viewport))
+                  onFrame(frame);
+              }
             },
           });
         })

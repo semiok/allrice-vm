@@ -488,6 +488,77 @@ describe('bindCancelledQueuedPromptConvergence', () => {
     }
   });
 
+  it('verifies an unconfirmed browser request in a nonempty session without issuing another prompt', async () => {
+    const remote = vi.fn().mockResolvedValue({
+      ok: false,
+      error: {
+        code: 'gateway/unavailable',
+        message: 'Receipt discovery timed out',
+        details: { requestId: 'req-1' },
+      },
+    });
+    const harness = createHarness(remote);
+    const conversation = harness.conversation as unknown as Parameters<
+      typeof submitEmployeeSessionRequest
+    >[0];
+    const session = harness.session as unknown as Parameters<
+      typeof submitEmployeeSessionRequest
+    >[1];
+    const source = {
+      getSnapshot: vi.fn<() => SessionEventWindow>().mockReturnValue({
+        entries: [],
+        revision: 1,
+        hasMore: false,
+        change: { kind: 'replace', entries: [] },
+      }),
+      subscribe: () => () => {},
+    } satisfies SessionEventSource;
+    const scope = harness.root.plugin((ctx) =>
+      bindCancelledQueuedPromptConvergence(ctx),
+    );
+    await scope;
+    try {
+      const submit = (text: string) =>
+        submitEmployeeSessionRequest(
+          conversation,
+          session,
+          text,
+          new AbortController().signal,
+          source,
+        );
+      await expect(submit('打开网站')).resolves.toEqual({
+        kind: 'pending',
+        requestId: 'req-1',
+      });
+      await expect(submit('再次打开网站')).resolves.toEqual({
+        kind: 'pending',
+        requestId: 'req-1',
+      });
+      expect(remote).toHaveBeenCalledOnce();
+      const entries = [
+        {
+          event: {
+            type: 'user/message',
+            seq: 2,
+            time: 0,
+            data: { source: { kind: 'user', rpcId: 'req-1' } },
+          },
+        },
+      ] as SessionLiveEventEntry[];
+      source.getSnapshot.mockReturnValue({
+        entries,
+        revision: 2,
+        hasMore: false,
+        change: { kind: 'replace', entries },
+      });
+      await expect(submit('核对原请求')).resolves.toEqual({ kind: 'success' });
+      expect(remote).toHaveBeenCalledOnce();
+      expect(harness.released).toEqual([]);
+    } finally {
+      await scope.dispose();
+    }
+  });
+
   it('silently converges ENTRY_TASK_CANCELLED without setting promptError and releases echo and attachments', async () => {
     const harness = createHarness(async () => ({
       ok: false,

@@ -1,5 +1,5 @@
 import { sidebarBrowserEnabled } from '@allrice/contracts';
-import type { Fragment, ISql } from 'postgres';
+import type { Fragment, ISql, TransactionSql } from 'postgres';
 import type { DEntryToolOperationClaim } from './d-entry-tool-operation-claim.ts';
 import { activeDEntryBrowserOpeningSkill } from './employees/development-cloud-grants.ts';
 
@@ -8,7 +8,9 @@ type Scope = {
   organizationId: Key;
   workspaceId: Key;
   runId?: Key;
+  runIds?: Fragment;
   browserId?: Key;
+  browserIds?: readonly string[];
   operationId?: Key;
   claim?: Pick<
     DEntryToolOperationClaim,
@@ -16,6 +18,109 @@ type Scope = {
   >;
   workerId?: string;
 };
+
+// The opening is a governed cloud.browser.act. Member automation is
+// captured on the operation. An existing exact approval remains binding.
+function openingPolicy(sql: ISql, pinned = false) {
+  const controls = pinned
+    ? sql`pinned_controls`
+    : sql`allrice_runtime_policy_controls`;
+  const approvals = pinned
+    ? sql`pinned_approvals`
+    : sql`allrice_approval_requests`;
+  return sql`exists (
+    select 1 from ${controls} p
+    where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id
+      and p.controls->'version'=to_jsonb(p.version)
+      and p.controls @> '{"enabled":true,"mode":"execute"}'::jsonb
+      and not p.controls->'rules' @> '[{"action":"cloud.browser.act","effect":"deny"}]'::jsonb
+      and (p.controls->'rules' @> '[{"action":"cloud.browser.act","effect":"allow"}]'::jsonb
+        or p.controls->'rules' @> '[{"action":"cloud.browser.act","effect":"ask"}]'::jsonb)
+      and (
+        select case when count(*)=0 then
+          coalesce(op.member_automation#>'{settings,cloud}'='true'::jsonb,false)
+        when count(*)=1 then coalesce(bool_and(
+          a.status='approved' and a.runtime_control_version=p.version
+          and a.runtime_revoked_at is null and a.runtime_consumed_at is not null
+          and a.runtime_expires_at>clock_timestamp()
+          and a.runtime_request->'binding'=op.snapshot->'binding'
+          and a.runtime_response->>'decision'='approved'
+        ),false) else false end
+        from ${approvals} a
+        where a.organization_id=op.organization_id and a.workspace_id=op.workspace_id
+          and a.resource_type='runtime_operation' and a.resource_id=op.id
+      )
+  )`;
+}
+
+/** Pin the original runtime policy and exact approval through either final
+ * publication or successful settlement. A competing writer defers delivery. */
+export async function lockDEntryBrowserOpeningPolicies(
+  tx: TransactionSql,
+  operationIds: string[],
+) {
+  if (!operationIds.length) return [];
+  return tx<{ id: string; allowed: boolean; busy: boolean }[]>`
+    with operations as materialized (
+      select id,organization_id,workspace_id,snapshot,member_automation
+      from allrice_runtime_operations where id=any(${operationIds}::uuid[])
+    ), pinned_controls as materialized (
+      select p.* from allrice_runtime_policy_controls p
+      where exists (select 1 from operations op
+        where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id)
+      order by p.organization_id,p.workspace_id for share of p skip locked
+    ), approvals as materialized (
+      select a.id from allrice_approval_requests a
+      join operations op on a.resource_id=op.id and a.resource_type='runtime_operation'
+        and a.organization_id=op.organization_id and a.workspace_id=op.workspace_id
+    ), pinned_approvals as materialized (
+      select a.* from allrice_approval_requests a join approvals on approvals.id=a.id
+      order by a.id for share of a skip locked
+    )
+    select op.id,${openingPolicy(tx, true)} as allowed,
+      (not exists (select 1 from pinned_controls p
+        where p.organization_id=op.organization_id and p.workspace_id=op.workspace_id)
+      or exists (
+        select 1 from allrice_approval_requests a where a.resource_type='runtime_operation'
+          and a.resource_id=op.id and a.organization_id=op.organization_id and a.workspace_id=op.workspace_id
+          and not exists (select 1 from pinned_approvals locked where locked.id=a.id)
+      )) as busy
+    from operations op`;
+}
+
+/** The terminal writer already owns the business Run or A4 claim. Take only
+ * nonblocking share locks, grant before workspace, and re-read the proof in
+ * the following settlement statement. Never acquire the old runtime root. */
+export async function pinDEntryBrowserSettlement(
+  tx: TransactionSql,
+  scope: Scope,
+) {
+  if (!sidebarBrowserEnabled()) return [];
+  const rows = await tx<{ id: string; operation_id: string }[]>`
+    with candidates as materialized (
+      select w.id,w.grant_id,live.operation_id from (${dEntryBrowserContinuations(tx, scope, 'success')}) live
+      join allrice_browser_workspaces w on w.id=live.id
+    ), grants as materialized (
+      select g.id from allrice_browser_control_grants g
+      where exists (select 1 from candidates c where c.grant_id=g.id)
+      order by g.id for share of g skip locked
+    )
+    select w.id,c.operation_id from candidates c
+    join grants g on g.id=c.grant_id
+    join allrice_browser_workspaces w on w.id=c.id and w.grant_id=g.id
+    join allrice_runtime_operations op on op.id=c.operation_id
+    order by w.id,op.id for share of w,op skip locked`;
+  const current = await lockDEntryBrowserOpeningPolicies(
+    tx,
+    rows.map((row) => row.operation_id),
+  );
+  const allowed = new Set(
+    current.filter((row) => row.allowed && !row.busy).map((row) => row.id),
+  );
+  return rows
+    .filter((row) => allowed.has(row.operation_id))
+    .map((row) => row.id);
+}
 
 /** Called under the caller's existing locks. In particular, a current Run
  * must never acquire an older Run's runtime root after locking its own. */
@@ -68,7 +173,9 @@ export function dEntryBrowserContinuations(
         and op.lease_token_hash=encode(sha256(convert_to(input.lease_token,'UTF8')),'hex')
       where bw.organization_id=${scope.organizationId} and bw.workspace_id=${scope.workspaceId}
         ${scope.runId ? sql`and bw.run_id=${scope.runId}` : sql``}
+        ${scope.runIds ? sql`and bw.run_id in (${scope.runIds})` : sql``}
         ${scope.browserId ? sql`and bw.id=${scope.browserId}` : sql``}
+        ${scope.browserIds ? sql`and bw.id=any(${[...scope.browserIds]}::uuid[])` : sql``}
         ${scope.operationId ? sql`and op.id=${scope.operationId}` : sql``}
         ${scope.workerId ? sql`and bw.worker_id=${scope.workerId}` : sql``}
         ${
@@ -100,6 +207,7 @@ export function dEntryBrowserContinuations(
         and input.payload->>'workspaceId'=bw.id::text and input.payload->>'profileId'=bw.profile_id::text
         and input.payload#>>'{action,url}'=bw.execution_context#>>'{arguments,url}'
         and task.tool_call_id=opening.payload->>'callId'
+        and ${openingPolicy(sql)}
         and not exists (select 1 from allrice_cloud_execution_attempts cloud
           where cloud.operation_id=op.id and cloud.cleanup_confirmed_at is null)
         and (
