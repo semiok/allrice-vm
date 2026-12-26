@@ -1319,11 +1319,16 @@ export function createProductionAccountCarrier(
                 const reasoningEffort =
                   requested.reasoningEffort ??
                   (offered.credentialRevision === undefined
-                    ? undefined
+                    ? offered.defaultEffort
                     : ((await readPlatformModelCatalog()).models
                         .get(requested.provider)
                         ?.find(({ id }) => id === requested.model)?.reasoning
                         ?.defaultEffort ?? PLATFORM_MODEL_DEFAULT_EFFORT));
+                if (
+                  !reasoningEffort ||
+                  !offered.efforts.includes(reasoningEffort)
+                )
+                  throw denied();
                 const { connectionId, selected, revision, credentialRevision } =
                   await saveDEntryAccountModelSelection(
                     context,
