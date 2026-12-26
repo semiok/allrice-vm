@@ -2358,6 +2358,8 @@ export function createAccountWorkbenchBrowser(
               endpointGeneration === startupReadRpcEndpointGeneration[endpoint];
             if (
               settled.kind === 'ok-envelope' &&
+              // Platform revocations take effect on the next catalog read.
+              endpoint !== 'models/catalog' &&
               inFlightMutatingWrites === 0 &&
               currentGenerationMatch &&
               !flightSignal.aborted &&

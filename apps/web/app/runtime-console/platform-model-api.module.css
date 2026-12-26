@@ -1,0 +1,275 @@
+.panel {
+  border: 1px solid var(--admin-border);
+  border-radius: 8px;
+  background: var(--admin-canvas);
+  margin-bottom: var(--admin-space-6);
+  min-width: 0;
+}
+.bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--admin-space-2) var(--admin-space-4);
+}
+.header {
+  min-height: 64px;
+  padding: var(--admin-space-3) var(--admin-space-4);
+}
+.columns,
+.row {
+  display: grid;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.8fr) 126px;
+  gap: var(--admin-space-4);
+  align-items: center;
+  padding-inline: var(--admin-space-4);
+  border-top: 1px solid var(--admin-border);
+}
+.columns {
+  min-height: 38px;
+  background: var(--admin-raised);
+  font-size: var(--admin-font-meta);
+  color: var(--admin-muted);
+}
+.columns > :last-child {
+  padding-inline-end: var(--admin-space-3);
+  text-align: right;
+}
+.row {
+  min-height: 70px;
+  padding-block: var(--admin-space-3);
+}
+.identity {
+  display: grid;
+  gap: var(--admin-space-1);
+  min-width: 0;
+}
+.identity > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--admin-space-1) var(--admin-space-3);
+}
+.panel code {
+  font:
+    var(--admin-font-meta)/1.5 ui-monospace,
+    'SF Mono',
+    monospace;
+  color: var(--admin-muted);
+  overflow-wrap: anywhere;
+}
+.range,
+.hint {
+  color: var(--admin-muted);
+}
+.panel .hint {
+  font-size: var(--admin-font-meta);
+  margin: var(--admin-space-1) 0 0;
+}
+.rowActions,
+.actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--admin-space-2);
+}
+.remove.remove {
+  color: var(--admin-danger);
+}
+.editor,
+.defaults,
+.accounts {
+  border-top: 1px solid var(--admin-border);
+  padding: var(--admin-space-4);
+}
+.editor,
+.defaults,
+.scope {
+  display: grid;
+  gap: var(--admin-space-4);
+}
+.editor {
+  background: var(--admin-raised);
+}
+.scope {
+  border-top: 1px solid var(--admin-control-border);
+  padding-top: var(--admin-space-4);
+  gap: var(--admin-space-3);
+}
+.fields,
+.defaultFields {
+  display: grid;
+  grid-template-columns: minmax(0, 0.85fr) minmax(0, 1.15fr);
+  gap: var(--admin-space-4);
+  align-items: start;
+}
+.fields label,
+.keyField,
+.defaultFields label,
+.modelEffort {
+  display: grid;
+  min-width: 0;
+  gap: var(--admin-space-2);
+}
+.select[data-select-field] {
+  height: var(--admin-control-height);
+  border-color: var(--admin-control-border);
+  border-radius: var(--admin-control-radius);
+  color: var(--admin-text);
+  background: var(--admin-canvas);
+  font: inherit;
+}
+.select[data-select-field]:focus-within,
+.keyControl:focus-within {
+  outline: 2px solid var(--admin-focus);
+  outline-offset: 2px;
+}
+.keyControl {
+  display: flex;
+  align-items: center;
+  min-width: 0;
+  border-radius: var(--admin-control-radius);
+  border: 1px solid var(--admin-control-border);
+  background: var(--admin-canvas);
+}
+.keyControl input {
+  flex: 1;
+  min-width: 0;
+  min-height: calc(var(--admin-control-height) - 2px);
+  border: 0;
+  padding: 0 var(--admin-space-3);
+  background: transparent;
+  color: var(--admin-text);
+}
+.keyControl input:focus-visible {
+  outline: none;
+}
+.keyControl input::placeholder {
+  color: var(--admin-muted);
+  opacity: 1;
+}
+.keyControl > button {
+  min-height: calc(var(--admin-control-height) - 2px);
+}
+.picker {
+  border: 1px solid var(--admin-border);
+  border-radius: var(--admin-control-radius);
+  padding: var(--admin-space-3);
+  background: var(--admin-canvas);
+}
+.option {
+  display: grid;
+  grid-template-columns: 16px minmax(0, 1fr) minmax(0, 1fr);
+  align-items: center;
+  gap: var(--admin-space-2);
+  min-height: var(--admin-control-height);
+  padding: var(--admin-space-1) var(--admin-space-2);
+  border-radius: var(--admin-control-radius);
+}
+.option:has(input:checked) {
+  background: var(--admin-selected);
+}
+.option input {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+}
+.option span {
+  overflow-wrap: anywhere;
+}
+.probeResult {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--admin-space-1) var(--admin-space-3);
+  color: var(--admin-muted);
+  font-size: var(--admin-font-meta);
+}
+.defaultFields {
+  grid-template-columns: minmax(0, 1fr) minmax(150px, 0.36fr) auto;
+  align-items: end;
+  gap: var(--admin-space-3);
+}
+.modelEffort output {
+  display: flex;
+  align-items: center;
+  min-height: var(--admin-control-height);
+  color: var(--admin-muted);
+}
+.defaults {
+  gap: var(--admin-space-3);
+}
+.empty {
+  padding: var(--admin-space-3) var(--admin-space-4);
+  color: var(--admin-muted);
+}
+.notice {
+  margin: 0 var(--admin-space-4) var(--admin-space-3);
+  color: var(--admin-success);
+}
+.error {
+  margin: 0;
+  color: var(--admin-danger);
+}
+@media (max-width: 870px) {
+  .defaultFields {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .defaultModel {
+    grid-column: 1 / -1;
+  }
+}
+@media (max-width: 720px) {
+  .fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+@media (max-width: 650px) {
+  .panel {
+    --admin-control-height: 44px;
+  }
+  .columns {
+    display: none;
+  }
+  .row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas: 'provider actions' 'scope actions';
+    gap: var(--admin-space-1) var(--admin-space-2);
+  }
+  .identity {
+    grid-area: provider;
+  }
+  .range {
+    grid-area: scope;
+    font-size: var(--admin-font-meta);
+  }
+  .rowActions {
+    grid-area: actions;
+    gap: 0;
+  }
+  .rowActions > button {
+    min-width: 44px;
+    padding-inline: var(--admin-space-2);
+  }
+  .select[data-select-field] {
+    height: calc(var(--admin-control-height) + 2px);
+    font-size: 16px;
+  }
+  .keyControl input {
+    min-height: 44px;
+    font-size: 16px;
+  }
+  .keyControl > button,
+  .actions > button {
+    min-height: 44px;
+  }
+  .option {
+    grid-template-columns: 16px minmax(0, 1fr);
+    gap: 0 var(--admin-space-2);
+  }
+  .option > input {
+    grid-row: span 2;
+  }
+  .option > code {
+    grid-column: 2;
+  }
+}

@@ -147,8 +147,9 @@ export function managedModelRequest(
         ? owner && (await readAccountModel?.(owner, active))
         : prepared;
     active.throwIfAborted();
+    const nativeSelected = selected && normalizeNativeEffort(selected);
     const route =
-      selected ??
+      nativeSelected ??
       managedModelRoute(
         select,
         rules,
@@ -158,8 +159,8 @@ export function managedModelRequest(
       );
     // Controls chosen for an unrelated model are not portable.
     return config.provider === route.provider && config.model === route.model
-      ? selected
-        ? { ...config, ...selected }
+      ? nativeSelected
+        ? { ...config, ...nativeSelected }
         : config
       : route;
   }
@@ -265,6 +266,13 @@ export function managedModelPrompt(
           ),
         )
       : assemble(context, next);
+}
+
+function normalizeNativeEffort({ reasoningEffort, ...selected }) {
+  return {
+    ...selected,
+    reasoningEffort: reasoningEffort === 'none' ? undefined : reasoningEffort,
+  };
 }
 
 export function mountNativeModel({
@@ -478,7 +486,10 @@ export function mountNativeModel({
         )
           return;
         const active = globalThis.AbortSignal.any([signal, request.signal]);
-        const selection = await managed.readAccountModel(agent.id, active);
+        const authorized = await managed.readAccountModel(agent.id, active);
+        const selection = authorized && normalizeNativeEffort(authorized);
+        if (selection?.reasoningEffort === undefined)
+          delete selection?.reasoningEffort;
         active.throwIfAborted();
         // The legacy carrier has no pushed selection. Bind the authorized read to
         // the observer's exact accepted message and the same live Agent.
@@ -1350,6 +1361,15 @@ export function mountNativeModel({
         // metadata. Its stream boundary still rejects every request.
         if (!groups.has(info.provider)) groups.set(info.provider, []);
       }
+      const platform = new Map();
+      for (const info of scoped?.platformModels ?? []) {
+        const models = platform.get(info.provider) ?? [];
+        models.push(info);
+        platform.set(info.provider, models);
+        // Public descriptors are resolved on demand. The Host publishes
+        // the intersection for this account and owns every dispatch.
+        if (!groups.has(info.provider)) groups.set(info.provider, []);
+      }
       const disposers = [];
       const registeredModel = {
         dispose: () => {
@@ -1361,7 +1381,9 @@ export function mountNativeModel({
       setRegistration(registeredModel);
       for (const [provider, models] of groups) {
         const retained = history.get(provider);
-        const metadata = models[0]?.modelInfo ?? retained?.[0];
+        const platformModels = platform.get(provider);
+        const metadata =
+          models[0]?.modelInfo ?? retained?.[0] ?? platformModels?.[0];
         if (!metadata) throw Error('Native managed model metadata missing');
         disposers.push(
           registerManagedGatewayAdapter(scope.llm, {
@@ -1373,6 +1395,7 @@ export function mountNativeModel({
               modelInfo: metadata,
               ...(scoped || !models.length ? { models } : {}),
               ...(retained && { historicalModels: retained }),
+              ...(platformModels && { platformModels }),
               lifetime: signal,
               resolveCallReference,
               prepareSkillHistory: (outgoing, active) => {

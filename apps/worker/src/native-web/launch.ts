@@ -110,9 +110,12 @@ export type NativeWebModelAdapter = Readonly<{
   accountModelSelection?: Readonly<{
     connectionId: string;
     openAiSolHigh?: () => boolean;
+    platformApi?: true;
+    codexAvailable?: (signal: AbortSignal) => Promise<boolean>;
   }>;
   scoped?: Readonly<{
     rules: readonly ScopedModelRule[];
+    platformModels?: readonly LlmResolvedModelInfo[];
     compaction?: ModelRouteKey;
     title?: ModelRouteKey;
     models: readonly {
@@ -371,6 +374,9 @@ export async function prepareNativeWebLaunch(
         egressCapability: modelAdapter.capability,
         turnContext: true,
         ...(modelAdapter.accountModelSelection && { modelSelection: true }),
+        ...(modelAdapter.accountModelSelection?.platformApi && {
+          platformApi: true,
+        }),
         ...(modelAdapter.accountModelSelection?.openAiSolHigh?.() &&
           modelAdapter.scoped?.models.some(
             ({ provider, model }) =>
@@ -559,6 +565,7 @@ export async function apply(ctx, { cliPath, ...selection }) {
                         modelAdapter: {
                           ...modelAdapter,
                           openManagedStreamCarrier: undefined,
+                          accountModelSelection: undefined,
                           id: auth.modelAdapterId,
                           cliPath: config.cliPath,
                           ...(config.nativeMemoryEnabled && {

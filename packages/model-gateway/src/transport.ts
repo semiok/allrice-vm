@@ -778,6 +778,8 @@ export function createMeteredTransport(options: {
         else if (
           options.binding.provider === 'deepseek' &&
           request.url === DEEPSEEK_CHAT_URL &&
+          options.binding.accountModelSelection?.credentialRevision ===
+            undefined &&
           classification.protocol === 'openai-chat-completions'
         )
           request = await prepareDeepSeekChatRequest(
@@ -788,13 +790,21 @@ export function createMeteredTransport(options: {
         else if (classification.kind === 'model' && request.body) {
           if (classification.protocol === 'opaque')
             throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
+          const body = await readModelJsonRequest(
+            request,
+            options.binding.provider === 'openai-codex' &&
+              classification.protocol === 'openai-responses',
+          );
+          if (
+            options.binding.accountModelSelection?.credentialRevision !==
+              undefined &&
+            classification.protocol !== 'google-generate-content' &&
+            (body.model !== options.binding.model || body.stream !== true)
+          )
+            throw new ModelGatewayError('UNSUPPORTED_UPSTREAM');
           request = await replaceModelJsonRequest(
             request,
-            await readModelJsonRequest(
-              request,
-              options.binding.provider === 'openai-codex' &&
-                classification.protocol === 'openai-responses',
-            ),
+            body,
             classification.protocol,
             options.visualInput,
           );

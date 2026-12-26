@@ -7,10 +7,7 @@ import { useCallback, useEffect, useState } from 'react';
 
 import type { SaasCapabilityManifest } from '@allrice/contracts';
 import type { CodexAuthorization } from './codex-authorization';
-import {
-  CodexSubscriptionsPanel,
-  type CodexSubscriptionAccount,
-} from './codex-subscriptions';
+import { type CodexSubscriptionAccount } from './codex-subscriptions';
 import {
   UnknownUsageReviewCard,
   type UnknownUsageReview,
@@ -18,6 +15,7 @@ import {
 
 import styles from './governance-console.module.css';
 import { PlatformModelSettingsPanel } from './platform-model-settings';
+import { PlatformModelApiPanel } from './platform-model-api';
 
 interface Connection {
   id: string;
@@ -419,11 +417,18 @@ export function GovernanceConsole() {
       <header className={styles.header}>
         <div>
           <h1>模型与用量</h1>
-          <span>平台统一托管凭据、Provider 可用性、租户额度和生产熔断。</span>
+          <span>管理平台模型、订阅授权和用量。</span>
         </div>
       </header>
 
-      <PlatformModelSettingsPanel />
+      <PlatformModelApiPanel
+        accounts={subscriptions}
+        busy={busy}
+        onSelect={(slot) => void selectSubscription(slot)}
+        onAuthorize={(slot) => void startCodexAuthorization(slot)}
+        onCancel={(id) => void cancelAuthorization(id)}
+      />
+      <PlatformModelSettingsPanel showWorkModel={false} />
       <section className={styles.providers}>
         <div className={styles.sectionHeading}>
           <div>
@@ -491,19 +496,6 @@ export function GovernanceConsole() {
                       <dd>{operation?.fallbacks ?? 0}</dd>
                     </div>
                   </dl>
-                  {provider?.key === 'codex' ? (
-                    <div className={styles.codexAuth}>
-                      <CodexSubscriptionsPanel
-                        accounts={subscriptions}
-                        busy={busy}
-                        onSelect={(slot) => void selectSubscription(slot)}
-                        onAuthorize={(slot) =>
-                          void startCodexAuthorization(slot)
-                        }
-                        onCancel={(id) => void cancelAuthorization(id)}
-                      />
-                    </div>
-                  ) : null}
                   {governance &&
                   (provider?.key !== 'codex' ||
                     governance.circuitState !== 'closed') ? (

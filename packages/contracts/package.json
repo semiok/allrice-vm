@@ -47,6 +47,10 @@
     "./native-runtime": {
       "types": "./dist/native-runtime.d.ts",
       "default": "./dist/native-runtime.js"
+    },
+    "./platform-model-api": {
+      "types": "./dist/platform-model-api.d.ts",
+      "default": "./dist/platform-model-api.js"
     }
   },
   "scripts": {

@@ -95,6 +95,7 @@ import { scheduleEndpoints } from '../d-entry/schedules.js';
 import {
   accountModelSelectionEnabled,
   readAccountModelSelection,
+  readAccountModelChoices,
 } from './account-model-selection.js';
 import { readProductionAccountSchedule } from './production-account-schedules.js';
 import type { createProductionStageAAccountControl } from './production-account-control.js';
@@ -1299,12 +1300,25 @@ export function createProductionAccountCarrier(
                   .input({ strict: true })
                   .create()
                   .parse(checked.payload.args);
-                const { connectionId, selected, revision } =
+                const codexAvailable = await option.codexAvailable?.(signal);
+                const { choices } = await readAccountModelChoices(
+                  target,
+                  option,
+                  undefined,
+                  codexAvailable,
+                );
+                const offered = choices.find(
+                  (row) =>
+                    row.provider === requested.provider &&
+                    row.model === requested.model,
+                );
+                if (!offered) throw denied();
+                const { connectionId, selected, revision, credentialRevision } =
                   await saveDEntryAccountModelSelection(
                     context,
                     native.host,
                     target,
-                    option.connectionId,
+                    offered.connectionId,
                     requested,
                     signal,
                     option.openAiSolHigh,
@@ -1315,6 +1329,7 @@ export function createProductionAccountCarrier(
                   modelRoutes: [
                     {
                       connectionId,
+                      credentialRevision,
                       provider: selected.provider,
                       model: selected.model,
                       efforts: [selected.reasoningEffort],
@@ -1893,6 +1908,7 @@ export function createProductionAccountCarrier(
                       ? await modelCatalog(
                           result.value,
                           selectedRoot ?? requireSelection(),
+                          active,
                         )
                       : method === 'commands/list'
                         ? commandCatalogRows
@@ -3464,6 +3480,7 @@ export function createProductionAccountCarrier(
                             const chosen = await readAccountModelSelection(
                               root,
                               option,
+                              active,
                             );
                             if (
                               socket.publication &&
@@ -3496,6 +3513,8 @@ export function createProductionAccountCarrier(
                                       modelRoutes: [
                                         {
                                           connectionId: chosen.connectionId,
+                                          credentialRevision:
+                                            chosen.credentialRevision,
                                           provider: chosen.selected.provider,
                                           model: chosen.selected.model,
                                           efforts: [

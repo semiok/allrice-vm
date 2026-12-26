@@ -37,6 +37,18 @@ export default defineConfig({
     alias: [
       ...nativeUiSources,
       ...Object.entries({
+        '@allrice/model-gateway/platform-model-catalog': fileURLToPath(
+          new URL(
+            './packages/model-gateway/src/platform-model-catalog.ts',
+            import.meta.url,
+          ),
+        ),
+        '@allrice/database/platform-model-api': fileURLToPath(
+          new URL(
+            './packages/database/src/providers/platform-model-api.ts',
+            import.meta.url,
+          ),
+        ),
         '@allrice/model-gateway': fileURLToPath(
           new URL('./packages/model-gateway/src/index.ts', import.meta.url),
         ),
@@ -93,6 +105,12 @@ export default defineConfig({
         ),
         '@allrice/browser-control': fileURLToPath(
           new URL('./packages/browser-control/src/index.ts', import.meta.url),
+        ),
+        '@allrice/contracts/platform-model-api': fileURLToPath(
+          new URL(
+            './packages/contracts/src/platform-model-api.ts',
+            import.meta.url,
+          ),
         ),
         '@allrice/contracts/native-runtime': fileURLToPath(
           new URL(

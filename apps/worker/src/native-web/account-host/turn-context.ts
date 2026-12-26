@@ -339,6 +339,9 @@ export async function pushAccountTurnPreparation(input: {
                 route: route && {
                   connectionId: route.connectionId,
                   pickerRevision: route.pickerRevision,
+                  ...(route.credentialRevision !== undefined && {
+                    credentialRevision: route.credentialRevision,
+                  }),
                 },
               },
             }
@@ -612,6 +615,9 @@ export function readAccountTurnContext(
               picker: {
                 connectionId: selected.connectionId,
                 pickerRevision: selected.pickerRevision,
+                ...(selected.credentialRevision !== undefined && {
+                  credentialRevision: selected.credentialRevision,
+                }),
               },
             }),
         };

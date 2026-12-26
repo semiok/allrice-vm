@@ -137,7 +137,7 @@ function routeFixture() {
   return { base, root, chat, responses };
 }
 
-it('keeps account search on the platform Codex slot when the default conversation uses OpenAI', async () => {
+it('keeps account search on the platform Codex slot with a deployment OpenAI default', async () => {
   vi.stubEnv('ALLRICE_DSH_MODEL_PROVIDER', 'openai');
   vi.stubEnv('ALLRICE_DSH_OPENAI_MODEL', 'gpt-4.1-mini');
   vi.stubEnv('ALLRICE_OPENAI_API_KEY', openAiKey);
@@ -164,10 +164,6 @@ it('keeps account search on the platform Codex slot when the default conversatio
     .mockImplementation(async (...args) => {
       const route = await real(...args);
       const model = route.route.model;
-      if (model !== 'gpt-6.1-sol' && model !== 'gpt-6.2-sol')
-        throw Error(
-          'Unexpected platform or scoped model in the search fixture',
-        );
       return {
         ...route,
         readSearchSlot: async (signal) => ({
@@ -189,12 +185,14 @@ it('keeps account search on the platform Codex slot when the default conversatio
       { accountHost: true, accountCodexSearch: true },
     );
     cleanups.push(routing.close);
-    expect(routing.fallback.route).toMatchObject(modelRoutes.openai);
+    expect(routing.fallback.route).toMatchObject(fallback);
     expect(await routing.readAccountSearchSlot?.(signal)).toMatchObject({
       model: fallback.model,
     });
-    expect(routing.accountModelSelection).toBeUndefined();
-    expect(routing.matches({ ...modelBinding(), ...fallback })).toBe(false);
+    expect(routing.accountModelSelection).toMatchObject({ platformApi: true });
+    expect(routing.matches({ ...modelBinding(), ...modelRoutes.openai })).toBe(
+      false,
+    );
   } finally {
     runtime.mockRestore();
   }
@@ -863,7 +861,7 @@ it('uses native Chat and Responses adapters with one metering owner and joins on
   ).resolves.toMatch(/^model-pools-stopped:[0-9a-f]{64}$/);
 }, 15_000);
 
-it('offers official Sol High to every account without openAiSolHigh, ignores deprecated allowlists, and preserves pin/revocation/provider guards', async () => {
+it('keeps deployment OpenAI credentials outside the platform-managed account picker and dispatch', async () => {
   const api = ACCOUNT_OPENAI_SOL_HIGH;
   const base = modelBinding();
   const foreign = {
@@ -931,17 +929,20 @@ it('offers official Sol High to every account without openAiSolHigh, ignores dep
       { accountHost: true },
     );
     cleanups.push(routing.close);
-    expect(routing.offersOpenAiSolHigh(base.vm)).toBe(true);
-    expect(routing.offersOpenAiSolHigh(foreign)).toBe(true);
+    expect(routing.offersOpenAiSolHigh(base.vm)).toBe(false);
+    expect(routing.offersOpenAiSolHigh(foreign)).toBe(false);
     const foreignCatalog = await routing.guestCatalog(foreign, signal);
-    expect(foreignCatalog?.models).toEqual(
-      expect.arrayContaining([
-        expect.objectContaining({ provider: api.provider, model: api.model }),
-      ]),
+    expect(
+      foreignCatalog?.models.some(({ provider }) => provider === api.provider),
+    ).toBe(false);
+    expect(foreignCatalog?.platformModels).toContainEqual(
+      expect.objectContaining({ provider: api.provider, id: 'gpt-4.1' }),
     );
-    expect(routing.matches(officialCall(foreign))).toBe(true);
-    // Scoped root pin still overrides account selection for the pinned user.
+    expect(routing.matches(officialCall(foreign))).toBe(false);
     expect(routing.matches(officialCall(base.vm))).toBe(false);
+    await expect(
+      routing.assertCurrent(officialCall(foreign), signal),
+    ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
     // Non-accountHost never exposes official Sol High even with officialRouteId
     // and even when another scoped rule makes guestCatalog non-empty.
     const nonAccount = await createProductionModelRouting(
@@ -1085,8 +1086,7 @@ it('offers official Sol High to every account without openAiSolHigh, ignores dep
     ).rejects.toMatchObject({ code: 'BINDING_INVALID' });
   }
 
-  // Revoking the official route ID via revocations file immediately withdraws it
-  // for every account.
+  // A deployment revocation cannot change account eligibility.
   const directory = await mkdtemp(join(tmpdir(), 'allrice-official-revoke-'));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
   const revocationPath = join(directory, 'revocations.json');
@@ -1103,7 +1103,7 @@ it('offers official Sol High to every account without openAiSolHigh, ignores dep
     { accountHost: true },
   );
   cleanups.push(revocable.close);
-  expect(revocable.offersOpenAiSolHigh(foreign)).toBe(true);
+  expect(revocable.offersOpenAiSolHigh(foreign)).toBe(false);
   const staged = revocationPath + '.next';
   await writeFile(staged, JSON.stringify(['official-sol']), {
     mode: 0o600,

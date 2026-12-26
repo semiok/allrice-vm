@@ -84,7 +84,11 @@ export const accountNavigationReleasePrefix = 'allrice-navigation-release-v1 ';
 
 const modelRouteSchema = z.object({
   connectionId: UuidSchema,
-  provider: z.enum(['openai-codex', 'openai']),
+  provider: z.string().min(1),
+  credentialRevision: z.int().positive().optional(),
+  platformDefault: z.boolean().optional(),
+  platformDefaultConfigured: z.boolean().optional(),
+  defaultEffort: z.string().min(1).optional(),
   model: z.string().min(1),
   efforts: z.array(z.string()).min(1),
 });
@@ -1062,7 +1066,10 @@ export async function lockDEntryAccountPublicationSources(
       target,
       tx,
       true,
-      source.modelRoutes.some(({ provider }) => provider === 'openai'),
+      source.modelRoutes.some(
+        ({ provider, credentialRevision }) =>
+          provider === 'openai' && credentialRevision === undefined,
+      ),
     ).catch((error: unknown) => {
       if (!(error instanceof DEntryAccountModelPolicyBusy)) throw error;
       issue = error;
@@ -1075,6 +1082,14 @@ export async function lockDEntryAccountPublicationSources(
           (current) =>
             current.connectionId === route.connectionId &&
             current.provider === route.provider &&
+            current.credentialRevision === route.credentialRevision &&
+            (route.platformDefault === undefined ||
+              current.platformDefault === route.platformDefault) &&
+            (route.platformDefaultConfigured === undefined ||
+              current.platformDefaultConfigured ===
+                route.platformDefaultConfigured) &&
+            (route.defaultEffort === undefined ||
+              current.defaultEffort === route.defaultEffort) &&
             current.model === route.model &&
             route.efforts.every((effort) =>
               current.efforts.some((value) => value === effort),

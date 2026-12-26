@@ -1,3 +1,4 @@
+import { PlatformModelRouteSchema } from '@allrice/contracts/platform-model-api';
 import {
   mcpModelHistoryLimit,
   mcpModelHistoryPinSchema,
@@ -19,8 +20,8 @@ import { accountTeamHistoryReferenceLimit } from '../../native-web/account-capab
 const wireSelection = z
   .object({
     sessionId: z.string().min(1).max(256),
-    provider: z.enum(['openai-codex', 'openai', 'deepseek']),
-    model: z.string().min(1).max(128),
+    provider: PlatformModelRouteSchema.shape.provider,
+    model: PlatformModelRouteSchema.shape.model,
     adapterId: z.string().regex(/^[a-f0-9]{64}$/),
     recipient: z.string().regex(/^[A-Za-z0-9_-]{43}$/),
     teamGrantEpoch: z.uuid().optional(),

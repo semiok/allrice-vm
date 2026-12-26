@@ -342,6 +342,7 @@ export function createAccountHostLifecycle(
           noteAccountTeamReturnVerified(entry, nativeSessionId, epoch, runId);
       },
       openAiSolHigh: entry.adapter?.accountModelSelection?.openAiSolHigh,
+      platformApi: entry.adapter?.accountModelSelection?.platformApi,
       ...(entry.goalAvailable &&
         input.configuration.nativeGoalEnabled && {
           async readGoalAttempt(id, fact, signal) {

@@ -18,6 +18,8 @@ import type { PersonVmBinding } from '@allrice/person-vm';
 import { createProductionCodexRuntime } from '../production-codex-runtime.js';
 import type { ReadProductionModelImage } from '../production-model-images.js';
 import type { BusinessTransaction } from '../production-dentry-business.js';
+import { createProductionPlatformApiRuntime } from '../production-platform-api-runtime.js';
+import { isPlatformModelApiProvider } from '@allrice/contracts/platform-model-api';
 import type { ReadModelRouteSnapshot } from './codex-subscription.js';
 import {
   accountOpenAiSolHighModelInfo,
@@ -46,13 +48,15 @@ export async function createProductionModelRouting(
   const revocationPath = process.env.ALLRICE_DSH_MODEL_REVOCATIONS_FILE;
   if (revocationPath !== undefined && (!config || !isAbsolute(revocationPath)))
     throw new ModelGatewayError('BINDING_INVALID');
-  const defaultProvider =
+  const configuredProvider =
     process.env.ALLRICE_DSH_MODEL_PROVIDER ?? 'openai-codex';
   if (
-    (defaultProvider !== 'openai-codex' && defaultProvider !== 'openai') ||
-    (config?.officialRouteId && defaultProvider !== 'openai-codex')
+    (configuredProvider !== 'openai-codex' &&
+      configuredProvider !== 'openai') ||
+    (config?.officialRouteId && configuredProvider !== 'openai-codex')
   )
     throw new ModelGatewayError('BINDING_INVALID');
+  const defaultProvider = accountHost ? 'openai-codex' : configuredProvider;
   const defaultModel = process.env.ALLRICE_DSH_OPENAI_MODEL;
   if (defaultProvider === 'openai' && defaultModel)
     rejectCredentialText(defaultModel);
@@ -70,6 +74,16 @@ export async function createProductionModelRouting(
       ? {
           connectionId: fallback.connectionId,
           reasoningEffort: fallback.reasoningEffort,
+          platformApi: true as const,
+          async codexAvailable(signal: AbortSignal) {
+            try {
+              await fallback.assertCurrent(signal);
+              return true;
+            } catch {
+              signal.throwIfAborted();
+              return false;
+            }
+          },
         }
       : undefined;
   const scoped = config !== undefined || accountModelSelection !== undefined;
@@ -83,11 +97,14 @@ export async function createProductionModelRouting(
   const watchStop = new AbortController();
   let watching: Promise<void> | undefined;
   let closing: Promise<void> | undefined;
+  let platform:
+    Awaited<ReturnType<typeof createProductionPlatformApiRuntime>> | undefined;
   function close() {
     watchStop.abort();
     return (closing ??= Promise.allSettled([
       ...runtimes.map((runtime) => runtime.close()),
       searchOnly?.close(),
+      platform?.close(),
       watching,
     ]).then((results) => {
       const failures = results.flatMap((result) =>
@@ -98,6 +115,12 @@ export async function createProductionModelRouting(
     }));
   }
   try {
+    if (accountHost)
+      platform = await createProductionPlatformApiRuntime(
+        lifetime,
+        ownerId,
+        readModelImage,
+      );
     for (const route of config?.routes ?? []) {
       if (runtimes.some((runtime) => sameModelRoute(runtime.route, route)))
         throw new ModelGatewayError('BINDING_INVALID');
@@ -297,10 +320,10 @@ export async function createProductionModelRouting(
     const api = ACCOUNT_OPENAI_SOL_HIGH;
     const official = config?.officialRouteId ? runtimeFor(api) : undefined;
     function offersOpenAiSolHigh(binding: VmOwner) {
-      // Every authenticated account receives the official OpenAI route whenever
-      // it is configured and credential-current; no per-person allowlist applies.
+      // The platform-managed account pool has its own encrypted credentials.
       void binding;
       return Boolean(
+        !accountHost &&
         accountModelSelection &&
         official &&
         !retired.has(official) &&
@@ -313,6 +336,12 @@ export async function createProductionModelRouting(
       const choice = call.accountModelSelection;
       if (choice) {
         if (!allowsAccountSelection(call.vm, call.native)) return false;
+        if (choice.credentialRevision !== undefined)
+          return Boolean(
+            platform &&
+            isPlatformModelApiProvider(call.provider) &&
+            !accountModelPin(call.vm, call.native),
+          );
         if (call.provider === api.provider)
           return (
             sameModelRoute(api, call) &&
@@ -326,7 +355,10 @@ export async function createProductionModelRouting(
           runtimes.some(({ route }) => sameModelRoute(route, call))
         );
       }
-      return sameModelRoute(select(call.vm, call.native), call);
+      return (
+        (!accountHost || call.provider === 'openai-codex') &&
+        sameModelRoute(select(call.vm, call.native), call)
+      );
     }
     function rootRoute(binding: VmOwner, rootNativeSessionId?: string) {
       // A new conversation has no known native ID. Exact-session rules can
@@ -379,6 +411,11 @@ export async function createProductionModelRouting(
       applies: (binding: VmOwner) => rulesFor(binding).length > 0,
       provider(call: ModelCallBinding) {
         if (!matches(call)) throw new ModelGatewayError('BINDING_INVALID');
+        if (
+          platform &&
+          call.accountModelSelection?.credentialRevision !== undefined
+        )
+          return platform.provider(call);
         return providers.get(authorisedRuntime(call).route)!;
       },
       async assertCurrent(
@@ -386,6 +423,14 @@ export async function createProductionModelRouting(
         signal: AbortSignal,
         transaction?: BusinessTransaction,
       ) {
+        if (
+          platform &&
+          call.accountModelSelection?.credentialRevision !== undefined
+        ) {
+          if (!matches(call))
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+          return platform.assertCurrent(call, signal, transaction);
+        }
         const runtime = runtimeForCall(call, signal);
         return 'connectionId' in runtime
           ? runtime.assertCurrent(signal, transaction)
@@ -396,6 +441,17 @@ export async function createProductionModelRouting(
         signal: AbortSignal,
         observe: ReadModelRouteSnapshot,
       ) {
+        if (
+          platform &&
+          call.accountModelSelection?.credentialRevision !== undefined
+        ) {
+          if (!matches(call))
+            throw new ModelGatewayError('AUTHORIZATION_DENIED');
+          const runtime = platform;
+          return observe(signal, (tx, active) =>
+            runtime.assertCurrent(call, active, tx),
+          );
+        }
         const runtime = runtimeForCall(call, signal);
         if ('connectionId' in runtime)
           return runtime.observeCurrent(signal, observe);
@@ -450,13 +506,14 @@ export async function createProductionModelRouting(
             : historicalModels,
           rules,
           models,
+          ...(platform && { platformModels: platform.models }),
           compaction: maintenance('compaction'),
           title: maintenance('session-title'),
         };
       },
       async confirmTransportStopped(candidate: string, signal: AbortSignal) {
         const evidence = await Promise.all(
-          runtimes.map((runtime) =>
+          [...runtimes, ...(platform ? [platform] : [])].map((runtime) =>
             runtime.confirmTransportStopped(candidate, signal),
           ),
         );

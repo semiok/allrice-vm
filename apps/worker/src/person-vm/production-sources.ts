@@ -105,7 +105,7 @@ export function createProductionAccountModelDispatch(
                   );
                 },
         );
-      if (call.provider === 'openai' && call.accountModelSelection) {
+      if (call.provider !== 'openai-codex' && call.accountModelSelection) {
         if (!routing.matches(call))
           throw new ModelGatewayError('AUTHORIZATION_DENIED');
         return withDEntryAccountModelPoolDispatch(

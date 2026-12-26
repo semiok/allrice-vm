@@ -114,6 +114,7 @@ import {
   accountModelSyncOperation,
   accountModelSyncPreparation,
   accountSelectedModelReceipt,
+  nativeAccountEffort,
   promptModelMatches,
   type AccountModelSyncJoinOutcome,
   type AccountModelSyncOperation,
@@ -239,6 +240,7 @@ type Configuration = {
   secret: string;
   turnContext?: true;
   modelSelection?: true;
+  platformApi?: true;
   openAiSolHigh?: Pick<
     typeof ACCOUNT_OPENAI_SOL_HIGH,
     'provider' | 'model' | 'reasoningEffort'
@@ -1533,6 +1535,7 @@ export async function apply(ctx: Context, config: Configuration) {
           : accountTurnPreparationCapability,
       }),
       ...(modelWrite && { modelSync: accountModelSyncCapability }),
+      ...(modelWrite && config.platformApi && { platformApi: true }),
       ...(config.modelSelection &&
         config.openAiSolHigh && {
           openAiSolHigh: config.openAiSolHigh,
@@ -2129,7 +2132,9 @@ export async function apply(ctx: Context, config: Configuration) {
         !modelWrite ||
         typeof args.id !== 'string' ||
         !args.id ||
-        (selected?.provider !== 'openai-codex' &&
+        typeof selected?.provider !== 'string' ||
+        (selected.provider !== 'openai-codex' &&
+          !config.platformApi &&
           !(
             config.openAiSolHigh &&
             selected?.provider === config.openAiSolHigh.provider &&
@@ -2216,14 +2221,18 @@ export async function apply(ctx: Context, config: Configuration) {
               selected,
               assertWrite,
               async () => {
-                const result = await ctx.sessionController.selectModel({
-                  sessionId: id,
+                const effort = nativeAccountEffort(selected.reasoningEffort);
+                const nativeSelected = {
                   provider: selected.provider,
                   model: selected.model,
-                  reasoningEffort: selected.reasoningEffort,
+                  ...(effort !== undefined && { reasoningEffort: effort }),
+                };
+                const result = await ctx.sessionController.selectModel({
+                  sessionId: id,
+                  ...nativeSelected,
                 });
                 if (
-                  !isDeepStrictEqual(result.selected, selected) ||
+                  !isDeepStrictEqual(result.selected, nativeSelected) ||
                   agent !== ctx.agents.get(id) ||
                   live !== ctx.sessions.get(id) ||
                   !(await ctx.sessions.flush(live)) ||

@@ -2410,6 +2410,7 @@ export function createProductionNativeModelExecution(
                         {
                           ...option,
                           openAiSolHigh: accountAdmission.openAiSolHigh,
+                          platformApi: accountAdmission.platformApi,
                         },
                         useConversationChoice
                           ? {
@@ -2450,6 +2451,9 @@ export function createProductionNativeModelExecution(
                     ? {
                         connectionId: preference.connectionId,
                         pickerRevision: preference.pickerRevision,
+                        ...(preference.credentialRevision !== undefined && {
+                          credentialRevision: preference.credentialRevision,
+                        }),
                         reasoningEffort: preference.selected.reasoningEffort,
                       }
                     : null,
@@ -2497,6 +2501,9 @@ export function createProductionNativeModelExecution(
                     preference && {
                       accountModelSelection: {
                         connectionId: preference.connectionId,
+                        ...(preference.credentialRevision !== undefined && {
+                          credentialRevision: preference.credentialRevision,
+                        }),
                         ...(useConversationChoice && {
                           pickerRevision: preference.pickerRevision,
                         }),

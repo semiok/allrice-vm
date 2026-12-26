@@ -55,6 +55,25 @@ function usageFromWire(value: unknown, responses: boolean): ModelUsage {
   };
 }
 
+function nativeUsage(
+  input: number | null,
+  output: number | null,
+  cached: number | null,
+  total?: unknown,
+): ModelUsage {
+  const sum = input === null || output === null ? null : count(input + output);
+  if (total !== undefined && count(total) !== sum) return unknownUsage();
+  const cacheValid = cached !== null && input !== null && cached <= input;
+  return {
+    inputTokens: input,
+    outputTokens: output,
+    totalTokens: sum,
+    cachedInputTokens: cacheValid ? cached : null,
+    usageComplete: sum !== null,
+    cacheUsageKnown: cacheValid,
+  };
+}
+
 /** Observation memory bound only: oversized frames still pass through byte for
  * byte and keep unknown usage. No tee, full-response buffer or hidden body drain. */
 const MAX_METER_FRAME_CHARS = 65_536;
@@ -68,6 +87,7 @@ export class WireUsageObserver {
   private afterCR = false;
   private chatFinish = false;
   private done = false;
+  private anthropicUsage: Record<string, unknown> = {};
   private completeHostedSearchOutput = false;
   private readonly hostedSearchIds = new Set<string>();
   terminal: ModelAttemptReceipt['terminal'] = null;
@@ -169,6 +189,55 @@ export class WireUsageObserver {
         }
         if (response.usage !== undefined)
           this.usage = usageFromWire(response.usage, true);
+      } else if (this.protocol === 'anthropic-messages') {
+        if (value.type === 'message_start' || value.type === 'message_delta') {
+          const usage = record(
+            value.type === 'message_start'
+              ? record(value.message).usage
+              : value.usage,
+          );
+          Object.assign(this.anthropicUsage, usage);
+          const raw = this.anthropicUsage;
+          const input = count(raw.input_tokens);
+          const cacheRead = count(raw.cache_read_input_tokens ?? 0);
+          const cacheCreated = count(raw.cache_creation_input_tokens ?? 0);
+          this.usage = nativeUsage(
+            input === null || cacheRead === null || cacheCreated === null
+              ? null
+              : count(input + cacheRead + cacheCreated),
+            count(raw.output_tokens),
+            count(raw.cache_read_input_tokens),
+          );
+        } else if (value.type === 'message_stop') this.terminal = 'completed';
+        else if (value.type === 'error') this.terminal = 'failed';
+      } else if (this.protocol === 'google-generate-content') {
+        const raw = record(value.usageMetadata);
+        if (value.usageMetadata !== undefined) {
+          const prompt = count(raw.promptTokenCount);
+          const toolInput = count(raw.toolUsePromptTokenCount ?? 0);
+          const candidate = count(raw.candidatesTokenCount);
+          const thoughts = count(raw.thoughtsTokenCount ?? 0);
+          this.usage = nativeUsage(
+            prompt === null || toolInput === null
+              ? null
+              : count(prompt + toolInput),
+            candidate === null || thoughts === null
+              ? null
+              : count(candidate + thoughts),
+            count(raw.cachedContentTokenCount),
+            raw.totalTokenCount,
+          );
+        }
+        if (
+          Array.isArray(value.candidates) &&
+          value.candidates.some(
+            (candidate) =>
+              typeof record(candidate).finishReason === 'string' &&
+              record(candidate).finishReason !== 'FINISH_REASON_UNSPECIFIED',
+          )
+        )
+          this.terminal = 'completed';
+        if (value.error !== undefined) this.terminal = 'failed';
       } else {
         if (
           Array.isArray(value.choices) &&
