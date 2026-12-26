@@ -123,7 +123,11 @@ export function createAccountModelCatalog(
         const efforts = reasoning?.efforts.filter(({ id }) =>
           entry.efforts.includes(id),
         );
-        const nativeDefault = nativeAccountEffort(entry.defaultEffort);
+        // The top-level selection carries any configured platform default.
+        const nativeDefault =
+          entry.credentialRevision === undefined
+            ? nativeAccountEffort(entry.defaultEffort)
+            : reasoning?.defaultEffort;
         const defaultEffort = efforts?.find(
           ({ id }) => id === nativeDefault,
         )?.id;

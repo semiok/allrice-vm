@@ -2964,22 +2964,31 @@ describe('account command catalog, office preview, and publication terminal mux'
       model: 'gpt-4.1',
       hasEfforts: false,
       nativeDefault: undefined,
+      configuredDefault: undefined,
     },
     {
       provider: 'openai',
       model: 'gpt-5-pro',
       hasEfforts: true,
       nativeDefault: undefined,
+      configuredDefault: 'high',
     },
     {
       provider: 'anthropic',
       model: 'claude-sonnet-4-6',
       hasEfforts: true,
       nativeDefault: 'off',
+      configuredDefault: undefined,
     },
   ] as const)(
     'publishes $provider/$model with native default reasoning and the durable proof',
-    async ({ provider, model, hasEfforts, nativeDefault }) => {
+    async ({
+      provider,
+      model,
+      hasEfforts,
+      nativeDefault,
+      configuredDefault,
+    }) => {
       const reasoning = (await readPlatformModelCatalog()).models
         .get(provider)
         ?.find(({ id }) => id === model)?.reasoning;
@@ -3005,8 +3014,10 @@ describe('account command catalog, office preview, and publication terminal mux'
         {
           ...proof,
           efforts: [...new Set([...levels, reasoningEffort])],
-          defaultEffort: reasoningEffort,
+          defaultEffort: configuredDefault ?? reasoningEffort,
           explicitPolicy: false,
+          platformDefault: configuredDefault !== undefined,
+          platformDefaultConfigured: configuredDefault !== undefined,
         },
       ]);
       const f = await setupCarrier({ adapter: platformModelAdapter });
@@ -3044,6 +3055,27 @@ describe('account command catalog, office preview, and publication terminal mux'
           if (!f.life.signal.aborted) throw error;
         });
       try {
+        if (configuredDefault) {
+          f.invokePage.mockResolvedValueOnce({
+            value: {
+              default: { provider: '', model: '' },
+              groups: [],
+              routableProviders: [],
+              failures: [],
+            },
+            attachments: [],
+          });
+          const catalog = await f.rpc('models/catalog', {});
+          expect(catalog.ok).toBe(true);
+          expect(catalog.value.default).toEqual({
+            provider,
+            model,
+            reasoningEffort: configuredDefault,
+          });
+          expect(catalog.value.groups[0].models[0].reasoning).toEqual({
+            efforts: [expect.objectContaining({ id: configuredDefault })],
+          });
+        }
         await vi.waitFor(() =>
           expect(f.terminalStreamControllers).toHaveLength(1),
         );
@@ -3069,6 +3101,43 @@ describe('account command catalog, office preview, and publication terminal mux'
             }),
           ],
         );
+        if (configuredDefault) {
+          const save = vi.spyOn(database, 'saveDEntryAccountModelSelection');
+          save.mockImplementation(
+            async (_context, _host, _root, _id, requested) => ({
+              connectionId,
+              credentialRevision: proof.credentialRevision,
+              revision: 4,
+              selected: {
+                provider,
+                model,
+                reasoningEffort: requested.reasoningEffort ?? configuredDefault,
+              },
+            }),
+          );
+          const request = {
+            sessionId: target.nativeSessionId,
+            provider,
+            model,
+          };
+          const result = await f.rpc('session/selectModel', { request });
+          expect(save.mock.calls[0]?.[4]).toMatchObject({ reasoningEffort });
+          expect(result.ok).toBe(true);
+          expect(result.value.selected).toEqual({ provider, model });
+
+          const explicit = await f.rpc('session/selectModel', {
+            request: { ...request, reasoningEffort: configuredDefault },
+          });
+          expect(save.mock.calls[1]?.[4]).toMatchObject({
+            reasoningEffort: configuredDefault,
+          });
+          expect(explicit.ok).toBe(true);
+          expect(explicit.value.selected).toEqual({
+            provider,
+            model,
+            reasoningEffort: configuredDefault,
+          });
+        }
       } finally {
         stop.resolve();
         f.life.abort();

@@ -23,6 +23,8 @@ import {
   UuidSchema,
   type RequestContext,
 } from '@allrice/contracts';
+import { PLATFORM_MODEL_DEFAULT_EFFORT } from '@allrice/contracts/platform-model-api';
+import { readPlatformModelCatalog } from '@allrice/model-gateway/platform-model-catalog';
 import type {
   DEntryPageInput,
   DEntryPrincipalControlScope,
@@ -1314,13 +1316,21 @@ export function createProductionAccountCarrier(
                     row.model === requested.model,
                 );
                 if (!offered) throw denied();
+                const reasoningEffort =
+                  requested.reasoningEffort ??
+                  (offered.credentialRevision === undefined
+                    ? undefined
+                    : ((await readPlatformModelCatalog()).models
+                        .get(requested.provider)
+                        ?.find(({ id }) => id === requested.model)?.reasoning
+                        ?.defaultEffort ?? PLATFORM_MODEL_DEFAULT_EFFORT));
                 const { connectionId, selected, revision, credentialRevision } =
                   await saveDEntryAccountModelSelection(
                     context,
                     native.host,
                     target,
                     offered.connectionId,
-                    requested,
+                    { ...requested, reasoningEffort },
                     signal,
                     option.openAiSolHigh,
                   );
@@ -1346,7 +1356,7 @@ export function createProductionAccountCarrier(
                     .parse(
                       TYPERT_REMOTE.methods[method].result
                         .create()
-                        .parse({ selected }),
+                        .parse({ selected: nativeAccountModel(selected) }),
                     ),
                   [],
                 );
