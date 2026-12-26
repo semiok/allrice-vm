@@ -85,6 +85,10 @@ async function expectShortGuideCard(card: Locator, draft: string) {
         });
       }
     }
+    const composer = button
+      .closest('[data-conversation-content]')!
+      .querySelector('[data-composer-card]')!;
+    const inputScroll = composer.querySelector('[data-input-scroll]')!;
     return {
       usableHeight,
       clickable,
@@ -93,11 +97,12 @@ async function expectShortGuideCard(card: Locator, draft: string) {
       hit: hit
         ? { tag: hit.tagName.toLowerCase(), class: hit.getAttribute('class') }
         : null,
-      composer: button
-        .closest('[data-conversation-content]')
-        ?.querySelector('[data-composer-card]')
-        ?.getBoundingClientRect()
-        .toJSON(),
+      composer: composer.getBoundingClientRect().toJSON(),
+      inputScroll: {
+        clientHeight: inputScroll.clientHeight,
+        scrollHeight: inputScroll.scrollHeight,
+        maxHeight: getComputedStyle(inputScroll).maxHeight,
+      },
       chain,
     };
   });
@@ -385,7 +390,7 @@ export async function verifyDraftComposerParity(
               animations: 'disabled',
             });
         }
-        await editor.fill('');
+        await clearGuideDraft(editor);
         if (width === 390 && theme === 'light') {
           const model = draft.locator('[aria-haspopup="menu"]');
           await model.hover();
@@ -430,6 +435,13 @@ export async function verifyDraftComposerParity(
               lastCard,
               'multiline draft',
             );
+            expect(filled.composer.height).toBeGreaterThan(
+              empty.composer.height,
+            );
+            expect(filled.inputScroll.scrollHeight).toBeGreaterThan(
+              filled.inputScroll.clientHeight,
+            );
+            expect(filled.inputScroll.maxHeight).toBe('96px');
             await lastCard.click();
             await back.waitFor();
             await back.click();

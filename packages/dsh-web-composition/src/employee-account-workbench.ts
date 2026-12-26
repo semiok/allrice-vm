@@ -427,12 +427,12 @@ export async function waitForStartupHistory(
         )
           return resolve(undefined);
         const state = binding.session.getSnapshot();
-        if (
-          state.removed ||
-          state.openState === 'open' ||
-          state.openState === 'error'
-        )
-          resolve(binding);
+        if (state.removed || state.openState === 'open')
+          return resolve(binding);
+        if (state.openState === 'error') {
+          // The native view can release and clear the error before the caller resumes.
+          reject(state.openError ?? Error('Native history unavailable'));
+        }
       };
       cleanup.push(binding.session.subscribe(update));
       cleanup.push(retained.subscribe(update));

@@ -405,7 +405,9 @@
     ) {
     --dsh-composer-text-max-height: clamp(
       48px,
-      calc(var(--ar-viewport-height, 100dvh) - 264px),
+      calc(
+        var(--ar-viewport-height, 100dvh) - 264px - env(safe-area-inset-bottom, 0px)
+      ),
       336px
     );
   }

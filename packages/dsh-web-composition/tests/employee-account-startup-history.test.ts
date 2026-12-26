@@ -115,21 +115,36 @@ describe('waiting for the stock startup history', () => {
     state.expectUnsubscribed();
   });
 
-  it('delivers the terminal result of the currently retained binding', async () => {
-    const state = startup();
-    const waiting = state.wait();
-    const openError = Object.assign(Error('History follow failed'), {
-      code: 'gateway/internal' as const,
-      details: {},
-      isDSHRemoteError: true as const,
-    });
-    state.history.publish({ openState: 'error', openError, removed: false });
+  it.each([
+    { owner: 'retained', detach: false },
+    { owner: 'released before the caller resumes', detach: true },
+  ])(
+    'reports the terminal error with the main view $owner',
+    async ({ detach }) => {
+      const state = startup();
+      const waiting = state.wait();
+      const openError = Object.assign(Error('History follow failed'), {
+        code: 'gateway/internal' as const,
+        details: {},
+        isDSHRemoteError: true as const,
+      });
+      state.history.publish({ openState: 'error', openError, removed: false });
+      if (detach) {
+        state.retained.publish({
+          referenceCount: 1,
+          retainedBy: { recentViews: 1 },
+        });
+        state.history.publish({
+          openState: 'cold',
+          openError: null,
+          removed: false,
+        });
+      }
 
-    const binding = await waiting;
-    expect(binding).toBe(state.binding);
-    expect(binding?.session.getSnapshot().openError).toBe(openError);
-    state.expectUnsubscribed();
-  });
+      await expect(waiting).rejects.toBe(openError);
+      state.expectUnsubscribed();
+    },
+  );
 
   it('leaves the caller the current state if the open disconnects before it resumes', async () => {
     const state = startup();
